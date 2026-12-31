@@ -12,22 +12,38 @@
 
 ---
 
-## Helppo 1 komennon asennus mille tahansa koneelle (0 Admin-oikeutta, ei Rustia)
+## Helppo asennus Windowsille ja Linuxille (0 Admin-oikeutta, ei Rustia)
 
-### Windows 10/11 (PowerShell — ei järjestelmänvalvojaoikeuksia)
-Avaa tavallinen PowerShell ja suorita:
-```powershell
-irm https://raw.githubusercontent.com/reprepo/Hypermachine/main/scripts/install.ps1 | iex
-```
-Skripti lataa valmiin `isovm.exe`:n, OpenSBI-firmwaren ja Alpine RISC-V Linux -ytimen kansioon `%LOCALAPPDATA%\IsoVM`, luo 16 GiB sparse CoW -levyn, lisää `isovm`:n käyttäjän omaan PATH:iin ja luo työpöydälle **IsoVM Linux** -pikakuvakkeen!
+### Windows 10/11 — Inno Setup -asennusohjelma (`IsoVM-Setup-x86_64.exe`) + `isovm.bat`
+Lataa valmis **`IsoVM-Setup-x86_64.exe`** [Releases-sivulta](https://github.com/reprepo/Hypermachine/releases/latest) ja suorita ohjattu asennus:
 
-> **100 % siirrettävä USB-tikkuasennus:** Lataa valmis `isovm-windows-x86_64.zip` suoraan [Releases-sivulta](https://github.com/reprepo/Hypermachine/releases/latest), pura USB-tikulle ja tuplaklikkaa `Run-IsoVM.bat` (graafinen ikkuna) tai `Run-IsoVM-Headless.bat` (sarjakonsoli).
+- **Oletuksena 0 Admin-oikeutta (käyttäjäkohtainen asennus):** Asentuu kansioon `%LOCALAPPDATA%\IsoVM` ilman järjestelmänvalvojaoikeuksia tai UAC-kehotteita. Halutessasi voit valita ohjatussa asennuksessa myös kaikille käyttäjille yhteisen asennuksen kansioon `Program Files\IsoVM`.
+- **Valinnainen natiivi `isovm.exe` (`bin\isovm.exe`):** Natiivi Rust-komponentti on oletuksena päällä, mutta voit poistaa sen valinnasta asennusvelhossa — tällöin saat täysin puhtaan `isovm.bat` + selain/Python-asennuksen ilman yhtäkään `isovm.exe`-tiedostoa.
+- **Automaattinen käyttöönotto:** Lisää asennuskansion PATH-ympäristömuuttujaan (ja poistaa sen siististi asennuksen poistossa), luo Käynnistä-valikon ja työpöydän pikakuvakkeet `isovm.bat`-käynnistimelle sekä alustaa automaattisesti 16 GiB sparse `vms\default\disk.isodisk` -virtuaalilevyn (myös silloin, kun natiivi `isovm.exe`-komponentti on jätetty pois).
+- **Käynnistys `isovm.bat`-käynnistimellä:**
+  - Ilman parametreja (`isovm` tai pikakuvakkeen / `isovm.bat` / `Run-IsoVM.bat` tuplaklikkaus) avautuu interaktiivinen valikko: **Web / Multi-OS**, **GUI**, **Headless**, **Offline HTML** ja **Asetukset**.
+  - Komentoriviltä toimivat suoraan käynnistys- ja CLI-komennot:
+    ```powershell
+    isovm              # Avaa interaktiivisen valikon
+    isovm --web        # Käynnistä selainpohjainen Multi-OS-käyttöliittymä (isovm.py)
+    isovm --gui        # Käynnistä natiivi graafinen 2D-ikkuna (bin\isovm.exe)
+    isovm --headless   # Käynnistä natiivi sarjakonsoli (bin\isovm.exe)
+    isovm info         # Näytä asennuksen tila, RAM ja hiekkalaatikon tiedot
+    ```
 
-### Linux (ei `sudo`-oikeuksia)
+> **100 % siirrettävä USB-tikkuasennus:** Lataa valmis `isovm-windows-x86_64.zip` suoraan [Releases-sivulta](https://github.com/reprepo/Hypermachine/releases/latest), pura USB-tikulle ja tuplaklikkaa `isovm.bat` tai `Run-IsoVM.bat` (sisältää `isovm.bat`, `Run-IsoVM.bat`, `isovm.html`, `isovm.py`, `bin\isovm.exe`, Linux-kuvat ja oletusprofiilin).
+
+### Linux (ei `sudo`-oikeuksia — yhtenäinen `isovm.sh`-käynnistin)
 ```bash
 curl -fsSL https://raw.githubusercontent.com/reprepo/Hypermachine/main/scripts/install.sh | bash
 ```
-Skripti asentaa valmiin `isovm`-binäärin ja Linux-kuvat kansioon `~/.local/share/isovm`, linkittää `~/.local/bin/isovm`:n ja luo käynnistysskriptin `~/.local/share/isovm/run-isovm.sh`.
+Skripti asentaa yhtenäisen `isovm.sh`-käynnistimen, `isovm.html`- ja `isovm.py`-tiedostot, Linux-kuvat ja natiivin `bin/isovm`-binäärin kansioon `~/.local/share/isovm`, alustaa 16 GiB sparse `vms/default/disk.isodisk` -levyn sekä linkittää `~/.local/bin/isovm` → `isovm.sh`.
+
+- **Asennus ilman natiivia Rust-binääriä (`--no-native`):** Jos haluat asentaa IsoVM:n pelkällä selain/Python-moottorilla ilman natiivia `bin/isovm`-binääriä (vastaa Windows-asennusohjelman valinnaista komponenttia):
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/reprepo/Hypermachine/main/scripts/install.sh | bash -s -- --no-native
+  ```
+- **Käynnistys:** Komento `isovm` ilman parametreja avaa saman interaktiivisen valikon kuin Windowsissa (`Web / Multi-OS`, `GUI`, `Headless`, `Offline HTML`, `Asetukset`). Argumenteilla (`isovm --web`, `isovm --gui`, `isovm --headless`, `isovm info`, `isovm run ...`) komentorivikutsut välittyvät suoraan eteenpäin.
 
 ---
 
@@ -80,7 +96,7 @@ python portable/isovm.py --mode tk --ram 512 --disk ./disk.isodisk
 
 ## Julkaisujen eheyden ja alkuperän varmistaminen (100 % ilmainen kryptografinen todennus)
 
-Kaikki GitHub Releases -julkaisut julkaistaan SHA-256-tarkistussummien (`SHA256SUMS.txt`), **Sigstore Cosign** -avaimettoman allekirjoituksen (`SHA256SUMS.txt.bundle`) ja **GitHub SLSA Build Provenance** -attesoinnin kanssa. Asennusskriptit `install.ps1` ja `install.sh` tarkistavat SHA-256-tiivisteet automaattisesti `SHA256SUMS.txt`-tiedostoa vasten.
+Kaikki GitHub Releases -julkaisut (mukaan lukien `IsoVM-Setup-x86_64.exe`, siirrettävät ZIP/TAR.GZ-paketit sekä `isovm.html` / Python-tiedostot) julkaistaan SHA-256-tarkistussummien (`SHA256SUMS.txt`), **Sigstore Cosign** -avaimettoman allekirjoituksen (`SHA256SUMS.txt.bundle`) ja **GitHub SLSA Build Provenance** -attesoinnin kanssa. Linuxin `install.sh`-asennusskripti tarkistaa SHA-256-tiivisteen automaattisesti `SHA256SUMS.txt`-tiedostoa vasten.
 
 - **SHA-256-tarkistus (Linux / macOS):**
   ```bash
@@ -88,13 +104,15 @@ Kaikki GitHub Releases -julkaisut julkaistaan SHA-256-tarkistussummien (`SHA256S
   ```
 - **SHA-256-tarkistus (Windows 10/11 PowerShell):**
   ```powershell
+  Get-FileHash .\IsoVM-Setup-x86_64.exe -Algorithm SHA256
   Get-FileHash .\isovm-windows-x86_64.zip -Algorithm SHA256
   # Vertaa tulosta tiedoston SHA256SUMS.txt vastaavaan riviin
   ```
 - **GitHub SLSA Build Provenance -todennus (`gh` CLI):**
   ```bash
-  gh attestation verify isovm.html --owner reprepo
+  gh attestation verify IsoVM-Setup-x86_64.exe --owner reprepo
   gh attestation verify isovm-windows-x86_64.zip --owner reprepo
+  gh attestation verify isovm.html --owner reprepo
   ```
 - **Sigstore Cosign -allekirjoituksen todennus (`SHA256SUMS.txt`):**
   ```bash
@@ -197,7 +215,7 @@ isovm run --config vms/win11/vm.toml --vnc 127.0.0.1:0
 
 ---
 
-## Kääntäminen lähdekoodista & Windows-ristiinkäännös
+## Kääntäminen lähdekoodista & Windows-asennusohjelman rakentaminen
 
 ```bash
 # Testaa koko workspace (69 testiä, 8 cratea)
@@ -209,5 +227,23 @@ cargo build --target x86_64-pc-windows-gnullvm --release -p isovm-cli
 # Paketoi valmis siirrettävä Windows-kansio (dist/IsoVM-windows-x86_64/)
 ./scripts/build-portable.sh
 ```
+
+### Windows Inno Setup -asennusohjelman (`IsoVM-Setup-x86_64.exe`) rakentaminen
+
+- **Linux / macOS (Wine + Inno Setup `ISCC` + Authenticode-allekirjoitus `scripts/sign-windows.sh`):**
+  ```bash
+  # Rakentaa dist/IsoVM-Setup-x86_64.exe -asennusohjelman installer/isovm.iss -skriptistä
+  # Winen ja ISCC:n avulla sekä allekirjoittaa binäärit Authenticode-allekirjoituksella
+  # (scripts/sign-windows.sh)
+  ./scripts/build-installer.sh
+  ```
+- **Windows (PowerShell + natiivi Inno Setup `ISCC.exe`):**
+  ```powershell
+  # Kääntää isovm.exe:n ja rakentaa dist\IsoVM-Setup-x86_64.exe -asennusohjelman
+  .\scripts\build-installer.ps1
+
+  # Käytä jo valmiiksi käännettyä binääriä (ohita cargo build)
+  .\scripts\build-installer.ps1 -SkipBuild
+  ```
 
 Tarkempi arkkitehtuurikuvaus löytyy tiedostosta [ARCHITECTURE.md](ARCHITECTURE.md).

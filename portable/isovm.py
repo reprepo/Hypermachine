@@ -13,6 +13,9 @@ Subcommands (optional; default is `run`):
   run              Boot IsoVM (default when invoked with no arguments).
   info             Display available engines, payload source/sizes, and data directory.
   extract --out D  Extract isovm_wasm.wasm, fw_jump.bin, linux-rv64-Image, initramfs.cpio.gz.
+  init [dir]       Initialize a VM profile directory (vm.toml, snapshots/, disk.isodisk).
+  init-disk PATH   Create a binary-compatible sparse .isodisk image.
+  disk create PATH Alias for `init-disk` compatible with `isovm disk create`.
 """
 
 from __future__ import annotations
@@ -40,6 +43,7 @@ import threading
 import time
 import urllib.parse
 import webbrowser
+import zlib
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -96,10 +100,14 @@ def default_data_dir() -> Path:
 
 def parse_ram_mb(raw: str) -> int:
     text = str(raw).strip().upper()
-    if text.endswith("GB"):
+    if text.endswith("GIB"):
+        mb = int(float(text[:-3]) * 1024)
+    elif text.endswith("GB"):
         mb = int(float(text[:-2]) * 1024)
     elif text.endswith("G"):
         mb = int(float(text[:-1]) * 1024)
+    elif text.endswith("MIB"):
+        mb = int(float(text[:-3]))
     elif text.endswith("MB"):
         mb = int(float(text[:-2]))
     elif text.endswith("M"):
@@ -133,6 +141,59 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
         except OSError:
             pass
         raise
+
+
+ISODISK_MAGIC = b"ISODISK\0"
+ISODISK_VERSION = 1
+ISODISK_BLOCK_SIZE = 65536
+ISODISK_HEADER_SIZE = 4096
+ISODISK_L2_ENTRIES = ISODISK_BLOCK_SIZE // 8  # 8192
+
+
+def create_sparse_isodisk(path: Path, size_gb: int = 16, force: bool = False) -> bool:
+    """Create a binary-compatible sparse CoW .isodisk image using only Python stdlib.
+
+    Matches the on-disk format of `crates/vm-storage/src/cow_disk.rs` byte-for-byte.
+    Returns True if created/overwritten, or False if the file already existed and
+    `force` is False.
+    """
+    if size_gb <= 0:
+        raise ValueError("--size-gb must be greater than zero")
+
+    target = Path(path)
+    if target.exists() and not force:
+        return False
+
+    virtual_size = int(size_gb) * 1024 * 1024 * 1024
+    num_blocks = (virtual_size + ISODISK_BLOCK_SIZE - 1) // ISODISK_BLOCK_SIZE
+    l1_entries = (num_blocks + ISODISK_L2_ENTRIES - 1) // ISODISK_L2_ENTRIES
+    if l1_entries > 0xFFFFFFFF:
+        raise ValueError("virtual disk size exceeds L1 capacity")
+
+    l1_offset = ISODISK_HEADER_SIZE
+    l1_raw_bytes = l1_entries * 8
+    l1_min_bytes = max(l1_raw_bytes, ISODISK_HEADER_SIZE)
+    l1_disk_size = (l1_min_bytes + ISODISK_HEADER_SIZE - 1) & ~(ISODISK_HEADER_SIZE - 1)
+
+    header = bytearray(ISODISK_HEADER_SIZE)
+    struct.pack_into(
+        "<8sIIQQIII",
+        header,
+        0,
+        ISODISK_MAGIC,
+        ISODISK_VERSION,
+        ISODISK_BLOCK_SIZE,
+        virtual_size,
+        l1_offset,
+        l1_entries,
+        0,  # flags
+        0,  # backing_path_len
+    )
+    crc = zlib.crc32(memoryview(header)[: ISODISK_HEADER_SIZE - 4]) & 0xFFFFFFFF
+    struct.pack_into("<I", header, ISODISK_HEADER_SIZE - 4, crc)
+
+    atomic_write_bytes(target, bytes(header) + (b"\x00" * l1_disk_size))
+    return True
 
 
 def atomic_write_stream(path: Path, rfile, content_length: int) -> int:
@@ -3094,6 +3155,98 @@ def cmd_extract(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_init_disk(args: argparse.Namespace) -> int:
+    disk_path = Path(args.path).expanduser()
+    try:
+        created = create_sparse_isodisk(disk_path, size_gb=args.size_gb, force=args.force)
+    except ValueError as exc:
+        sys.stderr.write(f"Error: {exc}\n")
+        return 1
+    except OSError as exc:
+        sys.stderr.write(f"Error creating disk {disk_path}: {exc}\n")
+        return 1
+
+    if not created:
+        print(f"Disk already exists (use --force to overwrite): {disk_path}")
+        return 0
+
+    print(f"Created sparse CoW disk {disk_path} ({args.size_gb} GiB virtual)")
+    return 0
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    try:
+        ram_mb = parse_ram_mb(args.ram)
+    except ValueError as exc:
+        sys.stderr.write(f"Error: invalid --ram value '{args.ram}': {exc}\n")
+        return 1
+
+    if args.disk_size_gb < 0:
+        sys.stderr.write("Error: --disk-size-gb must be >= 0\n")
+        return 1
+
+    vm_dir = Path(args.dir).expanduser()
+    snapshots_dir = vm_dir / "snapshots"
+    try:
+        snapshots_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        sys.stderr.write(f"Error creating directory {snapshots_dir}: {exc}\n")
+        return 1
+
+    disk_path = vm_dir / "disk.isodisk"
+    if args.disk_size_gb > 0:
+        try:
+            created_disk = create_sparse_isodisk(disk_path, size_gb=args.disk_size_gb, force=False)
+        except (ValueError, OSError) as exc:
+            sys.stderr.write(f"Error creating disk {disk_path}: {exc}\n")
+            return 1
+        if created_disk:
+            print(f"Created sparse CoW disk {disk_path} ({args.disk_size_gb} GiB virtual)")
+        else:
+            print(f"Disk already exists, keeping existing file: {disk_path}")
+
+    toml_path = vm_dir / "vm.toml"
+    if toml_path.exists():
+        print(f"VM config already exists, keeping existing file: {toml_path}")
+    else:
+        vm_name = vm_dir.name or "default"
+        disk_line = 'disk = "disk.isodisk"\n' if (args.disk_size_gb > 0 or disk_path.exists()) else ""
+        toml_content = (
+            "[vm]\n"
+            f"name = {json.dumps(vm_name)}\n"
+            f"ram_mb = {ram_mb}\n"
+            'cpu_mode = "interpreter"\n'
+            'backend = "rv64"\n'
+            f"{disk_line}"
+            'os = "linux"\n'
+            "cpus = 1\n"
+            'accel = "auto"\n'
+            'firmware_mode = "auto"\n'
+            "tpm = false\n"
+            "\n"
+            "[network]\n"
+            "enabled = false\n"
+            "block_lan = true\n"
+            "\n"
+            "[display]\n"
+            "headless = false\n"
+            "width = 1024\n"
+            "height = 768\n"
+            "\n"
+            "[sandbox]\n"
+            "enabled = true\n"
+            "two_process = true\n"
+        )
+        try:
+            atomic_write_bytes(toml_path, toml_content.encode("utf-8"))
+        except OSError as exc:
+            sys.stderr.write(f"Error writing {toml_path}: {exc}\n")
+            return 1
+        print(f"Initialized IsoVM profile at {toml_path}")
+
+    return 0
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     bundle = discover_payloads(args.html, args.wasm, args.images_dir)
     if bundle is None:
@@ -3172,6 +3325,66 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_source_args(p_ext)
     p_ext.set_defaults(func=cmd_extract)
 
+    # init
+    default_vm_dir = str(default_data_dir() / "vms" / "default")
+    p_init = sub.add_parser(
+        "init",
+        help="Initialize a VM profile directory with snapshots/, vm.toml, and optional disk.isodisk",
+    )
+    p_init.add_argument(
+        "dir",
+        nargs="?",
+        default=default_vm_dir,
+        help=f"Target VM profile directory (default: {default_vm_dir})",
+    )
+    p_init.add_argument(
+        "--ram",
+        default="512M",
+        help="Guest RAM size (e.g. 512M, 1G, 2048; default: 512M)",
+    )
+    p_init.add_argument(
+        "--disk-size-gb",
+        type=int,
+        default=16,
+        help="Initial sparse CoW disk size in GiB (0 to skip creating disk.isodisk; default: 16)",
+    )
+    p_init.set_defaults(func=cmd_init)
+
+    # init-disk
+    p_init_disk = sub.add_parser("init-disk", help="Create a sparse CoW .isodisk image")
+    p_init_disk.add_argument("path", help="Output .isodisk file path")
+    p_init_disk.add_argument(
+        "--size-gb",
+        type=int,
+        default=16,
+        help="Virtual disk size in GiB (default: 16)",
+    )
+    p_init_disk.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite existing file if it already exists",
+    )
+    p_init_disk.set_defaults(func=cmd_init_disk)
+
+    # disk (compatible with `isovm disk create`)
+    p_disk = sub.add_parser("disk", help="Manage .isodisk sparse CoW disk images")
+    disk_sub = p_disk.add_subparsers(dest="disk_command")
+    p_disk_create = disk_sub.add_parser("create", help="Create a sparse CoW .isodisk image")
+    p_disk_create.add_argument("path", help="Output .isodisk file path")
+    p_disk_create.add_argument(
+        "--size-gb",
+        type=int,
+        default=16,
+        help="Virtual disk size in GiB (default: 16)",
+    )
+    p_disk_create.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite existing file if it already exists",
+    )
+    p_disk_create.set_defaults(func=cmd_init_disk)
+    p_disk.set_defaults(func=lambda _args, _p=p_disk: (_p.print_help() or 0))
+
     return parser
 
 
@@ -3180,7 +3393,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     # Allow invoking `python isovm.py` with no arguments OR `python isovm.py --mode headless`
     # without having to type the `run` subcommand explicitly.
-    subcommands = {"run", "info", "extract"}
+    subcommands = {"run", "info", "extract", "init", "init-disk", "disk"}
     if not raw_argv:
         raw_argv = ["run"]
     elif raw_argv[0] not in subcommands and raw_argv[0] not in ("-h", "--help"):

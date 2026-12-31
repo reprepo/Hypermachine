@@ -1,0 +1,18 @@
+[vm]
+name = "default"
+ram_mb = 512
+cpu_mode = "jit"
+backend = "rv64"
+
+[network]
+enabled = false
+block_lan = true
+
+[display]
+headless = false
+width = 1024
+height = 768
+
+[sandbox]
+enabled = true
+two_process = true

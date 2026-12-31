@@ -23,141 +23,6 @@ jobs:
             images/linux-rv64-Image
             images/initramfs.cpio.gz
 
-  test-linux:
-    needs: [prepare-guest-images]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/download-artifact@v4
-        with:
-          name: guest-images
-          path: images
-      - name: Run workspace tests
-        run: cargo test --workspace
-      - name: Build release binary (Linux)
-        run: cargo build --release -p isovm-cli
-      - name: Package self-contained Linux portable archive
-        run: |
-          PKG=dist/isovm-linux-x86_64
-          mkdir -p "$PKG/images" "$PKG/vms/default/snapshots"
-          cp target/release/isovm "$PKG/isovm"
-          cp images/fw_jump.bin images/linux-rv64-Image images/initramfs.cpio.gz "$PKG/images/"
-          cp scripts/install.sh scripts/fetch-images.sh scripts/setup-x86.sh README.md "$PKG/"
-          cat << 'EOF' > "$PKG/vms/default/vm.toml"
-          [vm]
-          name = "default"
-          ram_mb = 512
-          cpu_mode = "jit"
-          backend = "rv64"
-
-          [network]
-          enabled = false
-          block_lan = true
-
-          [display]
-          headless = false
-          width = 1024
-          height = 768
-
-          [sandbox]
-          enabled = true
-          two_process = true
-          EOF
-          cat << 'EOF' > "$PKG/run-isovm.sh"
-          #!/usr/bin/env bash
-          DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-          if [ ! -f "$DIR/vms/default/disk.isodisk" ]; then
-            "$DIR/isovm" disk create "$DIR/vms/default/disk.isodisk" --size-gb 16 >/dev/null
-          fi
-          exec "$DIR/isovm" run \
-            --config "$DIR/vms/default/vm.toml" \
-            --firmware "$DIR/images/fw_jump.bin" \
-            --kernel "$DIR/images/linux-rv64-Image" \
-            --initrd "$DIR/images/initramfs.cpio.gz" \
-            --disk "$DIR/vms/default/disk.isodisk" \
-            "$@"
-          EOF
-          chmod +x "$PKG/isovm" "$PKG/run-isovm.sh" "$PKG/install.sh" "$PKG/fetch-images.sh" "$PKG/setup-x86.sh"
-          tar -czf dist/isovm-linux-x86_64.tar.gz -C dist isovm-linux-x86_64
-      - uses: actions/upload-artifact@v4
-        with:
-          name: isovm-linux-x86_64
-          path: dist/isovm-linux-x86_64.tar.gz
-
-  test-windows:
-    needs: [prepare-guest-images]
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/download-artifact@v4
-        with:
-          name: guest-images
-          path: images
-      - name: Run workspace tests (Windows)
-        run: cargo test --workspace
-      - name: Build release binary (Windows)
-        run: cargo build --release -p isovm-cli
-      - name: Package self-contained Windows portable ZIP
-        shell: pwsh
-        run: |
-          $Pkg = "dist/IsoVM-windows-x86_64"
-          New-Item -ItemType Directory -Force -Path "$Pkg/images", "$Pkg/vms/default/snapshots" | Out-Null
-          Copy-Item target/release/isovm.exe "$Pkg/isovm.exe"
-          Copy-Item images/fw_jump.bin, images/linux-rv64-Image, images/initramfs.cpio.gz "$Pkg/images/"
-          Copy-Item scripts/install.ps1 "$Pkg/install.ps1"
-          Copy-Item scripts/setup-x86.ps1 "$Pkg/setup-x86.ps1"
-          Copy-Item README.md "$Pkg/README.md"
-
-          @"
-          [vm]
-          name = "default"
-          ram_mb = 512
-          cpu_mode = "jit"
-          backend = "rv64"
-
-          [network]
-          enabled = false
-          block_lan = true
-
-          [display]
-          headless = false
-          width = 1024
-          height = 768
-
-          [sandbox]
-          enabled = true
-          two_process = true
-          "@ | Set-Content -Path "$Pkg/vms/default/vm.toml" -Encoding UTF8
-
-          @"
-          @echo off
-          cd /d "%~dp0"
-          if not exist vms\default\disk.isodisk (
-            isovm.exe disk create vms\default\disk.isodisk --size-gb 16
-          )
-          isovm.exe run --config vms\default\vm.toml --firmware images\fw_jump.bin --kernel images\linux-rv64-Image --initrd images\initramfs.cpio.gz --disk vms\default\disk.isodisk %*
-          pause
-          "@ | Set-Content -Path "$Pkg/Run-IsoVM.bat" -Encoding ASCII
-
-          @"
-          @echo off
-          cd /d "%~dp0"
-          if not exist vms\default\disk.isodisk (
-            isovm.exe disk create vms\default\disk.isodisk --size-gb 16
-          )
-          isovm.exe run --headless --config vms\default\vm.toml --firmware images\fw_jump.bin --kernel images\linux-rv64-Image --initrd images\initramfs.cpio.gz --disk vms\default\disk.isodisk %*
-          "@ | Set-Content -Path "$Pkg/Run-IsoVM-Headless.bat" -Encoding ASCII
-
-          Compress-Archive -Path "$Pkg/*" -DestinationPath dist/isovm-windows-x86_64.zip -Force
-      - uses: actions/upload-artifact@v4
-        with:
-          name: isovm-windows-x86_64
-          path: dist/isovm-windows-x86_64.zip
-
   build-non-exe:
     needs: [prepare-guest-images]
     runs-on: ubuntu-latest
@@ -192,6 +57,121 @@ jobs:
             dist/non-exe/isovm.py
             dist/non-exe/isovm-standalone.py
 
+  test-linux:
+    needs: [prepare-guest-images, build-non-exe]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
+        with:
+          name: guest-images
+          path: images
+      - uses: actions/download-artifact@v4
+        with:
+          name: isovm-non-exe
+          path: dist/non-exe
+      - name: Run workspace tests
+        run: cargo test --workspace
+      - name: Build release binary (Linux)
+        run: cargo build --release -p isovm-cli
+      - name: Package unified Linux portable archive
+        run: |
+          PKG=dist/isovm-linux-x86_64
+          mkdir -p "$PKG/bin" "$PKG/images" "$PKG/scripts" "$PKG/vms/default/snapshots"
+          cp installer/isovm.sh "$PKG/isovm.sh"
+          cp target/release/isovm "$PKG/bin/isovm"
+          cp dist/non-exe/isovm.html "$PKG/isovm.html"
+          cp dist/non-exe/isovm.py "$PKG/isovm.py"
+          cp images/fw_jump.bin images/linux-rv64-Image images/initramfs.cpio.gz "$PKG/images/"
+          cp scripts/install.sh scripts/fetch-images.sh scripts/setup-x86.sh "$PKG/scripts/"
+          cp installer/default-vm.toml "$PKG/vms/default/vm.toml"
+          cp README.md "$PKG/README.md"
+          cat << 'EOF' > "$PKG/run-isovm.sh"
+          #!/usr/bin/env bash
+          DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+          exec "$DIR/isovm.sh" "$@"
+          EOF
+          chmod +x \
+            "$PKG/isovm.sh" \
+            "$PKG/run-isovm.sh" \
+            "$PKG/bin/isovm" \
+            "$PKG/scripts/install.sh" \
+            "$PKG/scripts/fetch-images.sh" \
+            "$PKG/scripts/setup-x86.sh"
+          tar -czf dist/isovm-linux-x86_64.tar.gz -C dist isovm-linux-x86_64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: isovm-linux-x86_64
+          path: dist/isovm-linux-x86_64.tar.gz
+
+  test-windows:
+    needs: [prepare-guest-images, build-non-exe]
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
+        with:
+          name: guest-images
+          path: images
+      - uses: actions/download-artifact@v4
+        with:
+          name: isovm-non-exe
+          path: dist/non-exe
+      - name: Run workspace tests (Windows)
+        run: cargo test --workspace
+      - name: Build release binary (Windows)
+        run: cargo build --release -p isovm-cli
+      - name: Package self-contained Windows portable ZIP
+        shell: pwsh
+        run: |
+          $Pkg = "dist/IsoVM-windows-x86_64"
+          New-Item -ItemType Directory -Force -Path "$Pkg/bin", "$Pkg/images", "$Pkg/scripts", "$Pkg/vms/default/snapshots" | Out-Null
+          Copy-Item installer/isovm.bat "$Pkg/isovm.bat"
+          Copy-Item installer/Run-IsoVM.bat "$Pkg/Run-IsoVM.bat"
+          Copy-Item target/release/isovm.exe "$Pkg/bin/isovm.exe"
+          Copy-Item dist/non-exe/isovm.html "$Pkg/isovm.html"
+          Copy-Item dist/non-exe/isovm.py "$Pkg/isovm.py"
+          Copy-Item images/fw_jump.bin, images/linux-rv64-Image, images/initramfs.cpio.gz "$Pkg/images/"
+          Copy-Item scripts/setup-x86.ps1 "$Pkg/scripts/setup-x86.ps1"
+          Copy-Item installer/default-vm.toml "$Pkg/vms/default/vm.toml"
+          Copy-Item README.md "$Pkg/README.md"
+          Compress-Archive -Path "$Pkg/*" -DestinationPath dist/isovm-windows-x86_64.zip -Force
+      - name: Build Windows Inno Setup installer (IsoVM-Setup-x86_64.exe)
+        shell: pwsh
+        run: |
+          $candidates = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6",
+            "${env:ProgramFiles}\Inno Setup 6",
+            "${env:LOCALAPPDATA}\Programs\Inno Setup 6"
+          )
+          if (-not (Get-Command ISCC.exe -ErrorAction SilentlyContinue)) {
+            $isccDir = $candidates | Where-Object { Test-Path (Join-Path $_ "ISCC.exe") } | Select-Object -First 1
+            if (-not $isccDir) {
+              choco install innosetup -y
+              $isccDir = $candidates | Where-Object { Test-Path (Join-Path $_ "ISCC.exe") } | Select-Object -First 1
+            }
+            if ($isccDir) {
+              $env:PATH = "$isccDir;$env:PATH"
+            }
+          }
+          Copy-Item dist/non-exe/isovm.html portable/isovm.html -Force
+          .\scripts\build-installer.ps1 -SkipBuild
+          if (-not (Test-Path "dist/IsoVM-Setup-x86_64.exe")) {
+            throw "Expected installer dist/IsoVM-Setup-x86_64.exe was not generated."
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: isovm-windows-x86_64
+          path: dist/isovm-windows-x86_64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: isovm-windows-installer
+          path: dist/IsoVM-Setup-x86_64.exe
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [test-linux, test-windows, build-non-exe]
@@ -207,12 +187,14 @@ jobs:
       - name: Stage flat release files and generate SHA256SUMS.txt
         run: |
           mkdir -p release-files
+          cp artifacts/isovm-windows-installer/IsoVM-Setup-x86_64.exe release-files/
           cp artifacts/isovm-linux-x86_64/isovm-linux-x86_64.tar.gz release-files/
           cp artifacts/isovm-windows-x86_64/isovm-windows-x86_64.zip release-files/
           cp artifacts/isovm-non-exe/isovm.html release-files/
           cp artifacts/isovm-non-exe/isovm.py release-files/
           cp artifacts/isovm-non-exe/isovm-standalone.py release-files/
           (cd release-files && LC_ALL=C sha256sum -- \
+            IsoVM-Setup-x86_64.exe \
             isovm-linux-x86_64.tar.gz \
             isovm-windows-x86_64.zip \
             isovm.html \
@@ -230,6 +212,7 @@ jobs:
         uses: actions/attest-build-provenance@v2
         with:
           subject-path: |
+            release-files/IsoVM-Setup-x86_64.exe
             release-files/isovm-linux-x86_64.tar.gz
             release-files/isovm-windows-x86_64.zip
             release-files/isovm.html
