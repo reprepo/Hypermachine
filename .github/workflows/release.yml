@@ -44,7 +44,7 @@ jobs:
           mkdir -p "$PKG/images" "$PKG/vms/default/snapshots"
           cp target/release/isovm "$PKG/isovm"
           cp images/fw_jump.bin images/linux-rv64-Image images/initramfs.cpio.gz "$PKG/images/"
-          cp scripts/install.sh scripts/fetch-images.sh README.md "$PKG/"
+          cp scripts/install.sh scripts/fetch-images.sh scripts/setup-x86.sh README.md "$PKG/"
           cat << 'EOF' > "$PKG/vms/default/vm.toml"
           [vm]
           name = "default"
@@ -79,7 +79,7 @@ jobs:
             --disk "$DIR/vms/default/disk.isodisk" \
             "$@"
           EOF
-          chmod +x "$PKG/isovm" "$PKG/run-isovm.sh" "$PKG/install.sh" "$PKG/fetch-images.sh"
+          chmod +x "$PKG/isovm" "$PKG/run-isovm.sh" "$PKG/install.sh" "$PKG/fetch-images.sh" "$PKG/setup-x86.sh"
           tar -czf dist/isovm-linux-x86_64.tar.gz -C dist isovm-linux-x86_64
       - uses: actions/upload-artifact@v4
         with:
@@ -109,6 +109,7 @@ jobs:
           Copy-Item target/release/isovm.exe "$Pkg/isovm.exe"
           Copy-Item images/fw_jump.bin, images/linux-rv64-Image, images/initramfs.cpio.gz "$Pkg/images/"
           Copy-Item scripts/install.ps1 "$Pkg/install.ps1"
+          Copy-Item scripts/setup-x86.ps1 "$Pkg/setup-x86.ps1"
           Copy-Item README.md "$Pkg/README.md"
 
           @"
