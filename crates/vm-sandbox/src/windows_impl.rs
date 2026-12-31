@@ -1,9 +1,12 @@
 //! Zero-admin Windows user-space sandboxing:
-//! Job Objects, Restricted Tokens + Low Integrity Level, and Process Mitigation Policies.
+//! Job Objects, Restricted Tokens + Low Integrity Level, sanitized Unicode environment blocks,
+//! and Process Mitigation Policies.
 
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::Path;
+use std::process::Child;
 use std::sync::Mutex;
 
 use windows_sys::Win32::Foundation::{
@@ -19,10 +22,10 @@ use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicUIRestrictions,
     JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
     JOBOBJECT_BASIC_UI_RESTRICTIONS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_JOB_MEMORY,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_UILIMIT_DESKTOP,
+    JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION,
+    JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_UILIMIT_DESKTOP,
     JOB_OBJECT_UILIMIT_DISPLAYSETTINGS, JOB_OBJECT_UILIMIT_EXITWINDOWS,
-    JOB_OBJECT_UILIMIT_GLOBALATOMS, JOB_OBJECT_UILIMIT_READCLIPBOARD,
+    JOB_OBJECT_UILIMIT_GLOBALATOMS, JOB_OBJECT_UILIMIT_HANDLES, JOB_OBJECT_UILIMIT_READCLIPBOARD,
     JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS, JOB_OBJECT_UILIMIT_WRITECLIPBOARD,
 };
 use windows_sys::Win32::System::SystemServices::{
@@ -33,14 +36,36 @@ use windows_sys::Win32::System::Threading::{
     CreateProcessAsUserW, CreateProcessW, GetCurrentProcess, GetExitCodeProcess, OpenProcessToken,
     ProcessASLRPolicy, ProcessChildProcessPolicy, ProcessDEPPolicy, ProcessDynamicCodePolicy,
     ResumeThread, SetProcessMitigationPolicy, TerminateProcess, WaitForSingleObject,
-    CREATE_SUSPENDED, INFINITE, PROCESS_INFORMATION, STARTUPINFOW,
+    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, INFINITE, PROCESS_INFORMATION, STARTUPINFOW,
 };
 
-use crate::{format_windows_command_line, SandboxConfig, SandboxError, SandboxStatus};
+use crate::{
+    build_windows_env_block, format_windows_command_line, sanitized_env_allowlist, SandboxConfig,
+    SandboxError, SandboxStatus,
+};
 
 /// Keeps self-assigned Job Object handles open for the lifetime of the process so
 /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` does not terminate the process prematurely.
 static SELF_JOB_HANDLES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// Windows Job Object RAII guard for external child processes (e.g., QEMU / swtpm).
+pub(crate) struct WindowsJobGuard {
+    job_handle: HANDLE,
+}
+
+// SAFETY: Win32 Job Object handles are kernel handles safe to send across threads.
+unsafe impl Send for WindowsJobGuard {}
+
+impl Drop for WindowsJobGuard {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.job_handle.is_null() {
+                CloseHandle(self.job_handle);
+                self.job_handle = std::ptr::null_mut();
+            }
+        }
+    }
+}
 
 /// Windows sandboxed worker process handle (holds both Process and Job Object handles).
 pub(crate) struct WindowsChild {
@@ -125,7 +150,8 @@ fn path_to_wide_null(path: &Path) -> Vec<u16> {
         .collect()
 }
 
-/// Create and configure a Windows Job Object with memory, active-process, kill-on-close, and UI limits.
+/// Create and configure a Windows Job Object with memory, active-process, kill-on-close,
+/// die-on-unhandled-exception, and strict UI/handle limits.
 fn create_sandbox_job(config: &SandboxConfig) -> Result<HANDLE, SandboxError> {
     let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
     if job.is_null() {
@@ -135,7 +161,8 @@ fn create_sandbox_job(config: &SandboxConfig) -> Result<HANDLE, SandboxError> {
     let mut ext_limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
     ext_limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_JOB_MEMORY
         | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
-        | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
     ext_limits.BasicLimitInformation.ActiveProcessLimit = 1;
     ext_limits.JobMemoryLimit = usize::try_from(config.memory_limit_bytes()).unwrap_or(usize::MAX);
 
@@ -162,7 +189,8 @@ fn create_sandbox_job(config: &SandboxConfig) -> Result<HANDLE, SandboxError> {
             | JOB_OBJECT_UILIMIT_EXITWINDOWS
             | JOB_OBJECT_UILIMIT_GLOBALATOMS
             | JOB_OBJECT_UILIMIT_DESKTOP
-            | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS,
+            | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
+            | JOB_OBJECT_UILIMIT_HANDLES,
     };
 
     let ok_ui = unsafe {
@@ -184,12 +212,61 @@ fn create_sandbox_job(config: &SandboxConfig) -> Result<HANDLE, SandboxError> {
     Ok(job)
 }
 
+/// Attach an external child process (e.g., QEMU or swtpm) to a dedicated Windows Job Object.
+pub(crate) fn attach_child_to_sandbox_job(
+    child: &Child,
+    memory_limit_bytes: Option<u64>,
+) -> Result<WindowsJobGuard, SandboxError> {
+    let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+    if job.is_null() {
+        return Err(last_error("CreateJobObjectW"));
+    }
+
+    let mut ext_limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+    let mut flags =
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+    if let Some(mem) = memory_limit_bytes {
+        flags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
+        ext_limits.JobMemoryLimit = usize::try_from(mem).unwrap_or(usize::MAX);
+    }
+    ext_limits.BasicLimitInformation.LimitFlags = flags;
+
+    let ok_limits = unsafe {
+        SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &ext_limits as *const _ as *const c_void,
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+    };
+    if ok_limits == FALSE {
+        let err = last_error("SetInformationJobObject(ExtendedLimit)");
+        unsafe {
+            CloseHandle(job);
+        }
+        return Err(err);
+    }
+
+    let child_handle = child.as_raw_handle() as HANDLE;
+    let ok_assign = unsafe { AssignProcessToJobObject(job, child_handle) };
+    if ok_assign == FALSE {
+        let err = last_error("AssignProcessToJobObject(external_child)");
+        unsafe {
+            CloseHandle(job);
+        }
+        return Err(err);
+    }
+
+    Ok(WindowsJobGuard { job_handle: job })
+}
+
 /// Create a restricted primary token with `DISABLE_MAX_PRIVILEGE` and Low Integrity Level (`S-1-16-4096`).
 fn create_low_integrity_restricted_token() -> Result<HANDLE, SandboxError> {
     let mut current_token: HANDLE = std::ptr::null_mut();
     let desired_access =
         TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT;
-    let ok_open = unsafe { OpenProcessToken(GetCurrentProcess(), desired_access, &mut current_token) };
+    let ok_open =
+        unsafe { OpenProcessToken(GetCurrentProcess(), desired_access, &mut current_token) };
     if ok_open == FALSE {
         return Err(last_error("OpenProcessToken"));
     }
@@ -215,7 +292,8 @@ fn create_low_integrity_restricted_token() -> Result<HANDLE, SandboxError> {
         return Err(last_error("CreateRestrictedToken"));
     }
 
-    // Apply Low Integrity Level SID ("S-1-16-4096")
+    // Apply Low Integrity Level SID ("S-1-16-4096") using a single contiguous, properly aligned
+    // buffer containing `TOKEN_MANDATORY_LABEL` immediately followed by the copied SID bytes.
     let low_integrity_sid_str = to_wide_null("S-1-16-4096");
     let mut low_sid: PSID = std::ptr::null_mut();
     let ok_sid = unsafe { ConvertStringSidToSidW(low_integrity_sid_str.as_ptr(), &mut low_sid) };
@@ -227,26 +305,48 @@ fn create_low_integrity_restricted_token() -> Result<HANDLE, SandboxError> {
         return Err(err);
     }
 
-    let tml = TOKEN_MANDATORY_LABEL {
-        Label: SID_AND_ATTRIBUTES {
-            Sid: low_sid,
-            Attributes: SE_GROUP_INTEGRITY as u32,
-        },
+    let sid_len = unsafe { GetLengthSid(low_sid) } as usize;
+    let header_len = std::mem::size_of::<TOKEN_MANDATORY_LABEL>();
+    let total_len = match header_len.checked_add(sid_len) {
+        Some(len) if u32::try_from(len).is_ok() => len,
+        _ => {
+            unsafe {
+                LocalFree(low_sid as HLOCAL);
+                CloseHandle(restricted);
+            }
+            return Err(SandboxError::InvalidConfig(
+                "TOKEN_MANDATORY_LABEL buffer length overflow".to_string(),
+            ));
+        }
     };
-    let info_len = (std::mem::size_of::<TOKEN_MANDATORY_LABEL>() as u32)
-        .saturating_add(unsafe { GetLengthSid(low_sid) });
+
+    // Allocate usize-aligned storage so both TOKEN_MANDATORY_LABEL (pointer-aligned) and
+    // the trailing SID (4-byte aligned; header_len is a multiple of pointer size) are aligned.
+    let word_count = total_len.div_ceil(std::mem::size_of::<usize>());
+    let mut buf = vec![0usize; word_count];
+    let base_ptr = buf.as_mut_ptr() as *mut u8;
+    let sid_dst = unsafe { base_ptr.add(header_len) };
+
+    unsafe {
+        std::ptr::copy_nonoverlapping(low_sid as *const u8, sid_dst, sid_len);
+        let tml = TOKEN_MANDATORY_LABEL {
+            Label: SID_AND_ATTRIBUTES {
+                Sid: sid_dst as PSID,
+                Attributes: SE_GROUP_INTEGRITY as u32,
+            },
+        };
+        std::ptr::write(base_ptr as *mut TOKEN_MANDATORY_LABEL, tml);
+        LocalFree(low_sid as HLOCAL);
+    }
 
     let ok_set = unsafe {
         SetTokenInformation(
             restricted,
             TokenIntegrityLevel,
-            &tml as *const _ as *const c_void,
-            info_len,
+            base_ptr as *const c_void,
+            total_len as u32,
         )
     };
-    unsafe {
-        LocalFree(low_sid as HLOCAL);
-    }
 
     if ok_set == FALSE {
         let err = last_error("SetTokenInformation(TokenIntegrityLevel)");
@@ -346,7 +446,10 @@ fn apply_process_mitigations(config: &SandboxConfig, notes: &mut Vec<String>) ->
     (any_applied, dynamic_code_prohibited)
 }
 
-pub(crate) fn apply_self_sandbox(config: &SandboxConfig) -> Result<SandboxStatus, SandboxError> {
+pub(crate) fn apply_self_sandbox(
+    config: &SandboxConfig,
+    strict: bool,
+) -> Result<SandboxStatus, SandboxError> {
     let mut notes = Vec::new();
     let mut job_applied = false;
 
@@ -359,16 +462,20 @@ pub(crate) fn apply_self_sandbox(config: &SandboxConfig) -> Result<SandboxStatus
                     guard.push(job as usize);
                 }
             } else {
-                let code = unsafe { GetLastError() };
+                let err = last_error("AssignProcessToJobObject(self)");
                 unsafe {
                     CloseHandle(job);
                 }
-                notes.push(format!(
-                    "AssignProcessToJobObject(self) failed (win32 error {code})"
-                ));
+                if strict {
+                    return Err(err);
+                }
+                notes.push(format!("{err}"));
             }
         }
         Err(err) => {
+            if strict {
+                return Err(err);
+            }
             notes.push(format!("Job Object creation skipped: {err}"));
         }
     }
@@ -396,45 +503,73 @@ pub(crate) fn spawn_sandboxed_worker(
     exe: &Path,
     args: &[String],
     config: &SandboxConfig,
+    strict: bool,
 ) -> Result<WindowsChild, SandboxError> {
     let job = create_sandbox_job(config)?;
 
     let app_wide = path_to_wide_null(exe);
     let cmdline_str = format_windows_command_line(exe, args);
     let mut cmdline_wide = to_wide_null(&cmdline_str);
+    let env_vars = sanitized_env_allowlist(false, &[]);
+    let env_block = build_windows_env_block(&env_vars);
+    let creation_flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT;
 
     let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
     si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
     let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
 
-    // Try launching suspended with Restricted Token + Low Integrity Level first.
+    // Launch suspended with Restricted Token + Low Integrity Level and sanitized Unicode environment.
     let mut spawned = false;
-    if let Ok(token) = create_low_integrity_restricted_token() {
-        let ok = unsafe {
-            CreateProcessAsUserW(
-                token,
-                app_wide.as_ptr(),
-                cmdline_wide.as_mut_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                FALSE,
-                CREATE_SUSPENDED,
-                std::ptr::null(),
-                std::ptr::null(),
-                &si,
-                &mut pi,
-            )
-        };
-        unsafe {
-            CloseHandle(token);
+    let mut restricted_err: Option<SandboxError> = None;
+    match create_low_integrity_restricted_token() {
+        Ok(token) => {
+            let ok = unsafe {
+                CreateProcessAsUserW(
+                    token,
+                    app_wide.as_ptr(),
+                    cmdline_wide.as_mut_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    FALSE,
+                    creation_flags,
+                    env_block.as_ptr() as *const c_void,
+                    std::ptr::null(),
+                    &si,
+                    &mut pi,
+                )
+            };
+            let err = if ok == FALSE {
+                Some(last_error("CreateProcessAsUserW"))
+            } else {
+                None
+            };
+            unsafe {
+                CloseHandle(token);
+            }
+            if let Some(e) = err {
+                restricted_err = Some(e);
+            } else {
+                spawned = true;
+            }
         }
-        if ok != FALSE {
-            spawned = true;
+        Err(err) => {
+            restricted_err = Some(err);
         }
     }
 
-    // Fallback to suspended CreateProcessW + Job Object if CreateProcessAsUserW is unavailable.
+    // Fail-closed in strict mode: never silently downgrade from Restricted Token to unrestricted CreateProcessW.
     if !spawned {
+        if strict {
+            unsafe {
+                CloseHandle(job);
+            }
+            return Err(restricted_err.unwrap_or_else(|| SandboxError::PlatformError {
+                operation: "CreateProcessAsUserW",
+                code: -1,
+                message: "restricted token spawn failed in strict mode".to_string(),
+            }));
+        }
+
         let mut fallback_cmdline = to_wide_null(&cmdline_str);
         let ok = unsafe {
             CreateProcessW(
@@ -443,8 +578,8 @@ pub(crate) fn spawn_sandboxed_worker(
                 std::ptr::null(),
                 std::ptr::null(),
                 FALSE,
-                CREATE_SUSPENDED,
-                std::ptr::null(),
+                creation_flags,
+                env_block.as_ptr() as *const c_void,
                 std::ptr::null(),
                 &si,
                 &mut pi,
