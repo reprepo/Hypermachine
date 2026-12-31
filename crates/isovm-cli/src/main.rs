@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 use clap::{Args, Parser, Subcommand};
 use config::{parse_ram_mb, VmConfigFile};
 use vm_backend::{
-    create_x86_disk, probe_x86_host, resolve_accel, CpuMode, DiskBus, FirmwareMode, GuestOs,
-    NetConfig, NicModel, QemuAccel, QemuConfig, QemuTcgBackend, Rv64Backend, Rv64Config,
-    VmBackend, WindowsProfile,
+    create_x86_disk, find_ovmf_pair_for_profile, probe_x86_host, resolve_accel, CpuMode, DiskBus,
+    FirmwareMode, GuestOs, NetConfig, NicModel, QemuAccel, QemuConfig, QemuTcgBackend, Rv64Backend,
+    Rv64Config, VmBackend, WindowsProfile,
 };
 use vm_sandbox::SandboxConfig;
 use vm_storage::{CowDisk, RawDisk, ISODISK_MAGIC};
@@ -596,8 +596,10 @@ fn build_qemu_config(run: &ResolvedRun) -> QemuConfig {
             || (run.firmware_mode == FirmwareMode::Auto && run.guest_os == GuestOs::Windows));
 
     if wants_uefi && ovmf_code_path.is_none() {
-        let caps = probe_x86_host();
-        ovmf_code_path = caps.ovmf_code;
+        let secure_boot = run.guest_os == GuestOs::Windows && run.tpm_enabled;
+        let (code, _vars_template) =
+            find_ovmf_pair_for_profile(run.qemu_binary.as_deref(), secure_boot);
+        ovmf_code_path = code;
     }
 
     QemuConfig {
@@ -626,6 +628,9 @@ fn build_qemu_config(run: &ResolvedRun) -> QemuConfig {
         tpm_state_dir: run.tpm_state_dir.clone(),
         vnc: run.vnc.clone(),
         block_lan: run.block_lan,
+        qemu_sandbox: run.sandbox_enabled && !run.no_sandbox,
+        vnc_allow_remote: false,
+        net_socket_port: None,
     }
 }
 
@@ -692,18 +697,24 @@ fn build_worker_cli_args(run: &ResolvedRun) -> Vec<String> {
     out
 }
 
-fn apply_sandbox_if_enabled(run: &ResolvedRun) {
+fn apply_sandbox_if_enabled(run: &ResolvedRun) -> Result<(), String> {
     if run.no_sandbox || !run.sandbox_enabled {
-        return;
+        return Ok(());
     }
 
-    // Plan B (qemu-tcg) must spawn an external qemu-system-* child process, which
-    // self-sandbox child-process/execve restrictions would block.
+    // Plan B (qemu-tcg) runs guest code inside an external QEMU subprocess; apply child-process
+    // sandboxing (QEMU -sandbox, vm-sandbox env/FD/PDEATHSIG/Job Object, and QemuNetBridge LAN
+    // firewall) directly to the QEMU subprocess instead of restricting the launcher process.
     if is_qemu_backend(&run.backend) {
+        let net_note = if run.net_enabled && run.block_lan {
+            ", QemuNetBridge LAN firewall"
+        } else {
+            ""
+        };
         eprintln!(
-            "[sandbox] skipping self-sandbox for external qemu-tcg backend (requires child process exec)"
+            "[sandbox] child-process sandboxing active for qemu-tcg (QEMU -sandbox, vm-sandbox env/FD/PDEATHSIG/Job Object{net_note})"
         );
-        return;
+        return Ok(());
     }
 
     let sb_cfg = run.sandbox_config();
@@ -721,10 +732,11 @@ fn apply_sandbox_if_enabled(run: &ResolvedRun) {
             for note in &status.notes {
                 eprintln!("[sandbox] note: {note}");
             }
+            Ok(())
         }
-        Err(e) => {
-            eprintln!("warning: sandbox restrictions could not be fully applied: {e}");
-        }
+        Err(e) => Err(format!(
+            "sandbox enforcement failed: {e} (use --no-sandbox only if you explicitly want to run without isolation)"
+        )),
     }
 }
 
@@ -1396,10 +1408,14 @@ fn handle_windows_command(
             let mut ovmf_code: Option<String> = None;
             let mut ovmf_vars: Option<String> = None;
             if default_fw_mode == FirmwareMode::Uefi {
-                if let Some(code_path) = &caps.ovmf_code {
+                let secure_boot = win_profile == WindowsProfile::Win11 && tpm_enabled;
+                let (discovered_code, discovered_vars) =
+                    find_ovmf_pair_for_profile(caps.qemu_x86_64.as_deref(), secure_boot);
+                if let Some(code_path) = discovered_code.as_ref().or(caps.ovmf_code.as_ref()) {
                     ovmf_code = Some(code_path.to_string_lossy().into_owned());
                 }
-                if let Some(vars_tpl) = &caps.ovmf_vars_template {
+                if let Some(vars_tpl) = discovered_vars.as_ref().or(caps.ovmf_vars_template.as_ref())
+                {
                     let vars_dest = dir.join("ovmf_vars.fd");
                     std::fs::copy(vars_tpl, &vars_dest).map_err(|e| {
                         format!(
@@ -1470,7 +1486,7 @@ fn handle_windows_command(
                     "  Warning: swtpm not found on host; install swtpm or launch with --no-tpm"
                 );
             }
-            if default_fw_mode == FirmwareMode::Uefi && caps.ovmf_code.is_none() {
+            if default_fw_mode == FirmwareMode::Uefi && vm_cfg.vm.ovmf_code.is_none() {
                 println!(
                     "  Warning: OVMF UEFI firmware not found; QEMU will fall back to SeaBIOS unless OVMF is installed"
                 );
@@ -1494,6 +1510,7 @@ fn run_vm(run: ResolvedRun) -> Result<(), String> {
     // When running QEMU in native display or VNC mode, spawn QEMU directly without opening
     // IsoVM's winit window on top of QEMU's own display.
     if is_qemu_backend(&run.backend) && (!run.headless || run.vnc.is_some()) {
+        apply_sandbox_if_enabled(&run)?;
         let qemu_cfg = build_qemu_config(&run);
         let machine = if qemu_cfg.arch.eq_ignore_ascii_case("x86_64") {
             "q35 (x86_64)"
@@ -1593,14 +1610,14 @@ fn run_vm(run: ResolvedRun) -> Result<(), String> {
                 return Ok(());
             }
             Err(e) => {
-                eprintln!(
-                    "warning: failed to spawn 2-process sandboxed worker ({e}); falling back to in-process sandbox"
-                );
+                return Err(format!(
+                    "failed to spawn 2-process sandboxed worker: {e} (use --single-process or --no-sandbox to opt out)"
+                ));
             }
         }
     }
 
-    apply_sandbox_if_enabled(&run);
+    apply_sandbox_if_enabled(&run)?;
     let backend = build_backend(&run)?;
 
     if run.headless {
@@ -1658,7 +1675,7 @@ fn run_worker(args: WorkerArgs) -> Result<(), String> {
     };
 
     // Immediately enforce self-sandbox before loading guest images or executing guest code.
-    apply_sandbox_if_enabled(&run);
+    apply_sandbox_if_enabled(&run)?;
     let backend = build_backend(&run)?;
     run_headless(backend, &run.snapshot_dir)
 }
@@ -1714,22 +1731,66 @@ fn main() {
                     0x8000_0000u64.saturating_add(ram_bytes)
                 );
             }
+            let is_qemu = is_qemu_backend(&cfg.vm.backend);
+            if is_qemu {
+                let qemu_mem_limit = if cfg!(windows) {
+                    ram_bytes.saturating_add(1024 * 1024 * 1024)
+                } else {
+                    ram_bytes.saturating_add(2 * 1024 * 1024 * 1024)
+                };
+                if cfg.sandbox.enabled {
+                    println!(
+                        "  Sandbox:          enabled=true, mode=qemu-child (QEMU -sandbox + vm-sandbox env/FD/PDEATHSIG/Job Object), two_process=false (external QEMU subprocess; configured={}), limit={} MiB ({} bytes)",
+                        cfg.sandbox.two_process,
+                        qemu_mem_limit / (1024 * 1024),
+                        qemu_mem_limit
+                    );
+                } else {
+                    println!(
+                        "  Sandbox:          enabled=false, mode=qemu-child (disabled), two_process=false"
+                    );
+                }
+            } else {
+                let effective_two_process = cfg.sandbox.enabled
+                    && cfg.sandbox.two_process
+                    && cfg.display.headless
+                    && cfg.vm.backend.eq_ignore_ascii_case("rv64");
+                println!(
+                    "  Sandbox:          enabled={}, two_process={} (configured={}), allow_jit={}, limit={} MiB ({} bytes)",
+                    cfg.sandbox.enabled,
+                    effective_two_process,
+                    cfg.sandbox.two_process,
+                    sb.allow_jit,
+                    sb.memory_limit_bytes() / (1024 * 1024),
+                    sb.memory_limit_bytes()
+                );
+            }
+            let net_isolation = if !cfg.network.enabled {
+                if is_qemu {
+                    "air-gapped (-nic none)"
+                } else {
+                    "air-gapped"
+                }
+            } else if cfg.network.block_lan {
+                if is_qemu {
+                    "QemuNetBridge (UserNet LAN firewall)"
+                } else {
+                    "UserNet (LAN firewall)"
+                }
+            } else if is_qemu {
+                "QEMU SLIRP (unrestricted)"
+            } else {
+                "UserNet (LAN allowed)"
+            };
             println!(
-                "  Sandbox:          enabled={}, two_process={}, allow_jit={}, limit={} MiB ({} bytes)",
-                cfg.sandbox.enabled,
-                cfg.sandbox.two_process,
-                sb.allow_jit,
-                sb.memory_limit_bytes() / (1024 * 1024),
-                sb.memory_limit_bytes()
-            );
-            println!(
-                "  Network:          {} (block_lan={}{})",
+                "  Network:          {} (block_lan={}, isolation={}{})",
                 if cfg.network.enabled {
                     "enabled"
                 } else {
                     "offline"
                 },
                 cfg.network.block_lan,
+                net_isolation,
                 cfg.vm
                     .nic_model
                     .as_deref()
@@ -1997,6 +2058,18 @@ headless = false
         assert!(!qcfg.tpm_enabled);
         assert_eq!(qcfg.vnc.as_deref(), Some("127.0.0.1:2"));
         assert!(qcfg.block_lan);
+        assert!(qcfg.qemu_sandbox);
+        assert!(!qcfg.vnc_allow_remote);
+        assert!(qcfg.net_socket_port.is_none());
+
+        // --no-sandbox disables qemu_sandbox
+        let cli_nosb = Cli::try_parse_from(["isovm", "run", "--no-sandbox"]).unwrap();
+        let Commands::Run(args_nosb) = cli_nosb.command else {
+            unreachable!();
+        };
+        let run_nosb = resolve_run(&cfg, Some(Path::new("vms/win11/vm.toml")), &args_nosb).unwrap();
+        let qcfg_nosb = build_qemu_config(&run_nosb);
+        assert!(!qcfg_nosb.qemu_sandbox);
     }
 
     #[test]

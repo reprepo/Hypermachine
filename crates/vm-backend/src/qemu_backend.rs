@@ -431,33 +431,6 @@ pub fn validate_vnc_addr(addr: &str, allow_remote: bool) -> Result<(), BackendEr
     }
 }
 
-fn apply_scrubbed_env(cmd: &mut Command, allow_display_env: bool) {
-    cmd.env_clear();
-
-    #[cfg(not(windows))]
-    let base_keys: &[&str] = &["PATH", "LANG", "LC_ALL", "TERM"];
-    #[cfg(windows)]
-    let base_keys: &[&str] = &["PATH", "SystemRoot", "WINDIR", "TEMP", "TMP"];
-
-    for key in base_keys {
-        if let Some(val) = std::env::var_os(key) {
-            cmd.env(key, val);
-        }
-    }
-
-    #[cfg(windows)]
-    let _ = allow_display_env;
-
-    #[cfg(not(windows))]
-    if allow_display_env {
-        for key in ["DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "XAUTHORITY"] {
-            if let Some(val) = std::env::var_os(key) {
-                cmd.env(key, val);
-            }
-        }
-    }
-}
-
 fn is_secboot_ovmf_path(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
@@ -829,7 +802,16 @@ pub fn create_x86_disk(
     if prefer_qcow2 {
         if let Some(qemu_img) = find_executable("qemu-img") {
             let mut cmd = Command::new(&qemu_img);
-            apply_scrubbed_env(&mut cmd, false);
+            let img_sb = vm_sandbox::ChildProcessSandbox {
+                memory_limit_bytes: None,
+                allow_gui_env: false,
+                extra_allowed_env: Vec::new(),
+                close_extra_fds: true,
+                kill_on_parent_exit: true,
+                no_new_privs: true,
+                disable_core_dumps: true,
+            };
+            vm_sandbox::configure_external_command(&mut cmd, &img_sb);
             let output = cmd
                 .args(["create", "-f", "qcow2"])
                 .arg(path)
@@ -1455,6 +1437,8 @@ pub struct QemuTcgBackend {
     tpm_sock_path: Option<PathBuf>,
     qmp_sock_path: Option<PathBuf>,
     qmp_dir_path: Option<PathBuf>,
+    net_bridge: Option<vm_net::QemuNetBridge>,
+    sandbox_jobs: Vec<vm_sandbox::SandboxJobGuard>,
 }
 
 impl QemuTcgBackend {
@@ -1470,6 +1454,8 @@ impl QemuTcgBackend {
             tpm_sock_path: None,
             qmp_sock_path: None,
             qmp_dir_path: None,
+            net_bridge: None,
+            sandbox_jobs: Vec::new(),
         };
         backend.spawn_process()?;
         Ok(backend)
@@ -1483,6 +1469,11 @@ impl QemuTcgBackend {
     /// Returns the path to the active QMP Unix control socket, if any.
     pub fn qmp_socket_path(&self) -> Option<&Path> {
         self.qmp_sock_path.as_deref()
+    }
+
+    /// Returns the loopback TCP port of the active [`vm_net::QemuNetBridge`], if any.
+    pub fn net_bridge_port(&self) -> Option<u16> {
+        self.net_bridge.as_ref().map(|b| b.port())
     }
 
     /// Returns `true` when QEMU manages its own graphical window (or display) instead of
@@ -1502,6 +1493,8 @@ impl QemuTcgBackend {
                 self.child_stdin = None;
                 self.terminate_swtpm();
                 self.cleanup_qmp_socket();
+                self.stop_net_bridge();
+                self.sandbox_jobs.clear();
                 false
             }
             Ok(None) => true,
@@ -1535,6 +1528,8 @@ impl QemuTcgBackend {
                     }
                     self.terminate_swtpm();
                     self.cleanup_qmp_socket();
+                    self.stop_net_bridge();
+                    self.sandbox_jobs.clear();
                     return Ok(true);
                 }
             } else {
@@ -1549,7 +1544,7 @@ impl QemuTcgBackend {
     }
 
     /// Blocks until the QEMU subprocess exits and returns its exit code, cleaning up any
-    /// companion `swtpm` daemon, QMP socket, and serial reader thread.
+    /// companion `swtpm` daemon, QMP socket, network bridge, sandbox jobs, and serial reader thread.
     pub fn wait(&mut self) -> Result<i32, BackendError> {
         self.child_stdin = None;
         let Some(mut child) = self.child.take() else {
@@ -1563,6 +1558,8 @@ impl QemuTcgBackend {
         }
         self.terminate_swtpm();
         self.cleanup_qmp_socket();
+        self.stop_net_bridge();
+        self.sandbox_jobs.clear();
         Ok(status.code().unwrap_or(-1))
     }
 
@@ -1624,7 +1621,16 @@ impl QemuTcgBackend {
             let _ = std::fs::remove_file(&sock_path);
 
             let mut swtpm_cmd = Command::new(&swtpm_bin);
-            apply_scrubbed_env(&mut swtpm_cmd, false);
+            let swtpm_sb = vm_sandbox::ChildProcessSandbox {
+                memory_limit_bytes: None,
+                allow_gui_env: false,
+                extra_allowed_env: Vec::new(),
+                close_extra_fds: true,
+                kill_on_parent_exit: true,
+                no_new_privs: self.config.qemu_sandbox,
+                disable_core_dumps: true,
+            };
+            vm_sandbox::configure_external_command(&mut swtpm_cmd, &swtpm_sb);
             let mut swtpm = swtpm_cmd
                 .arg("socket")
                 .arg("--tpmstate")
@@ -1643,9 +1649,22 @@ impl QemuTcgBackend {
                     ))
                 })?;
 
+            match vm_sandbox::attach_child_to_sandbox_job(&swtpm, None) {
+                Ok(Some(guard)) => self.sandbox_jobs.push(guard),
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = swtpm.kill();
+                    let _ = swtpm.wait();
+                    return Err(BackendError::Execution(format!(
+                        "failed to attach swtpm to sandbox job: {e}"
+                    )));
+                }
+            }
+
             let deadline = std::time::Instant::now() + Duration::from_secs(1);
             while !sock_path.exists() {
                 if let Ok(Some(status)) = swtpm.try_wait() {
+                    self.sandbox_jobs.clear();
                     return Err(BackendError::Execution(format!(
                         "swtpm exited prematurely with status {status}"
                     )));
@@ -1653,6 +1672,7 @@ impl QemuTcgBackend {
                 if std::time::Instant::now() >= deadline {
                     let _ = swtpm.kill();
                     let _ = swtpm.wait();
+                    self.sandbox_jobs.clear();
                     return Err(BackendError::Execution(format!(
                         "timed out waiting for swtpm socket '{}'",
                         sock_path.display()
@@ -1675,6 +1695,12 @@ impl QemuTcgBackend {
         }
     }
 
+    fn stop_net_bridge(&mut self) {
+        if let Some(bridge) = self.net_bridge.take() {
+            bridge.stop();
+        }
+    }
+
     fn spawn_process(&mut self) -> Result<(), BackendError> {
         self.terminate_process();
 
@@ -1685,24 +1711,69 @@ impl QemuTcgBackend {
         let exe = resolve_qemu_binary(&self.config);
         ensure_persistent_ovmf_vars(&mut self.config, Some(&exe))?;
 
-        let tpm_sock = self.start_swtpm_if_needed()?;
+        let mut effective_config = self.config.clone();
+        if effective_config.net_enabled
+            && effective_config.block_lan
+            && effective_config.net_socket_port.is_none()
+        {
+            let bridge = vm_net::QemuNetBridge::start(vm_net::NetConfig {
+                enabled: true,
+                block_lan: true,
+                ..vm_net::NetConfig::default()
+            })
+            .map_err(|e| {
+                BackendError::Execution(format!("failed to start QEMU network bridge: {e}"))
+            })?;
+            effective_config.net_socket_port = Some(bridge.port());
+            self.net_bridge = Some(bridge);
+        }
+
+        let tpm_sock = match self.start_swtpm_if_needed() {
+            Ok(s) => s,
+            Err(e) => {
+                self.stop_net_bridge();
+                self.sandbox_jobs.clear();
+                return Err(e);
+            }
+        };
         let qmp_sock = match self.prepare_qmp_socket() {
             Ok(s) => s,
             Err(e) => {
                 self.terminate_swtpm();
+                self.stop_net_bridge();
+                self.sandbox_jobs.clear();
                 return Err(e);
             }
         };
 
         let args = build_qemu_args_with_sockets(
-            &self.config,
+            &effective_config,
             tpm_sock.as_deref(),
             qmp_sock.as_deref(),
         );
 
-        let allow_display_env = self.config.display_mode() == QemuDisplay::Native;
+        let is_native_gui = self.config.display_mode() == QemuDisplay::Native;
+        // On Linux, `memory_limit_bytes` sets virtual address space (`RLIMIT_AS`). QEMU TCG
+        // reserves ~1 GiB for its translation buffer plus guest RAM, VRAM, and thread stacks,
+        // and native GTK/SDL Mesa drivers map large GPU regions. On Windows, Job Object limits
+        // committed RAM rather than virtual reservations.
+        let qemu_rlimit_as = if is_native_gui {
+            None
+        } else {
+            Some(self.config.ram_bytes.saturating_add(2 * 1024 * 1024 * 1024))
+        };
+        let qemu_job_mem_limit = Some(self.config.ram_bytes.saturating_add(1024 * 1024 * 1024));
+        let qemu_sb = vm_sandbox::ChildProcessSandbox {
+            memory_limit_bytes: qemu_rlimit_as,
+            allow_gui_env: is_native_gui,
+            extra_allowed_env: Vec::new(),
+            close_extra_fds: true,
+            kill_on_parent_exit: true,
+            no_new_privs: self.config.qemu_sandbox,
+            disable_core_dumps: true,
+        };
         let mut cmd = Command::new(&exe);
-        apply_scrubbed_env(&mut cmd, allow_display_env);
+        vm_sandbox::configure_external_command(&mut cmd, &qemu_sb);
 
         let mut child = match cmd
             .args(&args)
@@ -1715,12 +1786,30 @@ impl QemuTcgBackend {
             Err(e) => {
                 self.terminate_swtpm();
                 self.cleanup_qmp_socket();
+                self.stop_net_bridge();
+                self.sandbox_jobs.clear();
                 return Err(BackendError::Execution(format!(
                     "failed to spawn QEMU binary '{}': {e}",
                     exe.display()
                 )));
             }
         };
+
+        match vm_sandbox::attach_child_to_sandbox_job(&child, qemu_job_mem_limit) {
+            Ok(Some(guard)) => self.sandbox_jobs.push(guard),
+            Ok(None) => {}
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                self.terminate_swtpm();
+                self.cleanup_qmp_socket();
+                self.stop_net_bridge();
+                self.sandbox_jobs.clear();
+                return Err(BackendError::Execution(format!(
+                    "failed to attach QEMU to sandbox job: {e}"
+                )));
+            }
+        }
 
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
@@ -1791,6 +1880,8 @@ impl QemuTcgBackend {
         }
         self.terminate_swtpm();
         self.cleanup_qmp_socket();
+        self.stop_net_bridge();
+        self.sandbox_jobs.clear();
     }
 }
 
@@ -1818,6 +1909,8 @@ impl VmBackend for QemuTcgBackend {
                 self.child_stdin = None;
                 self.terminate_swtpm();
                 self.cleanup_qmp_socket();
+                self.stop_net_bridge();
+                self.sandbox_jobs.clear();
                 Err(BackendError::Execution(format!(
                     "QEMU subprocess exited with status {status}"
                 )))
@@ -1854,6 +1947,9 @@ impl VmBackend for QemuTcgBackend {
 
     fn set_network_enabled(&mut self, enabled: bool) {
         self.config.net_enabled = enabled;
+        if let Some(bridge) = &self.net_bridge {
+            bridge.set_enabled(enabled);
+        }
         #[cfg(unix)]
         if self.child.is_some() {
             if let Some(sock) = self.qmp_sock_path.as_deref() {
@@ -2476,5 +2572,77 @@ mod tests {
         server.join().unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qemu_net_bridge_wires_socket_netdev_and_cleans_up() {
+        // 1. Verify QemuNetBridge port wires cleanly into `-netdev socket,id=net0,connect=127.0.0.1:<port>`.
+        let bridge = vm_net::QemuNetBridge::start(vm_net::NetConfig {
+            enabled: true,
+            block_lan: true,
+            ..vm_net::NetConfig::default()
+        })
+        .expect("start QemuNetBridge");
+        let port = bridge.port();
+        assert!(port > 0);
+        assert!(bridge.is_enabled());
+
+        let cfg = QemuConfig {
+            arch: "x86_64".to_string(),
+            net_enabled: true,
+            block_lan: true,
+            net_socket_port: Some(port),
+            ..QemuConfig::default()
+        };
+        let args = build_qemu_args(&cfg);
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-netdev", &format!("socket,id=net0,connect=127.0.0.1:{port}")]));
+        assert!(!args.iter().any(|a| a.starts_with("user,id=net0")));
+
+        bridge.set_enabled(false);
+        assert!(!bridge.is_enabled());
+        bridge.stop();
+
+        // 2. On Unix, verify QemuTcgBackend::spawn auto-starts QemuNetBridge, passes its
+        //    loopback socket port to the child, toggles it, and tears it down cleanly.
+        #[cfg(unix)]
+        if let Some(echo_bin) = ["/bin/echo", "/usr/bin/echo"]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|p| p.is_file())
+        {
+            let cfg = QemuConfig {
+                qemu_binary: Some(echo_bin),
+                arch: "riscv64".to_string(),
+                ram_bytes: 64 * 1024 * 1024,
+                net_enabled: true,
+                block_lan: true,
+                headless: true,
+                ..QemuConfig::default()
+            };
+            let mut backend = QemuTcgBackend::spawn(cfg).expect("spawn mock QEMU with bridge");
+            let bound_port = backend
+                .net_bridge_port()
+                .expect("QemuNetBridge should be started when net_enabled && block_lan");
+            assert!(bound_port > 0);
+
+            backend.set_network_enabled(false);
+            assert!(!backend.is_network_enabled());
+
+            let exit_code = backend.wait().expect("wait for mock QEMU");
+            assert_eq!(exit_code, 0);
+            assert!(
+                backend.net_bridge_port().is_none(),
+                "QemuNetBridge should be stopped after wait()"
+            );
+
+            let out = String::from_utf8_lossy(&backend.drain_serial_output()).into_owned();
+            let expected_arg = format!("-netdev socket,id=net0,connect=127.0.0.1:{bound_port}");
+            assert!(
+                out.contains(&expected_arg),
+                "expected '{expected_arg}' in spawned QEMU args, got: {out}"
+            );
+        }
     }
 }

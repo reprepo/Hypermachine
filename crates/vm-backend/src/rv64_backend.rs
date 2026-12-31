@@ -461,10 +461,10 @@ impl Rv64Backend {
     }
 
     fn flush_user_net(&mut self) {
-        let mut net = self.user_net.lock().unwrap_or_else(|e| e.into_inner());
-        let was_enabled = net.is_enabled();
-        net.set_enabled(false);
-        net.set_enabled(was_enabled);
+        self.user_net
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reset();
     }
 
     fn apply_snapshot_data(&mut self, snap: SnapshotData) -> Result<(), BackendError> {
