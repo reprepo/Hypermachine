@@ -10,7 +10,7 @@ use smoltcp::wire::{
 };
 
 use crate::dhcp::{handle_dhcp_request, DHCP_CLIENT_PORT, DHCP_SERVER_PORT};
-use crate::{NetConfig, NetStats, GATEWAY_IP, GATEWAY_MAC, GUEST_IP};
+use crate::{NetConfig, NetStats, GATEWAY_IP, GATEWAY_MAC, GUEST_IP, MAX_RX_QUEUE_FRAMES};
 
 /// Sandboxed virtual Ethernet stack for `wasm32` hosts (no OS sockets or `Instant::now`).
 pub struct UserNet {
@@ -18,6 +18,7 @@ pub struct UserNet {
     rx_queue: VecDeque<Vec<u8>>,
     tx_frames: u64,
     rx_frames: u64,
+    rx_dropped_frames: u64,
     blocked_connections: u64,
 }
 
@@ -28,6 +29,7 @@ impl UserNet {
             rx_queue: VecDeque::new(),
             tx_frames: 0,
             rx_frames: 0,
+            rx_dropped_frames: 0,
             blocked_connections: 0,
         }
     }
@@ -43,14 +45,32 @@ impl UserNet {
         self.config.enabled
     }
 
+    pub fn set_block_lan(&mut self, block: bool) {
+        self.config.block_lan = block;
+    }
+
+    /// Clear transient network state (queued frames) while preserving [`NetConfig`].
+    pub fn reset(&mut self) {
+        self.rx_queue.clear();
+    }
+
     pub fn stats(&self) -> NetStats {
         NetStats {
             tx_frames: self.tx_frames,
             rx_frames: self.rx_frames,
+            rx_dropped_frames: self.rx_dropped_frames,
             blocked_connections: self.blocked_connections,
             active_tcp_flows: 0,
             active_udp_flows: 0,
         }
+    }
+
+    fn push_rx_frame(&mut self, frame: Vec<u8>) {
+        if self.rx_queue.len() >= MAX_RX_QUEUE_FRAMES {
+            self.rx_dropped_frames = self.rx_dropped_frames.saturating_add(1);
+            return;
+        }
+        self.rx_queue.push_back(frame);
     }
 
     pub fn poll(&mut self) {}
@@ -119,7 +139,7 @@ impl UserNet {
         eth.emit(&mut eth_frame);
         let mut arp_pkt = ArpPacket::new_unchecked(eth_frame.payload_mut());
         reply.emit(&mut arp_pkt);
-        self.rx_queue.push_back(buf);
+        self.push_rx_frame(buf);
     }
 
     fn handle_ipv4(&mut self, payload: &[u8], src_mac: [u8; 6]) {
@@ -155,7 +175,7 @@ impl UserNet {
                             DHCP_CLIENT_PORT,
                             &reply.payload,
                         );
-                        self.rx_queue.push_back(frame);
+                        self.push_rx_frame(frame);
                     }
                 } else {
                     self.blocked_connections = self.blocked_connections.saturating_add(1);
@@ -201,7 +221,7 @@ impl UserNet {
                 ip_repr.emit(&mut ip_pkt, &ChecksumCapabilities::default());
                 let mut icmp_pkt = Icmpv4Packet::new_unchecked(ip_pkt.payload_mut());
                 reply.emit(&mut icmp_pkt, &ChecksumCapabilities::default());
-                self.rx_queue.push_back(buf);
+                self.push_rx_frame(buf);
             }
             _ => {
                 self.blocked_connections = self.blocked_connections.saturating_add(1);
