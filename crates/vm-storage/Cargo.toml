@@ -9,3 +9,4 @@ serde.workspace = true
 thiserror.workspace = true
 bincode.workspace = true
 crc32fast.workspace = true
+ruzstd = "0.9"
