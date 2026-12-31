@@ -1,4 +1,4 @@
-﻿# IsoVM (Hypermachine) - One-Command Zero-Admin Installer for Windows 10/11 (x86_64)
+# IsoVM (Hypermachine) - One-Command Zero-Admin Installer for Windows 10/11 (x86_64)
 #
 # Quick install (no Admin, no Rust, no Git needed):
 #   irm https://raw.githubusercontent.com/reprepo/Hypermachine/main/scripts/install.ps1 | iex
@@ -67,6 +67,7 @@
         Invoke-WebRequest -Uri $Asset.browser_download_url -OutFile $ZipPath -UseBasicParsing
         Expand-Archive -Path $ZipPath -DestinationPath $InstallDir -Force
         Remove-Item -Force $ZipPath
+        Get-ChildItem -Path $InstallDir -Recurse -File | Unblock-File -ErrorAction SilentlyContinue
     } elseif ($ScriptDir -ne "") {
         foreach ($ImgDir in @((Join-Path $ScriptDir "images"), (Join-Path $ScriptDir "..\images"))) {
             if (Test-Path $ImgDir) {
@@ -103,10 +104,27 @@
     $DefaultVmDir = Join-Path $InstallDir "vms\default"
     $VmTomlPath = Join-Path $DefaultVmDir "vm.toml"
     $DiskPath = Join-Path $DefaultVmDir "disk.isodisk"
-    if (-not (Test-Path $VmTomlPath)) {
-        & $ExeDest --ram "${RamMb}M" init $DefaultVmDir
-    } elseif (-not (Test-Path $DiskPath)) {
-        & $ExeDest disk create $DiskPath --size-gb 16
+    $InitOk = $false
+    for ($attempt = 1; $attempt -le 2; $attempt++) {
+        try {
+            if (-not (Test-Path $VmTomlPath)) {
+                & $ExeDest --ram "${RamMb}M" init $DefaultVmDir
+            } elseif (-not (Test-Path $DiskPath)) {
+                & $ExeDest disk create $DiskPath --size-gb 16
+            }
+            $InitOk = $true
+            break
+        } catch {
+            if ($attempt -eq 1) {
+                Start-Sleep -Seconds 2
+            } else {
+                Write-Host "      Warning: Windows denied executing isovm.exe ($($_.Exception.Message))." -ForegroundColor Yellow
+                Write-Host "      This is usually caused by Windows Defender / SmartScreen / Smart App Control" -ForegroundColor Yellow
+                Write-Host "      or an organization policy restricting unsigned .exe files in AppData." -ForegroundColor Yellow
+                Write-Host "      Check Windows Security -> Protection history, or try running:" -ForegroundColor Yellow
+                Write-Host "        & `"$ExeDest`" info" -ForegroundColor Yellow
+            }
+        }
     }
 
     # Create convenient double-click launchers
