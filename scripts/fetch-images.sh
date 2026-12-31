@@ -10,10 +10,11 @@ TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 mkdir -p "$OUT_DIR"
+OUT_DIR="$(cd "$OUT_DIR" && pwd)"
 
 echo "[IsoVM] Fetching OpenSBI v${OPENSBI_VER} (fw_jump.bin)..."
 OPENSBI_URL="https://github.com/riscv-software-src/opensbi/releases/download/v${OPENSBI_VER}/opensbi-${OPENSBI_VER}-rv-bin.tar.xz"
-curl -fSL "$OPENSBI_URL" -o "$TMP_DIR/opensbi.tar.xz"
+curl -fsSL "$OPENSBI_URL" -o "$TMP_DIR/opensbi.tar.xz"
 FW_ENTRY="$(tar -tJf "$TMP_DIR/opensbi.tar.xz" | grep 'lp64/generic/firmware/fw_jump.bin$' | head -n 1)"
 tar -xJf "$TMP_DIR/opensbi.tar.xz" "$FW_ENTRY" -O > "$OUT_DIR/fw_jump.bin"
 rm -f "$TMP_DIR/opensbi.tar.xz"
@@ -25,9 +26,9 @@ if [ -z "$APK_NAME" ]; then
   echo "error: could not locate Alpine riscv64 kernel apk" >&2
   exit 1
 fi
-curl -fSL "https://dl-cdn.alpinelinux.org/alpine/${ALPINE_BRANCH}/main/riscv64/${APK_NAME}" -o "$TMP_DIR/linux.apk"
-VMLINUZ_ENTRY="$(tar -tzf "$TMP_DIR/linux.apk" | grep -E '^\.?/?boot/vmlinuz-' | head -n 1)"
-tar -xzf "$TMP_DIR/linux.apk" "$VMLINUZ_ENTRY" -O > "$TMP_DIR/vmlinuz"
+curl -fsSL "https://dl-cdn.alpinelinux.org/alpine/${ALPINE_BRANCH}/main/riscv64/${APK_NAME}" -o "$TMP_DIR/linux.apk"
+VMLINUZ_ENTRY="$(tar --warning=no-unknown-keyword -tzf "$TMP_DIR/linux.apk" 2>/dev/null | grep -E '^\.?/?boot/vmlinuz-' | head -n 1)"
+tar --warning=no-unknown-keyword -xzf "$TMP_DIR/linux.apk" "$VMLINUZ_ENTRY" -O > "$TMP_DIR/vmlinuz" 2>/dev/null
 rm -f "$TMP_DIR/linux.apk"
 if gzip -t "$TMP_DIR/vmlinuz" 2>/dev/null; then
   gunzip -c "$TMP_DIR/vmlinuz" > "$OUT_DIR/linux-rv64-Image"
@@ -39,7 +40,7 @@ rm -f "$TMP_DIR/vmlinuz"
 echo "[IsoVM] Fetching Alpine minirootfs and building initramfs.cpio.gz..."
 ROOTFS_FILE="$(curl -fsSL "https://dl-cdn.alpinelinux.org/alpine/${ALPINE_BRANCH}/releases/riscv64/latest-releases.yaml" \
   | grep -E 'file: alpine-minirootfs-.*-riscv64\.tar\.gz' | head -n 1 | awk '{print $2}')"
-curl -fSL "https://dl-cdn.alpinelinux.org/alpine/${ALPINE_BRANCH}/releases/riscv64/${ROOTFS_FILE}" -o "$TMP_DIR/minirootfs.tar.gz"
+curl -fsSL "https://dl-cdn.alpinelinux.org/alpine/${ALPINE_BRANCH}/releases/riscv64/${ROOTFS_FILE}" -o "$TMP_DIR/minirootfs.tar.gz"
 mkdir -p "$TMP_DIR/rootfs"
 tar -xzf "$TMP_DIR/minirootfs.tar.gz" -C "$TMP_DIR/rootfs"
 rm -f "$TMP_DIR/minirootfs.tar.gz"
