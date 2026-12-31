@@ -1,1 +1,430 @@
 //! Host display and input UI (2D framebuffer window via winit + softbuffer, and headless serial console).
+
+pub mod keymap;
+pub mod serial;
+pub mod window;
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+pub use keymap::winit_keycode_to_linux;
+pub use serial::{RawTerminalGuard, SerialEscapeDecoder, SerialEscapeOutput};
+pub use window::{run_window, ToolbarButtonRect, TOOLBAR_HEIGHT};
+
+/// Errors returned by the host UI subsystem.
+#[derive(Debug, Error)]
+pub enum UiError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("Event loop error: {0}")]
+    EventLoop(String),
+    #[error("Window error: {0}")]
+    Window(String),
+    #[error("Framebuffer surface error: {0}")]
+    Surface(String),
+    #[error("UI/VM communication channel closed")]
+    ChannelClosed,
+}
+
+/// 2D guest framebuffer in `0x00RRGGBB` pixel format (row-major).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Framebuffer {
+    pub width: u32,
+    pub height: u32,
+    /// Row-major `0x00RRGGBB` pixels (`width * height` entries).
+    pub pixels: Vec<u32>,
+}
+
+impl Framebuffer {
+    /// Creates a black (`0x0000_0000`) framebuffer of `width x height` pixels.
+    pub fn blank(width: u32, height: u32) -> Self {
+        let len = (width as usize).saturating_mul(height as usize);
+        Self {
+            width,
+            height,
+            pixels: vec![0u32; len],
+        }
+    }
+
+    /// Converts packed 4-byte-per-pixel BGRA bytes (`[B, G, R, A]`, e.g. `virtio-gpu`
+    /// `B8G8R8A8_UNORM` / `B8G8R8X8_UNORM`) into `0x00RRGGBB` pixels.
+    ///
+    /// If `bytes` contains fewer than `width * height * 4` bytes, remaining pixels are black.
+    pub fn from_bgra_bytes(width: u32, height: u32, bytes: &[u8]) -> Self {
+        let len = (width as usize).saturating_mul(height as usize);
+        let mut pixels = vec![0u32; len];
+        for (dst, chunk) in pixels.iter_mut().zip(bytes.chunks_exact(4)) {
+            let b = chunk[0] as u32;
+            let g = chunk[1] as u32;
+            let r = chunk[2] as u32;
+            *dst = (r << 16) | (g << 8) | b;
+        }
+        Self {
+            width,
+            height,
+            pixels,
+        }
+    }
+
+    /// Converts packed 4-byte-per-pixel RGBA bytes (`[R, G, B, A]`) into `0x00RRGGBB` pixels.
+    pub fn from_rgba_bytes(width: u32, height: u32, bytes: &[u8]) -> Self {
+        let len = (width as usize).saturating_mul(height as usize);
+        let mut pixels = vec![0u32; len];
+        for (dst, chunk) in pixels.iter_mut().zip(bytes.chunks_exact(4)) {
+            let r = chunk[0] as u32;
+            let g = chunk[1] as u32;
+            let b = chunk[2] as u32;
+            *dst = (r << 16) | (g << 8) | b;
+        }
+        Self {
+            width,
+            height,
+            pixels,
+        }
+    }
+}
+
+/// Mouse button identifier for guest input events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+}
+
+/// Input events sent from the host UI to the VM (`virtio-input`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InputEvent {
+    /// Keyboard key press/release using Linux evdev keycodes (`KEY_*`).
+    Key { linux_code: u16, pressed: bool },
+    /// Absolute pointer position within `[0, max_x] x [0, max_y]`.
+    MouseMoveAbs {
+        x: u32,
+        y: u32,
+        max_x: u32,
+        max_y: u32,
+    },
+    /// Mouse button press or release.
+    MouseButton { button: MouseButton, pressed: bool },
+    /// Vertical scroll wheel delta (positive = up, negative = down).
+    MouseWheel { delta: i32 },
+}
+
+/// Host-level VM control actions triggered by toolbar buttons, hotkeys, or serial escapes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ControlAction {
+    SaveSnapshot,
+    LoadSnapshot,
+    ToggleNetwork,
+    Reset,
+    Quit,
+}
+
+/// Live VM status displayed in the UI toolbar and waiting screen.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UiStatus {
+    pub vm_name: String,
+    pub ram_mb: u64,
+    pub cpu_mode: String,
+    pub net_enabled: bool,
+    pub mips: f64,
+    pub last_message: String,
+}
+
+impl Default for UiStatus {
+    fn default() -> Self {
+        Self {
+            vm_name: "default".to_string(),
+            ram_mb: 512,
+            cpu_mode: "interpreter".to_string(),
+            net_enabled: false,
+            mips: 0.0,
+            last_message: String::new(),
+        }
+    }
+}
+
+/// Configuration for the host 2D display window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowConfig {
+    pub title: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Default for WindowConfig {
+    fn default() -> Self {
+        Self {
+            title: "IsoVM".to_string(),
+            width: 1024,
+            height: 768,
+        }
+    }
+}
+
+/// Host-side (UI thread) handle for receiving latest guest frames/status and sending input/controls.
+#[derive(Debug)]
+pub struct UiHostHandle {
+    input_tx: mpsc::Sender<InputEvent>,
+    control_tx: mpsc::Sender<ControlAction>,
+    framebuffer: Arc<Mutex<Option<Framebuffer>>>,
+    frame_gen: Arc<AtomicU64>,
+    status: Arc<Mutex<UiStatus>>,
+    status_gen: Arc<AtomicU64>,
+    vm_shutdown: Arc<AtomicBool>,
+}
+
+impl UiHostHandle {
+    /// Sends an input event to the VM worker.
+    pub fn send_input(&self, event: InputEvent) -> Result<(), UiError> {
+        self.input_tx.send(event).map_err(|_| UiError::ChannelClosed)
+    }
+
+    /// Sends a host control action to the VM worker.
+    pub fn send_control(&self, action: ControlAction) -> Result<(), UiError> {
+        self.control_tx
+            .send(action)
+            .map_err(|_| UiError::ChannelClosed)
+    }
+
+    /// Moves out the latest published framebuffer (if any) without cloning pixel memory.
+    pub fn take_framebuffer(&self) -> Option<Framebuffer> {
+        let mut guard = self.framebuffer.lock().unwrap_or_else(|e| e.into_inner());
+        guard.take()
+    }
+
+    /// Clones the latest published framebuffer without consuming it.
+    pub fn peek_framebuffer(&self) -> Option<Framebuffer> {
+        let guard = self.framebuffer.lock().unwrap_or_else(|e| e.into_inner());
+        guard.clone()
+    }
+
+    /// Returns a snapshot of the current `UiStatus`.
+    pub fn status(&self) -> UiStatus {
+        let guard = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        guard.clone()
+    }
+
+    /// Monotonically increasing counter incremented each time the VM publishes a new frame.
+    pub fn frame_generation(&self) -> u64 {
+        self.frame_gen.load(Ordering::Acquire)
+    }
+
+    /// Monotonically increasing counter incremented each time the VM updates `UiStatus`.
+    pub fn status_generation(&self) -> u64 {
+        self.status_gen.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` if the VM worker has signaled that it has shut down.
+    pub fn is_vm_shutdown(&self) -> bool {
+        self.vm_shutdown.load(Ordering::Acquire)
+    }
+}
+
+/// VM-side (worker thread) handle for publishing frames/status and polling input/control events.
+#[derive(Debug)]
+pub struct UiVmHandle {
+    input_rx: mpsc::Receiver<InputEvent>,
+    control_rx: mpsc::Receiver<ControlAction>,
+    framebuffer: Arc<Mutex<Option<Framebuffer>>>,
+    frame_gen: Arc<AtomicU64>,
+    status: Arc<Mutex<UiStatus>>,
+    status_gen: Arc<AtomicU64>,
+    vm_shutdown: Arc<AtomicBool>,
+}
+
+impl UiVmHandle {
+    /// Publishes a new guest framebuffer, overwriting any unconsumed previous frame so the UI
+    /// never falls behind a stale frame queue.
+    pub fn publish_framebuffer(&self, fb: Framebuffer) {
+        let mut guard = self.framebuffer.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(fb);
+        self.frame_gen.fetch_add(1, Ordering::Release);
+    }
+
+    /// Replaces the shared `UiStatus`.
+    pub fn update_status(&self, status: UiStatus) {
+        let mut guard = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = status;
+        self.status_gen.fetch_add(1, Ordering::Release);
+    }
+
+    /// Mutates the shared `UiStatus` in place and marks it updated.
+    pub fn modify_status<F>(&self, f: F)
+    where
+        F: FnOnce(&mut UiStatus),
+    {
+        let mut guard = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut guard);
+        self.status_gen.fetch_add(1, Ordering::Release);
+    }
+
+    /// Non-blocking receive of a single `InputEvent`.
+    pub fn try_recv_input(&self) -> Option<InputEvent> {
+        self.input_rx.try_recv().ok()
+    }
+
+    /// Drains all currently queued `InputEvent`s without blocking.
+    pub fn drain_inputs(&self) -> Vec<InputEvent> {
+        let mut out = Vec::new();
+        while let Ok(ev) = self.input_rx.try_recv() {
+            out.push(ev);
+        }
+        out
+    }
+
+    /// Non-blocking receive of a single `ControlAction`.
+    pub fn try_recv_control(&self) -> Option<ControlAction> {
+        self.control_rx.try_recv().ok()
+    }
+
+    /// Drains all currently queued `ControlAction`s without blocking.
+    pub fn drain_controls(&self) -> Vec<ControlAction> {
+        let mut out = Vec::new();
+        while let Ok(action) = self.control_rx.try_recv() {
+            out.push(action);
+        }
+        out
+    }
+
+    /// Signals the host UI window to exit cleanly.
+    pub fn notify_shutdown(&self) {
+        self.vm_shutdown.store(true, Ordering::Release);
+    }
+}
+
+/// Creates a connected `(UiHostHandle, UiVmHandle)` pair.
+pub fn create_ui_channels() -> (UiHostHandle, UiVmHandle) {
+    let (input_tx, input_rx) = mpsc::channel();
+    let (control_tx, control_rx) = mpsc::channel();
+    let framebuffer = Arc::new(Mutex::new(None));
+    let frame_gen = Arc::new(AtomicU64::new(0));
+    let status = Arc::new(Mutex::new(UiStatus::default()));
+    let status_gen = Arc::new(AtomicU64::new(0));
+    let vm_shutdown = Arc::new(AtomicBool::new(false));
+
+    let host = UiHostHandle {
+        input_tx,
+        control_tx,
+        framebuffer: Arc::clone(&framebuffer),
+        frame_gen: Arc::clone(&frame_gen),
+        status: Arc::clone(&status),
+        status_gen: Arc::clone(&status_gen),
+        vm_shutdown: Arc::clone(&vm_shutdown),
+    };
+
+    let vm = UiVmHandle {
+        input_rx,
+        control_rx,
+        framebuffer,
+        frame_gen,
+        status,
+        status_gen,
+        vm_shutdown,
+    };
+
+    (host, vm)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_send<T: Send>() {}
+
+    #[test]
+    fn handles_are_send() {
+        assert_send::<UiHostHandle>();
+        assert_send::<UiVmHandle>();
+    }
+
+    #[test]
+    fn framebuffer_blank_and_bgra_conversion() {
+        let blank = Framebuffer::blank(4, 3);
+        assert_eq!(blank.width, 4);
+        assert_eq!(blank.height, 3);
+        assert_eq!(blank.pixels.len(), 12);
+        assert!(blank.pixels.iter().all(|&p| p == 0));
+
+        // BGRA: [B, G, R, A] -> 0x00RRGGBB
+        let bgra = [
+            0x33, 0x22, 0x11, 0xFF, // pixel 0: R=0x11, G=0x22, B=0x33
+            0xAA, 0xBB, 0xCC, 0x00, // pixel 1: R=0xCC, G=0xBB, B=0xAA
+        ];
+        let fb = Framebuffer::from_bgra_bytes(2, 1, &bgra);
+        assert_eq!(fb.pixels, vec![0x0011_2233, 0x00CC_BBAA]);
+
+        // Short input leaves trailing pixels black.
+        let fb_short = Framebuffer::from_bgra_bytes(2, 2, &bgra);
+        assert_eq!(fb_short.pixels, vec![0x0011_2233, 0x00CC_BBAA, 0, 0]);
+    }
+
+    #[test]
+    fn channels_latest_frame_overwrite_and_events() {
+        let (host, vm) = create_ui_channels();
+        assert_eq!(host.frame_generation(), 0);
+        assert!(host.take_framebuffer().is_none());
+
+        // Publish two frames before UI reads: second overwrites first.
+        vm.publish_framebuffer(Framebuffer {
+            width: 1,
+            height: 1,
+            pixels: vec![0x0011_1111],
+        });
+        vm.publish_framebuffer(Framebuffer {
+            width: 1,
+            height: 1,
+            pixels: vec![0x0022_2222],
+        });
+        assert_eq!(host.frame_generation(), 2);
+        let latest = host.take_framebuffer().expect("frame should exist");
+        assert_eq!(latest.pixels, vec![0x0022_2222]);
+        assert!(host.take_framebuffer().is_none());
+
+        // Status updates
+        vm.modify_status(|s| {
+            s.vm_name = "alpine".to_string();
+            s.ram_mb = 1024;
+            s.net_enabled = true;
+            s.mips = 123.4;
+            s.last_message = "Snapshot saved".to_string();
+        });
+        assert_eq!(host.status_generation(), 1);
+        let st = host.status();
+        assert_eq!(st.vm_name, "alpine");
+        assert_eq!(st.ram_mb, 1024);
+        assert!(st.net_enabled);
+
+        // Input and control channels
+        host.send_input(InputEvent::Key {
+            linux_code: keymap::KEY_A,
+            pressed: true,
+        })
+        .unwrap();
+        host.send_input(InputEvent::MouseWheel { delta: -1 })
+            .unwrap();
+        let inputs = vm.drain_inputs();
+        assert_eq!(inputs.len(), 2);
+        assert_eq!(
+            inputs[0],
+            InputEvent::Key {
+                linux_code: keymap::KEY_A,
+                pressed: true
+            }
+        );
+
+        host.send_control(ControlAction::SaveSnapshot).unwrap();
+        host.send_control(ControlAction::ToggleNetwork).unwrap();
+        assert_eq!(
+            vm.drain_controls(),
+            vec![ControlAction::SaveSnapshot, ControlAction::ToggleNetwork]
+        );
+
+        assert!(!host.is_vm_shutdown());
+        vm.notify_shutdown();
+        assert!(host.is_vm_shutdown());
+    }
+}
