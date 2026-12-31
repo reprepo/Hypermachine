@@ -1,0 +1,68 @@
+name: CI & Portable Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run workspace tests
+        run: cargo test --workspace
+      - name: Build release binary (Linux)
+        run: cargo build --release -p isovm-cli
+      - name: Package Linux portable archive
+        run: |
+          mkdir -p dist/isovm-linux-x86_64/images dist/isovm-linux-x86_64/vms/default/snapshots
+          cp target/release/isovm dist/isovm-linux-x86_64/
+          cp scripts/install.sh scripts/fetch-images.sh dist/isovm-linux-x86_64/
+          tar -czf dist/isovm-linux-x86_64.tar.gz -C dist isovm-linux-x86_64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: isovm-linux-x86_64
+          path: dist/isovm-linux-x86_64.tar.gz
+
+  test-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run workspace tests (Windows)
+        run: cargo test --workspace
+      - name: Build release binary (Windows)
+        run: cargo build --release -p isovm-cli
+      - name: Package Windows portable ZIP
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/IsoVM-windows-x86_64/images, dist/IsoVM-windows-x86_64/vms/default/snapshots | Out-Null
+          Copy-Item target/release/isovm.exe dist/IsoVM-windows-x86_64/
+          Copy-Item scripts/install.ps1 dist/IsoVM-windows-x86_64/
+          Compress-Archive -Path dist/IsoVM-windows-x86_64/* -DestinationPath dist/isovm-windows-x86_64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: isovm-windows-x86_64
+          path: dist/isovm-windows-x86_64.zip
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test-linux, test-windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/isovm-linux-x86_64/*.tar.gz
+            artifacts/isovm-windows-x86_64/*.zip
