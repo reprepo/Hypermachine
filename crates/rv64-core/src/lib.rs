@@ -1,5 +1,30 @@
 //! RV64GC CPU, CSRs, Sv39 MMU + Soft-TLB, CLINT, PLIC, SystemBus, Block Cache & JIT.
 
+pub mod block_cache;
+pub mod bus;
+pub mod clint;
+pub mod cpu;
+pub mod csr;
+pub mod decode;
+pub mod jit;
+pub mod mmu;
+pub mod plic;
+pub mod trap;
+
+#[cfg(test)]
+mod tests;
+
+pub use block_cache::BlockCache;
+pub use bus::{MmioSlot, SystemBus};
+pub use clint::{Clint, ClintSnapshot};
+pub use cpu::{Cpu, CpuSnapshot};
+pub use csr::{CsrFile, CsrWriteOp, Privilege};
+pub use decode::{decode_16, decode_32, expand_rvc, DecodedInsn, Insn};
+pub use jit::{CompiledBlock, JitBlockFn, JitCtx, JitEngine};
+pub use mmu::{AccessType, Mmu};
+pub use plic::{Plic, PlicSnapshot};
+pub use trap::Trap;
+
 /// Physical memory map constants matching QEMU `virt` platform.
 pub mod memmap {
     pub const BOOT_ROM_BASE: u64 = 0x0000_1000;
