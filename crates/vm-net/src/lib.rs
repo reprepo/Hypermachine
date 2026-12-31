@@ -2,14 +2,20 @@
 
 mod dhcp;
 mod filter;
+#[cfg(not(target_arch = "wasm32"))]
 mod nat;
+#[cfg(target_arch = "wasm32")]
+mod nat_wasm;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use serde::{Deserialize, Serialize};
 
 pub use filter::EgressFilter;
+#[cfg(not(target_arch = "wasm32"))]
 pub use nat::UserNet;
+#[cfg(target_arch = "wasm32")]
+pub use nat_wasm::UserNet;
 
 pub const GUEST_IP: [u8; 4] = [10, 0, 2, 15];
 pub const GATEWAY_IP: [u8; 4] = [10, 0, 2, 2];

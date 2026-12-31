@@ -9,6 +9,7 @@ members = [
     "crates/vm-ui",
     "crates/vm-backend",
     "crates/isovm-cli",
+    "crates/isovm-wasm",
 ]
 
 [workspace.package]

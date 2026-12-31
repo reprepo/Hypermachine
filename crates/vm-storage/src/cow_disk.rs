@@ -260,7 +260,7 @@ impl CowDisk {
         Self::open_with_depth(path.as_ref(), true, 0)
     }
 
-    /// Create an ephemeral sparse in-memory `CowDisk` (useful for tests or scratch disks).
+    /// Create an ephemeral sparse in-memory `CowDisk` (useful for tests, Wasm, or scratch disks).
     pub fn in_memory(virtual_size: u64) -> Self {
         Self {
             virtual_size,
@@ -271,6 +271,184 @@ impl CowDisk {
                 blocks: HashMap::new(),
             },
         }
+    }
+
+    /// Parse a self-contained `.isodisk` image from an in-memory byte slice into a sparse
+    /// in-memory `CowDisk` (100% binary-compatible with on-disk `.isodisk` files).
+    pub fn from_isodisk_bytes(bytes: &[u8]) -> Result<Self, StorageError> {
+        if bytes.len() < HEADER_SIZE {
+            return Err(StorageError::CorruptImage(format!(
+                "isodisk image too small ({} bytes, minimum {HEADER_SIZE})",
+                bytes.len()
+            )));
+        }
+
+        let header_arr: &[u8; HEADER_SIZE] = bytes[0..HEADER_SIZE]
+            .try_into()
+            .expect("header slice length checked");
+        let header = DiskHeader::decode(header_arr)?;
+
+        if header.backing_path.is_some() {
+            return Err(StorageError::CorruptImage(
+                "in-memory .isodisk import does not support external backing chains".into(),
+            ));
+        }
+
+        let file_len = bytes.len() as u64;
+        let l1_bytes_len = (header.l1_entries as u64)
+            .checked_mul(8)
+            .ok_or_else(|| StorageError::CorruptImage("l1 table size overflow".into()))?;
+        let l1_end = header
+            .l1_offset
+            .checked_add(l1_bytes_len)
+            .ok_or_else(|| StorageError::CorruptImage("l1 table end overflow".into()))?;
+        if l1_end > file_len {
+            return Err(StorageError::CorruptImage(format!(
+                "truncated L1 table: needs {l1_end} bytes, buffer is {file_len} bytes"
+            )));
+        }
+
+        let l1_start = header.l1_offset as usize;
+        let mut blocks: HashMap<u64, Vec<u8>> = HashMap::new();
+
+        for l1_idx in 0..(header.l1_entries as usize) {
+            let off = l1_start + l1_idx * 8;
+            let l2_off = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+            if l2_off == 0 {
+                continue;
+            }
+            let l2_end = l2_off
+                .checked_add(BLOCK_SIZE as u64)
+                .ok_or_else(|| StorageError::CorruptImage("L2 offset overflow".into()))?;
+            if l2_off < l1_end || l2_end > file_len {
+                return Err(StorageError::CorruptImage(format!(
+                    "L2 table offset {l2_off} out of bounds ({file_len})"
+                )));
+            }
+
+            let l2_base = l2_off as usize;
+            for l2_idx in 0..L2_ENTRIES {
+                let eoff = l2_base + l2_idx * 8;
+                let data_off = u64::from_le_bytes(bytes[eoff..eoff + 8].try_into().unwrap());
+                if data_off == 0 {
+                    continue;
+                }
+                let data_end = data_off
+                    .checked_add(BLOCK_SIZE as u64)
+                    .ok_or_else(|| StorageError::CorruptImage("data block offset overflow".into()))?;
+                if data_off < l1_end || data_end > file_len {
+                    return Err(StorageError::CorruptImage(format!(
+                        "data block offset {data_off} out of bounds ({file_len})"
+                    )));
+                }
+                let block_idx = (l1_idx as u64) * (L2_ENTRIES as u64) + (l2_idx as u64);
+                let data = bytes[data_off as usize..data_end as usize].to_vec();
+                blocks.insert(block_idx, data);
+            }
+        }
+
+        let allocated_blocks = blocks.len() as u64;
+        Ok(Self {
+            virtual_size: header.virtual_size,
+            allocated_blocks,
+            backing_path: None,
+            backing: None,
+            backend: StorageBackend::Memory { blocks },
+        })
+    }
+
+    /// Export the current disk contents as a self-contained `.isodisk` byte vector
+    /// (compatible with `CowDisk::open` on Windows/Linux).
+    pub fn to_isodisk_bytes(&mut self) -> Result<Vec<u8>, StorageError> {
+        let l1_entries = compute_l1_entries(self.virtual_size)?;
+        let l1_offset = HEADER_SIZE as u64;
+        let l1_bytes_len = (l1_entries as u64) * 8;
+        let l1_disk_size = align_up(l1_bytes_len.max(HEADER_SIZE as u64), HEADER_SIZE as u64);
+
+        // Collect all non-zero 64 KiB blocks keyed by block index.
+        let mut sorted_blocks: Vec<(u64, Vec<u8>)> = match &self.backend {
+            StorageBackend::Memory { blocks } => blocks
+                .iter()
+                .filter(|(_, b)| b.iter().any(|&v| v != 0))
+                .map(|(&idx, b)| (idx, b.clone()))
+                .collect(),
+            StorageBackend::File { .. } => {
+                let mut collected = Vec::new();
+                let total_blocks = self.virtual_size.div_ceil(BLOCK_SIZE as u64);
+                let mut buf = vec![0u8; BLOCK_SIZE];
+                for blk in 0..total_blocks {
+                    let offset = blk * BLOCK_SIZE as u64;
+                    let len = ((self.virtual_size - offset) as usize).min(BLOCK_SIZE);
+                    buf.fill(0);
+                    self.read_at(offset, &mut buf[..len])?;
+                    if buf.iter().any(|&v| v != 0) {
+                        collected.push((blk, buf.clone()));
+                    }
+                }
+                collected
+            }
+        };
+        sorted_blocks.sort_unstable_by_key(|(idx, _)| *idx);
+
+        // Group blocks by L1 index.
+        let mut l2_groups: std::collections::BTreeMap<usize, Vec<(usize, Vec<u8>)>> =
+            std::collections::BTreeMap::new();
+        for (block_idx, data) in sorted_blocks {
+            let l1_idx = (block_idx / L2_ENTRIES as u64) as usize;
+            let l2_idx = (block_idx % L2_ENTRIES as u64) as usize;
+            l2_groups.entry(l1_idx).or_default().push((l2_idx, data));
+        }
+
+        let header = DiskHeader {
+            virtual_size: self.virtual_size,
+            l1_offset,
+            l1_entries,
+            backing_path: None,
+        };
+        let header_bytes = header.encode()?;
+
+        let mut next_off = l1_offset + l1_disk_size;
+        let mut l1_table = vec![0u64; l1_entries as usize];
+        let mut l2_tables: Vec<(u64, Vec<u64>)> = Vec::with_capacity(l2_groups.len());
+        let mut data_blocks: Vec<(u64, Vec<u8>)> = Vec::new();
+
+        for (l1_idx, entries) in l2_groups {
+            let l2_off = next_off;
+            next_off += BLOCK_SIZE as u64;
+            l1_table[l1_idx] = l2_off;
+
+            let mut l2_table = vec![0u64; L2_ENTRIES];
+            for (l2_idx, data) in entries {
+                let data_off = next_off;
+                next_off += BLOCK_SIZE as u64;
+                l2_table[l2_idx] = data_off;
+                data_blocks.push((data_off, data));
+            }
+            l2_tables.push((l2_off, l2_table));
+        }
+
+        let mut out = vec![0u8; next_off as usize];
+        out[0..HEADER_SIZE].copy_from_slice(&header_bytes);
+
+        let l1_base = l1_offset as usize;
+        for (i, &val) in l1_table.iter().enumerate() {
+            out[l1_base + i * 8..l1_base + (i + 1) * 8].copy_from_slice(&val.to_le_bytes());
+        }
+
+        for (l2_off, l2_table) in l2_tables {
+            let base = l2_off as usize;
+            for (i, &val) in l2_table.iter().enumerate() {
+                out[base + i * 8..base + (i + 1) * 8].copy_from_slice(&val.to_le_bytes());
+            }
+        }
+
+        for (data_off, data) in data_blocks {
+            let base = data_off as usize;
+            let copy_len = data.len().min(BLOCK_SIZE);
+            out[base..base + copy_len].copy_from_slice(&data[..copy_len]);
+        }
+
+        Ok(out)
     }
 
     /// Total virtual size of the disk in bytes.

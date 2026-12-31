@@ -8,7 +8,8 @@ pub use cow_disk::{
     L2_ENTRIES, MAX_BACKING_PATH_LEN, SECTOR_SIZE,
 };
 pub use snapshot::{
-    inspect_snapshot, load_snapshot, save_snapshot, SnapshotData, SnapshotHeader, SnapshotStats,
+    inspect_snapshot, inspect_snapshot_from_bytes, load_snapshot, load_snapshot_from_bytes,
+    save_snapshot, save_snapshot_to_vec, SnapshotData, SnapshotHeader, SnapshotStats,
     ISOSNAP_MAGIC, ISOSNAP_VERSION, PAGE_SIZE,
 };
 

@@ -55,14 +55,66 @@ else
   echo "[1/4] Downloading latest self-contained Linux release from GitHub (${REPO})..."
   TMP_DIR="$(mktemp -d)"
   trap 'rm -rf "$TMP_DIR"' EXIT
-  ASSET_URL="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" \
-    | grep -oE 'https://[^"]+isovm-linux-x86_64\.tar\.gz' | head -n 1 || true)"
+  RELEASE_JSON="${TMP_DIR}/release.json"
+  curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" -o "${RELEASE_JSON}"
+  ASSET_URL="$(grep -oE '"browser_download_url"[[:space:]]*:[[:space:]]*"https://[^"]+isovm-linux-x86_64\.tar\.gz"' "${RELEASE_JSON}" \
+    | grep -oE 'https://[^"]+' | head -n 1 || true)"
   if [ -z "${ASSET_URL}" ]; then
     echo "error: could not find isovm-linux-x86_64.tar.gz in latest release of ${REPO}" >&2
     exit 1
   fi
-  curl -fSL "${ASSET_URL}" -o "${TMP_DIR}/isovm.tar.gz"
-  tar -xzf "${TMP_DIR}/isovm.tar.gz" -C "${TMP_DIR}"
+  ASSET_NAME="$(basename "${ASSET_URL}")"
+  ARCHIVE_PATH="${TMP_DIR}/${ASSET_NAME}"
+  curl -fSL "${ASSET_URL}" -o "${ARCHIVE_PATH}"
+
+  SUMS_URL="$(grep -oE '"browser_download_url"[[:space:]]*:[[:space:]]*"https://[^"]+/SHA256SUMS\.txt"' "${RELEASE_JSON}" \
+    | grep -oE 'https://[^"]+' | head -n 1 || true)"
+  if [ -n "${SUMS_URL}" ]; then
+    SUMS_PATH="${TMP_DIR}/SHA256SUMS.txt"
+    curl -fsSL "${SUMS_URL}" -o "${SUMS_PATH}"
+    EXPECTED_HASH="$(awk -v target="${ASSET_NAME}" '
+      {
+        sub(/\r$/, "")
+        if (length($1) == 64 && $1 ~ /^[0-9a-fA-F]+$/ && NF >= 2) {
+          file = $2
+          sub(/^\*/, "", file)
+          sub(/^.*\//, "", file)
+          if (file == target) {
+            print tolower($1)
+            exit
+          }
+        }
+      }
+    ' "${SUMS_PATH}")"
+    if [ -n "${EXPECTED_HASH}" ]; then
+      if command -v sha256sum >/dev/null 2>&1; then
+        ACTUAL_HASH="$(sha256sum "${ARCHIVE_PATH}" | awk '{print tolower($1)}')"
+      elif command -v shasum >/dev/null 2>&1; then
+        ACTUAL_HASH="$(shasum -a 256 "${ARCHIVE_PATH}" | awk '{print tolower($1)}')"
+      else
+        echo "      Warning: neither sha256sum nor shasum found; skipping SHA-256 verification." >&2
+        ACTUAL_HASH=""
+      fi
+      if [ -n "${ACTUAL_HASH}" ]; then
+        if [ "${ACTUAL_HASH}" = "${EXPECTED_HASH}" ]; then
+          echo "      SHA-256 tarkistettu / verified: ${ACTUAL_HASH:0:16}... (${ASSET_NAME})"
+        else
+          rm -f "${ARCHIVE_PATH}"
+          echo "error: SHA-256 checksum mismatch for ${ASSET_NAME}!" >&2
+          echo "  expected: ${EXPECTED_HASH}" >&2
+          echo "  actual:   ${ACTUAL_HASH}" >&2
+          echo "Deleted downloaded archive and aborted installation." >&2
+          exit 1
+        fi
+      fi
+    else
+      echo "      Warning: SHA256SUMS.txt did not contain an entry for ${ASSET_NAME}; skipping checksum verification." >&2
+    fi
+  else
+    echo "      Warning: SHA256SUMS.txt not found in latest release of ${REPO}; skipping checksum verification." >&2
+  fi
+
+  tar -xzf "${ARCHIVE_PATH}" -C "${TMP_DIR}"
   cp -f "${TMP_DIR}/isovm-linux-x86_64/isovm" "${INSTALL_DIR}/isovm"
   if [ "${SKIP_IMAGES}" -eq 0 ] && [ -d "${TMP_DIR}/isovm-linux-x86_64/images" ]; then
     cp -f "${TMP_DIR}/isovm-linux-x86_64/images/"* "${INSTALL_DIR}/images/" 2>/dev/null || true

@@ -15,7 +15,7 @@ use vm_devices::{
     VirtioMmioState, VirtioNet, VirtioRng,
 };
 use vm_net::UserNet;
-use vm_storage::{BlockDevice, CowDisk, RawDisk, SnapshotData, ISODISK_MAGIC};
+use vm_storage::{BlockDevice, CowDisk, RawDisk, SnapshotData, SnapshotStats, StorageError, ISODISK_MAGIC};
 
 use crate::{BackendError, Rv64Config, VmBackend};
 
@@ -89,10 +89,51 @@ impl<T: MmioDevice> MmioDevice for SharedMmio<T> {
     }
 }
 
+/// Pre-loaded guest image buffers for filesystem-free environments (WebAssembly / Python embedded).
+#[derive(Debug, Clone, Default)]
+pub struct InMemoryImages {
+    pub firmware: Option<Vec<u8>>,
+    pub kernel: Option<Vec<u8>>,
+    pub initrd: Option<Vec<u8>>,
+}
+
+struct SharedCowDisk(Arc<Mutex<CowDisk>>);
+
+impl BlockDevice for SharedCowDisk {
+    fn size_bytes(&self) -> u64 {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .size_bytes()
+    }
+
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), StorageError> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .read_at(offset, buf)
+    }
+
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<(), StorageError> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .write_at(offset, data)
+    }
+
+    fn flush(&mut self) -> Result<(), StorageError> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .flush()
+    }
+}
+
 /// Native Rust RV64GC virtual machine backend (QEMU `virt`-compatible platform).
 pub struct Rv64Backend {
     config: Rv64Config,
     raw_program: Option<Vec<u8>>,
+    in_memory_images: Option<InMemoryImages>,
     cpu: Cpu,
     bus: SystemBus,
     dtb_addr: u64,
@@ -101,6 +142,7 @@ pub struct Rv64Backend {
     uart_shared: Arc<Mutex<UartShared>>,
     virtio_blk: Option<Arc<Mutex<VirtioMmio<VirtioBlk>>>>,
     disk_handle: Option<Arc<Mutex<Box<dyn BlockDevice>>>>,
+    cow_disk_handle: Option<Arc<Mutex<CowDisk>>>,
     virtio_net: Arc<Mutex<VirtioMmio<VirtioNet>>>,
     user_net: Arc<Mutex<UserNet>>,
     virtio_gpu: Arc<Mutex<VirtioMmio<VirtioGpu>>>,
@@ -119,7 +161,25 @@ impl Rv64Backend {
             Some(path) => Some(open_disk(path)?),
             None => None,
         };
-        Self::build(config, None, disk)
+        Self::build(config, None, None, disk, None)
+    }
+
+    /// Builds an RV64GC virtual machine entirely from in-memory buffers (for WebAssembly / Python).
+    pub fn from_memory(
+        config: Rv64Config,
+        images: InMemoryImages,
+        disk: Option<CowDisk>,
+    ) -> Result<Self, BackendError> {
+        let (block_dev, cow_handle): (Option<Box<dyn BlockDevice>>, Option<Arc<Mutex<CowDisk>>>) =
+            match disk {
+                Some(cow) => {
+                    let shared = Arc::new(Mutex::new(cow));
+                    let dev: Box<dyn BlockDevice> = Box::new(SharedCowDisk(Arc::clone(&shared)));
+                    (Some(dev), Some(shared))
+                }
+                None => (None, None),
+            };
+        Self::build(config, None, Some(images), block_dev, cow_handle)
     }
 
     /// Convenience constructor for unit and integration tests: loads raw RV64 machine code
@@ -146,13 +206,15 @@ impl Rv64Backend {
             display_height: 480,
             ..Rv64Config::default()
         };
-        Self::build(config, Some(program.to_vec()), disk)
+        Self::build(config, Some(program.to_vec()), None, disk, None)
     }
 
     fn build(
         config: Rv64Config,
         raw_program: Option<Vec<u8>>,
+        in_memory_images: Option<InMemoryImages>,
         disk: Option<Box<dyn BlockDevice>>,
+        cow_disk_handle: Option<Arc<Mutex<CowDisk>>>,
     ) -> Result<Self, BackendError> {
         let dram_len = usize::try_from(config.ram_bytes).map_err(|_| {
             BackendError::Config(format!("RAM size {} overflows host usize", config.ram_bytes))
@@ -255,13 +317,20 @@ impl Rv64Backend {
         );
 
         // Load guest firmware/kernel/initrd (or raw test program), FDT, and Boot ROM.
-        let dtb_addr = load_images_and_fdt(&mut bus, &config, raw_program.as_deref(), disk_attached)?;
+        let dtb_addr = load_images_and_fdt(
+            &mut bus,
+            &config,
+            raw_program.as_deref(),
+            in_memory_images.as_ref(),
+            disk_attached,
+        )?;
 
         let cpu = Cpu::with_mode(memmap::BOOT_ROM_BASE, config.cpu_mode);
 
         Ok(Self {
             config,
             raw_program,
+            in_memory_images,
             cpu,
             bus,
             dtb_addr,
@@ -270,6 +339,7 @@ impl Rv64Backend {
             uart_shared,
             virtio_blk,
             disk_handle,
+            cow_disk_handle,
             virtio_net,
             user_net,
             virtio_gpu,
@@ -280,6 +350,181 @@ impl Rv64Backend {
             mouse_handle,
             virtio_rng,
         })
+    }
+
+    /// Mixes host entropy into VirtIO-RNG (especially useful on `wasm32`).
+    pub fn reseed_rng(&mut self, seed: u64) {
+        self.virtio_rng
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .device_mut()
+            .reseed(seed);
+    }
+
+    /// Returns the configured framebuffer dimensions `(width, height)`.
+    pub fn framebuffer_size(&self) -> (u32, u32) {
+        let fb = self.gpu_fb.lock().unwrap_or_else(|e| e.into_inner());
+        (fb.width, fb.height)
+    }
+
+    /// Returns the framebuffer generation counter (incremented on every VirtIO-GPU flush).
+    pub fn framebuffer_generation(&self) -> u64 {
+        self.gpu_fb
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation
+    }
+
+    /// Copies the VirtIO-GPU framebuffer into RGBA8888 bytes (`width * height * 4`).
+    /// When `only_if_dirty` is `true`, returns `None` if no new frame has been flushed.
+    pub fn copy_framebuffer_rgba(&mut self, only_if_dirty: bool) -> Option<(u32, u32, Vec<u8>)> {
+        let mut fb = self.gpu_fb.lock().unwrap_or_else(|e| e.into_inner());
+        if only_if_dirty && !fb.dirty {
+            return None;
+        }
+        fb.dirty = false;
+        let mut rgba = Vec::with_capacity(fb.pixels.len() * 4);
+        for &px in &fb.pixels {
+            rgba.push(((px >> 16) & 0xFF) as u8);
+            rgba.push(((px >> 8) & 0xFF) as u8);
+            rgba.push((px & 0xFF) as u8);
+            rgba.push(0xFF);
+        }
+        Some((fb.width, fb.height, rgba))
+    }
+
+    /// Serializes a live `.isosnap` snapshot into an in-memory byte vector.
+    pub fn save_snapshot_bytes(
+        &mut self,
+        timestamp_unix: u64,
+    ) -> Result<(Vec<u8>, SnapshotStats), BackendError> {
+        if let Some(disk) = &self.disk_handle {
+            disk.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .flush()
+                .map_err(|e| BackendError::Snapshot(format!("disk flush failed: {e}")))?;
+        }
+        let state = self.capture_machine_state();
+        let machine_state = bincode::serialize(&state)
+            .map_err(|e| BackendError::Snapshot(format!("failed to serialize machine state: {e}")))?;
+        let disk_ref = self
+            .config
+            .disk_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned());
+        let data = SnapshotData {
+            ram_bytes: self.bus.dram.len() as u64,
+            disk_ref,
+            machine_state,
+            ram: self.bus.dram.clone(),
+        };
+        vm_storage::save_snapshot_to_vec(&data, timestamp_unix)
+            .map_err(|e| BackendError::Snapshot(format!("failed to encode snapshot: {e}")))
+    }
+
+    /// Restores full live VM state from an in-memory `.isosnap` byte slice.
+    pub fn load_snapshot_bytes(&mut self, bytes: &[u8]) -> Result<(), BackendError> {
+        let snap = vm_storage::load_snapshot_from_bytes(bytes)
+            .map_err(|e| BackendError::Snapshot(format!("failed to decode snapshot: {e}")))?;
+        self.apply_snapshot_data(snap)
+    }
+
+    /// Exports the attached in-memory CoW disk as a binary `.isodisk` image.
+    pub fn export_isodisk_bytes(&mut self) -> Result<Vec<u8>, BackendError> {
+        let cow = self
+            .cow_disk_handle
+            .as_ref()
+            .ok_or_else(|| BackendError::Config("no in-memory CoW disk attached".to_string()))?;
+        let bytes = cow
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .to_isodisk_bytes()?;
+        Ok(bytes)
+    }
+
+    /// Replaces the attached in-memory CoW disk contents from an `.isodisk` image.
+    pub fn import_isodisk_bytes(&mut self, bytes: &[u8]) -> Result<(), BackendError> {
+        let cow = self
+            .cow_disk_handle
+            .as_ref()
+            .ok_or_else(|| BackendError::Config("no in-memory CoW disk attached".to_string()))?;
+        let new_disk = CowDisk::from_isodisk_bytes(bytes)?;
+        *cow.lock().unwrap_or_else(|e| e.into_inner()) = new_disk;
+        Ok(())
+    }
+
+    /// Returns `(virtual_size_bytes, allocated_blocks)` for the attached in-memory CoW disk.
+    pub fn disk_stats(&self) -> Option<(u64, u64)> {
+        let cow = self.cow_disk_handle.as_ref()?;
+        let guard = cow.lock().unwrap_or_else(|e| e.into_inner());
+        Some((guard.size_bytes(), guard.allocated_blocks()))
+    }
+
+    fn apply_snapshot_data(&mut self, snap: SnapshotData) -> Result<(), BackendError> {
+        let state: MachineStateSnapshot = bincode::deserialize(&snap.machine_state).map_err(|e| {
+            BackendError::Snapshot(format!("failed to deserialize machine state: {e}"))
+        })?;
+
+        // Auto-adapt guest DRAM size to match the restored snapshot (ARCHITECTURE.md §4.6).
+        self.bus.dram = snap.ram;
+        self.config.ram_bytes = snap.ram_bytes;
+        self.bus
+            .set_boot_rom(state.boot_rom)
+            .map_err(BackendError::Snapshot)?;
+
+        self.cpu.restore(&state.cpu);
+        self.bus.clint.restore(&state.clint);
+        self.bus.plic.restore(&state.plic);
+        self.uart
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .restore(&state.uart);
+
+        if let (Some(blk), Some(s)) = (&self.virtio_blk, &state.virtio_blk_mmio) {
+            blk.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .restore_state(s);
+        }
+        if let Some(s) = &state.virtio_net_mmio {
+            self.virtio_net
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .restore_state(s);
+        }
+        if let Some(s) = &state.virtio_gpu_mmio {
+            self.virtio_gpu
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .restore_state(s);
+        }
+        if let Some(g) = &state.virtio_gpu_state {
+            self.virtio_gpu
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .device_mut()
+                .restore(g);
+        }
+        if let Some(s) = &state.virtio_kbd_mmio {
+            self.virtio_kbd
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .restore_state(s);
+        }
+        if let Some(s) = &state.virtio_mouse_mmio {
+            self.virtio_mouse
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .restore_state(s);
+        }
+        if let Some(s) = &state.virtio_rng_mmio {
+            self.virtio_rng
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .restore_state(s);
+        }
+
+        self.total_instructions = state.total_instructions;
+        Ok(())
     }
 
     /// Returns a reference to the RV64 CPU core (useful for diagnostics and tests).
@@ -431,6 +676,7 @@ impl VmBackend for Rv64Backend {
             &mut self.bus,
             &self.config,
             self.raw_program.as_deref(),
+            self.in_memory_images.as_ref(),
             disk_attached,
         )?;
         self.total_instructions = 0;
@@ -471,70 +717,7 @@ impl VmBackend for Rv64Backend {
     fn load_snapshot(&mut self, path: &Path) -> Result<(), BackendError> {
         let snap = vm_storage::load_snapshot(path)
             .map_err(|e| BackendError::Snapshot(format!("failed to read snapshot: {e}")))?;
-        let state: MachineStateSnapshot = bincode::deserialize(&snap.machine_state).map_err(|e| {
-            BackendError::Snapshot(format!("failed to deserialize machine state: {e}"))
-        })?;
-
-        // Auto-adapt guest DRAM size to match the restored snapshot (ARCHITECTURE.md §4.6).
-        self.bus.dram = snap.ram;
-        self.config.ram_bytes = snap.ram_bytes;
-        self.bus
-            .set_boot_rom(state.boot_rom)
-            .map_err(BackendError::Snapshot)?;
-
-        self.cpu.restore(&state.cpu);
-        self.bus.clint.restore(&state.clint);
-        self.bus.plic.restore(&state.plic);
-        self.uart
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .restore(&state.uart);
-
-        if let (Some(blk), Some(s)) = (&self.virtio_blk, &state.virtio_blk_mmio) {
-            blk.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .restore_state(s);
-        }
-        if let Some(s) = &state.virtio_net_mmio {
-            self.virtio_net
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .restore_state(s);
-        }
-        if let Some(s) = &state.virtio_gpu_mmio {
-            self.virtio_gpu
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .restore_state(s);
-        }
-        if let Some(g) = &state.virtio_gpu_state {
-            self.virtio_gpu
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .device_mut()
-                .restore(g);
-        }
-        if let Some(s) = &state.virtio_kbd_mmio {
-            self.virtio_kbd
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .restore_state(s);
-        }
-        if let Some(s) = &state.virtio_mouse_mmio {
-            self.virtio_mouse
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .restore_state(s);
-        }
-        if let Some(s) = &state.virtio_rng_mmio {
-            self.virtio_rng
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .restore_state(s);
-        }
-
-        self.total_instructions = state.total_instructions;
-        Ok(())
+        self.apply_snapshot_data(snap)
     }
 
     fn set_network_enabled(&mut self, enabled: bool) {
@@ -622,10 +805,20 @@ fn load_images_and_fdt(
     bus: &mut SystemBus,
     config: &Rv64Config,
     raw_program: Option<&[u8]>,
+    in_memory_images: Option<&InMemoryImages>,
     disk_attached: bool,
 ) -> Result<u64, BackendError> {
     let ram_bytes = bus.dram.len() as u64;
     let mut low_water: u64 = 0;
+
+    let has_firmware = in_memory_images
+        .and_then(|m| m.firmware.as_ref())
+        .is_some()
+        || config.firmware_path.is_some();
+    let has_kernel = in_memory_images
+        .and_then(|m| m.kernel.as_ref())
+        .is_some()
+        || config.kernel_path.is_some();
 
     if let Some(prog) = raw_program {
         if (prog.len() as u64) > ram_bytes {
@@ -637,9 +830,19 @@ fn load_images_and_fdt(
         bus.load_dram_bytes(0, prog).map_err(BackendError::Config)?;
         low_water = low_water.max(prog.len() as u64);
     } else {
-        if let Some(fw_path) = &config.firmware_path {
+        if let Some(fw) = in_memory_images.and_then(|m| m.firmware.as_deref()) {
+            if has_kernel && (fw.len() as u64) > memmap::KERNEL_OFFSET {
+                return Err(BackendError::Config(format!(
+                    "in-memory firmware ({} bytes) exceeds kernel load offset {:#x}",
+                    fw.len(),
+                    memmap::KERNEL_OFFSET
+                )));
+            }
+            bus.load_dram_bytes(0, fw).map_err(BackendError::Config)?;
+            low_water = low_water.max(fw.len() as u64);
+        } else if let Some(fw_path) = &config.firmware_path {
             let fw = std::fs::read(fw_path)?;
-            if config.kernel_path.is_some() && (fw.len() as u64) > memmap::KERNEL_OFFSET {
+            if has_kernel && (fw.len() as u64) > memmap::KERNEL_OFFSET {
                 return Err(BackendError::Config(format!(
                     "firmware {} ({} bytes) exceeds kernel load offset {:#x}",
                     fw_path.display(),
@@ -651,9 +854,29 @@ fn load_images_and_fdt(
             low_water = low_water.max(fw.len() as u64);
         }
 
-        if let Some(kernel_path) = &config.kernel_path {
+        if let Some(kernel) = in_memory_images.and_then(|m| m.kernel.as_deref()) {
+            let kernel_offset = if has_firmware {
+                memmap::KERNEL_OFFSET
+            } else {
+                0
+            };
+            let kernel_end = kernel_offset
+                .checked_add(kernel.len() as u64)
+                .ok_or_else(|| BackendError::Config("kernel size overflow".to_string()))?;
+            if kernel_end > ram_bytes {
+                return Err(BackendError::Config(format!(
+                    "in-memory kernel ({} bytes at +{:#x}) does not fit in {} bytes of RAM",
+                    kernel.len(),
+                    kernel_offset,
+                    ram_bytes
+                )));
+            }
+            bus.load_dram_bytes(kernel_offset, kernel)
+                .map_err(BackendError::Config)?;
+            low_water = low_water.max(kernel_end);
+        } else if let Some(kernel_path) = &config.kernel_path {
             let kernel = std::fs::read(kernel_path)?;
-            let kernel_offset = if config.firmware_path.is_some() {
+            let kernel_offset = if has_firmware {
                 memmap::KERNEL_OFFSET
             } else {
                 0
@@ -694,13 +917,20 @@ fn load_images_and_fdt(
     let mut initrd_start = None;
     let mut initrd_end = None;
 
-    if let Some(initrd_path) = &config.initrd_path {
-        let initrd = std::fs::read(initrd_path)?;
+    let initrd_buf: Option<std::borrow::Cow<'_, [u8]>> =
+        if let Some(bytes) = in_memory_images.and_then(|m| m.initrd.as_deref()) {
+            Some(std::borrow::Cow::Borrowed(bytes))
+        } else if let Some(initrd_path) = &config.initrd_path {
+            Some(std::borrow::Cow::Owned(std::fs::read(initrd_path)?))
+        } else {
+            None
+        };
+
+    if let Some(initrd) = initrd_buf {
         let aligned_len = ((initrd.len() as u64).saturating_add(4095)) & !4095;
         if aligned_len > initrd_ceiling {
             return Err(BackendError::Config(format!(
-                "initrd {} ({} bytes) does not fit in {} bytes of RAM",
-                initrd_path.display(),
+                "initrd ({} bytes) does not fit in {} bytes of RAM",
                 initrd.len(),
                 ram_bytes
             )));
@@ -708,8 +938,7 @@ fn load_images_and_fdt(
         let initrd_offset = (initrd_ceiling - aligned_len) & !0xFFF;
         if initrd_offset < low_water {
             return Err(BackendError::Config(format!(
-                "initrd {} ({} bytes at +{:#x}) overlaps loaded firmware/kernel (end +{:#x}) in {} bytes of RAM",
-                initrd_path.display(),
+                "initrd ({} bytes at +{:#x}) overlaps loaded firmware/kernel (end +{:#x}) in {} bytes of RAM",
                 initrd.len(),
                 initrd_offset,
                 low_water,

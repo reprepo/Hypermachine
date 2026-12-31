@@ -158,19 +158,86 @@ jobs:
           name: isovm-windows-x86_64
           path: dist/isovm-windows-x86_64.zip
 
+  build-non-exe:
+    needs: [prepare-guest-images]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
+        with:
+          name: guest-images
+          path: images
+      - name: Build non-exe WebAssembly HTML and Python bundles
+        run: bash scripts/build-non-exe.sh
+      - name: Verify Python runners and payload discovery
+        run: |
+          python3 -m py_compile portable/isovm.py scripts/bundle_non_exe.py dist/isovm-standalone.py
+          python3 portable/isovm.py info
+          python3 dist/isovm-standalone.py info
+      - name: Stage non-exe release files
+        run: |
+          mkdir -p dist/non-exe
+          cp portable/isovm.html dist/non-exe/isovm.html
+          cp portable/isovm.py dist/non-exe/isovm.py
+          cp dist/isovm-standalone.py dist/non-exe/isovm-standalone.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: isovm-non-exe
+          path: |
+            dist/non-exe/isovm.html
+            dist/non-exe/isovm.py
+            dist/non-exe/isovm-standalone.py
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [test-linux, test-windows]
+    needs: [test-linux, test-windows, build-non-exe]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
+      - name: Stage flat release files and generate SHA256SUMS.txt
+        run: |
+          mkdir -p release-files
+          cp artifacts/isovm-linux-x86_64/isovm-linux-x86_64.tar.gz release-files/
+          cp artifacts/isovm-windows-x86_64/isovm-windows-x86_64.zip release-files/
+          cp artifacts/isovm-non-exe/isovm.html release-files/
+          cp artifacts/isovm-non-exe/isovm.py release-files/
+          cp artifacts/isovm-non-exe/isovm-standalone.py release-files/
+          (cd release-files && LC_ALL=C sha256sum -- \
+            isovm-linux-x86_64.tar.gz \
+            isovm-windows-x86_64.zip \
+            isovm.html \
+            isovm.py \
+            isovm-standalone.py) > release-files/SHA256SUMS.txt
+          cat release-files/SHA256SUMS.txt
+      - name: Install Sigstore Cosign
+        uses: sigstore/cosign-installer@v3
+      - name: Keyless-sign SHA256SUMS.txt with Sigstore Cosign
+        run: |
+          cosign sign-blob --yes \
+            --bundle release-files/SHA256SUMS.txt.bundle \
+            release-files/SHA256SUMS.txt
+      - name: Attest SLSA build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release-files/isovm-linux-x86_64.tar.gz
+            release-files/isovm-windows-x86_64.zip
+            release-files/isovm.html
+            release-files/isovm.py
+            release-files/isovm-standalone.py
+            release-files/SHA256SUMS.txt
       - uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
           files: |
-            artifacts/isovm-linux-x86_64/*.tar.gz
-            artifacts/isovm-windows-x86_64/*.zip
+            release-files/*

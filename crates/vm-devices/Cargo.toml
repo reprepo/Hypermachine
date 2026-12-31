@@ -5,9 +5,11 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-rv64-core = { path = "../rv64-core" }
+rv64-core = { path = "../rv64-core", default-features = false }
 vm-storage = { path = "../vm-storage" }
 vm-net = { path = "../vm-net" }
 serde.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 getrandom.workspace = true

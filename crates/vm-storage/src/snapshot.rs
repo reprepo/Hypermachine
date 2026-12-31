@@ -14,8 +14,9 @@
 //!     All-zero 4 KiB pages are omitted during save and zero-filled during load.
 
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{Cursor, Read, Write};
 use std::path::Path;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -72,11 +73,11 @@ pub struct SnapshotStats {
     pub total_pages: u64,
 }
 
-/// Save a live VM snapshot to `path`, skipping all-zero 4 KiB RAM pages and compressing with zstd.
-pub fn save_snapshot(
-    path: impl AsRef<Path>,
+/// Save a live VM snapshot into an in-memory `.isosnap` byte vector (portable across native & Wasm).
+pub fn save_snapshot_to_vec(
     data: &SnapshotData,
-) -> Result<SnapshotStats, StorageError> {
+    timestamp_unix: u64,
+) -> Result<(Vec<u8>, SnapshotStats), StorageError> {
     if data.ram.len() as u64 != data.ram_bytes {
         return Err(StorageError::InvalidSize(format!(
             "ram buffer length ({}) does not match ram_bytes ({})",
@@ -117,11 +118,6 @@ pub fn save_snapshot(
     );
     let payload_crc32 = crc32fast::hash(&compressed_payload);
 
-    let timestamp_unix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-
     let header = SnapshotHeader {
         magic: ISOSNAP_MAGIC,
         version: ISOSNAP_VERSION,
@@ -141,27 +137,56 @@ pub fn save_snapshot(
         )));
     }
     let header_len_u32 = header_bytes.len() as u32;
-    let header_crc32 = compute_header_crc(&ISOSNAP_MAGIC, ISOSNAP_VERSION, header_len_u32, &header_bytes);
-
-    let mut file = File::create(path.as_ref())?;
-    file.write_all(&ISOSNAP_MAGIC)?;
-    file.write_all(&ISOSNAP_VERSION.to_le_bytes())?;
-    file.write_all(&header_len_u32.to_le_bytes())?;
-    file.write_all(&header_crc32.to_le_bytes())?;
-    file.write_all(&header_bytes)?;
-    file.write_all(&compressed_payload)?;
-    file.sync_data()?;
+    let header_crc32 =
+        compute_header_crc(&ISOSNAP_MAGIC, ISOSNAP_VERSION, header_len_u32, &header_bytes);
 
     let compressed_bytes = compressed_payload.len() as u64;
     let total_file_bytes = 20u64 + (header_bytes.len() as u64) + compressed_bytes;
 
-    Ok(SnapshotStats {
-        compressed_bytes,
-        total_file_bytes,
-        skipped_zero_pages,
-        nonzero_pages,
-        total_pages,
-    })
+    let mut out = Vec::with_capacity(total_file_bytes as usize);
+    out.extend_from_slice(&ISOSNAP_MAGIC);
+    out.extend_from_slice(&ISOSNAP_VERSION.to_le_bytes());
+    out.extend_from_slice(&header_len_u32.to_le_bytes());
+    out.extend_from_slice(&header_crc32.to_le_bytes());
+    out.extend_from_slice(&header_bytes);
+    out.extend_from_slice(&compressed_payload);
+
+    Ok((
+        out,
+        SnapshotStats {
+            compressed_bytes,
+            total_file_bytes,
+            skipped_zero_pages,
+            nonzero_pages,
+            total_pages,
+        },
+    ))
+}
+
+/// Save a live VM snapshot to `path`, skipping all-zero 4 KiB RAM pages and compressing with zstd.
+pub fn save_snapshot(
+    path: impl AsRef<Path>,
+    data: &SnapshotData,
+) -> Result<SnapshotStats, StorageError> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let timestamp_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    #[cfg(target_arch = "wasm32")]
+    let timestamp_unix = 0u64;
+
+    let (bytes, stats) = save_snapshot_to_vec(data, timestamp_unix)?;
+    let mut file = File::create(path.as_ref())?;
+    file.write_all(&bytes)?;
+    file.sync_data()?;
+    Ok(stats)
+}
+
+/// Inspect a snapshot's [`SnapshotHeader`] from an in-memory `.isosnap` byte slice.
+pub fn inspect_snapshot_from_bytes(bytes: &[u8]) -> Result<SnapshotHeader, StorageError> {
+    let mut cursor = Cursor::new(bytes);
+    read_and_validate_header(&mut cursor)
 }
 
 /// Inspect a snapshot's [`SnapshotHeader`] without reading or decompressing the RAM payload.
@@ -170,13 +195,23 @@ pub fn inspect_snapshot(path: impl AsRef<Path>) -> Result<SnapshotHeader, Storag
     read_and_validate_header(&mut file)
 }
 
+/// Load a full live snapshot from an in-memory `.isosnap` byte slice.
+pub fn load_snapshot_from_bytes(bytes: &[u8]) -> Result<SnapshotData, StorageError> {
+    let mut cursor = Cursor::new(bytes);
+    load_snapshot_from_reader(&mut cursor)
+}
+
 /// Load a full live snapshot from `path`, verifying magic, version, header CRC32, and payload CRC32.
 pub fn load_snapshot(path: impl AsRef<Path>) -> Result<SnapshotData, StorageError> {
     let mut file = File::open(path.as_ref())?;
-    let header = read_and_validate_header(&mut file)?;
+    load_snapshot_from_reader(&mut file)
+}
+
+fn load_snapshot_from_reader<R: Read>(reader: &mut R) -> Result<SnapshotData, StorageError> {
+    let header = read_and_validate_header(reader)?;
 
     let mut compressed_payload = Vec::new();
-    file.read_to_end(&mut compressed_payload)?;
+    reader.read_to_end(&mut compressed_payload)?;
 
     let actual_payload_crc = crc32fast::hash(&compressed_payload);
     if actual_payload_crc != header.payload_crc32 {
@@ -241,7 +276,7 @@ pub fn load_snapshot(path: impl AsRef<Path>) -> Result<SnapshotData, StorageErro
     })
 }
 
-fn read_and_validate_header(file: &mut File) -> Result<SnapshotHeader, StorageError> {
+fn read_and_validate_header<R: Read>(file: &mut R) -> Result<SnapshotHeader, StorageError> {
     let mut magic = [0u8; 8];
     file.read_exact(&mut magic)?;
     if magic != ISOSNAP_MAGIC {

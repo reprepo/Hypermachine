@@ -12,23 +12,37 @@ pub struct VirtioRng {
 
 impl VirtioRng {
     pub fn new() -> Self {
+        Self::with_seed(0x9e37_79b9_7f4a_7c15)
+    }
+
+    /// Creates a `VirtioRng` with a host-provided PRNG seed (used on `wasm32` targets).
+    pub fn with_seed(seed: u64) -> Self {
         Self {
-            fallback_state: 0x9e37_79b9_7f4a_7c15,
+            fallback_state: if seed == 0 { 0x9e37_79b9_7f4a_7c15 } else { seed },
+        }
+    }
+
+    /// Mixes additional host entropy into the fallback PRNG state.
+    pub fn reseed(&mut self, seed: u64) {
+        self.fallback_state ^= seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        if self.fallback_state == 0 {
+            self.fallback_state = 0x9e37_79b9_7f4a_7c15;
         }
     }
 
     fn fill_random(&mut self, buf: &mut [u8]) {
+        #[cfg(not(target_arch = "wasm32"))]
         if getrandom::getrandom(buf).is_ok() {
             return;
         }
-        // Deterministic non-panicking fallback if OS RNG ever fails unexpectedly.
+        // Fast xorshift64* PRNG (used on wasm32 or if OS RNG ever fails unexpectedly).
         for chunk in buf.chunks_mut(8) {
             let mut x = self.fallback_state;
             x ^= x << 13;
             x ^= x >> 7;
             x ^= x << 17;
             self.fallback_state = x;
-            let bytes = x.to_le_bytes();
+            let bytes = x.wrapping_mul(0x2545_f491_4f6c_dd1d).to_le_bytes();
             chunk.copy_from_slice(&bytes[..chunk.len()]);
         }
     }

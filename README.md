@@ -31,6 +31,78 @@ Skripti asentaa valmiin `isovm`-binäärin ja Linux-kuvat kansioon `~/.local/sha
 
 ---
 
+## Ajaminen ilman `.exe`-tiedostoja (100 % ilmainen, Windows 11 & Linux)
+
+Jos haluat ajaa IsoVM:n **kokonaan ilman `.exe`-tiedostoja** (ei SmartScreen-varoituksia, ei asennusta, 0 järjestelmänvalvojaoikeutta), käytettävissä on kaksi valmista vaihtoehtoa suoraan [Releases-sivulta](https://github.com/reprepo/Hypermachine/releases/latest) tai lähdekoodista käännettynä:
+
+### Vaihtoehto 1 — Yksi HTML-tiedosto selaimessa (`portable/isovm.html`)
+- Lataa `isovm.html` ja **tuplaklikkaa** sitä Windows 11:ssä tai Linuxissa (Chrome, Edge, Firefox).
+- Sisältää koko WebAssembly-virtuaalikoneen, OpenSBI-firmwaren, Alpine RISC-V Linux -ytimen ja `initramfs`:n yhdessä tiedostossa — toimii **100 % offline** ilman palvelinta.
+- Tukee pysyvää `.isodisk`-levytallennusta ja `.isosnap`-live-snapshoteja suoraan selaimessa.
+
+### Vaihtoehto 2 — Python-käynnistin (`portable/isovm.py` tai `dist/isovm-standalone.py`)
+- Toimii **Windows 11:ssä ja Linuxissa pelkällä Python 3.8+ -standardikirjastolla (0 `pip`-pakettia!)**.
+- **`dist/isovm-standalone.py`** sisältää kaikki tiedostot valmiiksi sisällään, kun taas **`portable/isovm.py`** lukee automaattisesti viereisen `isovm.html`-tiedoston (tai irralliset `--wasm` / `--images-dir` -tiedostot).
+
+```bash
+# Oletustila (0 pip-pakettia): käynnistää 127.0.0.1-palvelimen, avaa selaimen
+# ja tallentaa .isodisk-levyn sekä .isosnap-snapshotit automaattisesti paikalliselle levylle.
+# (Windows 11:ssä riittää myös isovm.py:n tuplaklikkaus!)
+python portable/isovm.py
+# tai täysin itsenäinen yksi Python-tiedosto:
+python dist/isovm-standalone.py
+
+# Tarkista käytettävissä olevat moottorit, payload-lähde ja tallennuskansio
+python portable/isovm.py info
+
+# Pura upotettu wasm + OpenSBI + Linux-ydin + initramfs kansioon
+python portable/isovm.py extract --out ./extracted
+
+# Valinnainen: natiivi sarjakonsoli ilman selainta (vaatii ilmaisen: pip install wasmtime)
+python portable/isovm.py --mode headless --ram 256 --disk ./disk.isodisk
+
+# Valinnainen: natiivi 2D Tkinter-ikkuna VirtIO-GPU:lla (vaatii: pip install wasmtime)
+python portable/isovm.py --mode tk --ram 512 --disk ./disk.isodisk
+```
+
+### Non-`.exe`-pakettien kääntäminen lähdekoodista
+```bash
+# Kääntää isovm-wasm (wasm32-unknown-unknown) ja paketoi:
+#   portable/isovm.html, dist/isovm-web.html ja dist/isovm-standalone.py
+./scripts/build-non-exe.sh
+```
+
+---
+
+## Julkaisujen eheyden ja alkuperän varmistaminen (100 % ilmainen kryptografinen todennus)
+
+Kaikki GitHub Releases -julkaisut julkaistaan SHA-256-tarkistussummien (`SHA256SUMS.txt`), **Sigstore Cosign** -avaimettoman allekirjoituksen (`SHA256SUMS.txt.bundle`) ja **GitHub SLSA Build Provenance** -attesoinnin kanssa. Asennusskriptit `install.ps1` ja `install.sh` tarkistavat SHA-256-tiivisteet automaattisesti `SHA256SUMS.txt`-tiedostoa vasten.
+
+- **SHA-256-tarkistus (Linux / macOS):**
+  ```bash
+  sha256sum -c SHA256SUMS.txt --ignore-missing
+  ```
+- **SHA-256-tarkistus (Windows 10/11 PowerShell):**
+  ```powershell
+  Get-FileHash .\isovm-windows-x86_64.zip -Algorithm SHA256
+  # Vertaa tulosta tiedoston SHA256SUMS.txt vastaavaan riviin
+  ```
+- **GitHub SLSA Build Provenance -todennus (`gh` CLI):**
+  ```bash
+  gh attestation verify isovm.html --owner reprepo
+  gh attestation verify isovm-windows-x86_64.zip --owner reprepo
+  ```
+- **Sigstore Cosign -allekirjoituksen todennus (`SHA256SUMS.txt`):**
+  ```bash
+  cosign verify-blob \
+    --bundle SHA256SUMS.txt.bundle \
+    --certificate-identity-regexp "^https://github\.com/reprepo/Hypermachine/\.github/workflows/release\.yml@refs/tags/v.*$" \
+    --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+    SHA256SUMS.txt
+  ```
+
+---
+
 ## Käyttöesimerkkejä
 
 ```bash

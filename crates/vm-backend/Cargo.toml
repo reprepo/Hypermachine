@@ -4,8 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["jit"]
+jit = ["rv64-core/jit"]
+
 [dependencies]
-rv64-core = { path = "../rv64-core" }
+rv64-core = { path = "../rv64-core", default-features = false }
 vm-devices = { path = "../vm-devices" }
 vm-storage = { path = "../vm-storage" }
 vm-net = { path = "../vm-net" }

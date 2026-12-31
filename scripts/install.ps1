@@ -12,6 +12,7 @@
         [string]$Repo = $(if ($env:ISOVM_REPO) { $env:ISOVM_REPO } else { "reprepo/Hypermachine" }),
         [switch]$Portable,
         [switch]$SkipShortcut,
+        [switch]$RequireChecksum,
         [int]$RamMb = $(if ($env:ISOVM_RAM_MB) { [int]$env:ISOVM_RAM_MB } else { 512 })
     )
 
@@ -61,10 +62,58 @@
         if (-not $Asset) {
             throw "No Windows x86_64 portable ZIP found in the latest release of $Repo."
         }
-        $ZipPath = Join-Path $env:TEMP "isovm-windows-x86_64.zip"
+        $ZipPath = Join-Path $env:TEMP $Asset.name
         $SizeMb = [math]::Round($Asset.size / 1MB, 1)
         Write-Host "      Fetching $($Asset.name) ($SizeMb MB)..."
-        Invoke-WebRequest -Uri $Asset.browser_download_url -OutFile $ZipPath -UseBasicParsing
+        Invoke-WebRequest -Uri $Asset.browser_download_url -OutFile $ZipPath -UseBasicParsing -Headers $Headers
+
+        # Verify archive integrity against SHA256SUMS.txt if published with this release
+        $ChecksumsAsset = $Release.assets | Where-Object { $_.name -eq "SHA256SUMS.txt" } | Select-Object -First 1
+        if ($ChecksumsAsset) {
+            $SumsPath = Join-Path $env:TEMP "isovm-SHA256SUMS.txt"
+            $ExpectedHash = $null
+            try {
+                Invoke-WebRequest -Uri $ChecksumsAsset.browser_download_url -OutFile $SumsPath -UseBasicParsing -Headers $Headers
+                foreach ($Line in (Get-Content -Path $SumsPath)) {
+                    if ([string]::IsNullOrWhiteSpace($Line)) { continue }
+                    $Trimmed = $Line.Trim()
+                    if ($Trimmed -match '^([0-9a-fA-F]{64})\s+\*?(.+)$') {
+                        $CandidateHash = $Matches[1].ToLowerInvariant()
+                        $CandidateFile = [System.IO.Path]::GetFileName($Matches[2].Trim())
+                        if ($CandidateFile -ieq $Asset.name) {
+                            $ExpectedHash = $CandidateHash
+                            break
+                        }
+                    }
+                }
+            } catch {
+                Remove-Item -Force -ErrorAction SilentlyContinue $ZipPath
+                throw
+            } finally {
+                Remove-Item -Force -ErrorAction SilentlyContinue $SumsPath
+            }
+
+            if ($ExpectedHash) {
+                $ActualHash = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+                if ($ActualHash -ieq $ExpectedHash) {
+                    Write-Host "      SHA-256 verified: $($ActualHash.Substring(0, 16))... ($($Asset.name))" -ForegroundColor Green
+                } else {
+                    Remove-Item -Force -ErrorAction SilentlyContinue $ZipPath
+                    throw "SHA-256 checksum mismatch for $($Asset.name)! Expected $ExpectedHash, got $ActualHash. Removed downloaded archive and aborted installation."
+                }
+            } elseif ($RequireChecksum) {
+                Remove-Item -Force -ErrorAction SilentlyContinue $ZipPath
+                throw "SHA256SUMS.txt did not contain an entry for $($Asset.name). Aborting because -RequireChecksum was specified."
+            } else {
+                Write-Host "      Warning: SHA256SUMS.txt did not contain an entry for $($Asset.name); skipping checksum verification." -ForegroundColor Yellow
+            }
+        } elseif ($RequireChecksum) {
+            Remove-Item -Force -ErrorAction SilentlyContinue $ZipPath
+            throw "SHA256SUMS.txt not found in release $($Release.tag_name) of $Repo. Aborting because -RequireChecksum was specified."
+        } else {
+            Write-Host "      Warning: SHA256SUMS.txt not found in release $($Release.tag_name); skipping checksum verification." -ForegroundColor Yellow
+        }
+
         Expand-Archive -Path $ZipPath -DestinationPath $InstallDir -Force
         Remove-Item -Force $ZipPath
         Get-ChildItem -Path $InstallDir -Recurse -File | Unblock-File -ErrorAction SilentlyContinue
