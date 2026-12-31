@@ -270,6 +270,20 @@ two_process = true
         Invoke-CodeSign -FilePath (Join-Path $StageDir "bin\isovm.exe") -PfxPath $SignPfx -Password $SignPassword -TsaUrl $TimestampUrl
     }
 
+    # Generate 8 KiB sparse 16 GiB .isodisk template (used by installer when native exe is unselected)
+    $stagedDiskTemplate = Join-Path $StageDir "vms\default\disk.isodisk.template"
+    & $WinBin disk create $stagedDiskTemplate --size-gb 16 | Out-Null
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $stagedDiskTemplate)) {
+        $pyBin = Find-Python
+        if (-not $pyBin) {
+            throw "Failed to generate $stagedDiskTemplate via isovm.exe and Python 3 was not found."
+        }
+        & $pyBin (Join-Path $RepoRoot "portable\isovm.py") disk create $stagedDiskTemplate --size-gb 16 --force
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path $stagedDiskTemplate)) {
+            throw "Failed to generate $stagedDiskTemplate."
+        }
+    }
+
     if ($StageOnly) {
         Write-Host ""
         Write-Host "Staging complete (-StageOnly): $StageDir"

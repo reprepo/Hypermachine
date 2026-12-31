@@ -175,6 +175,9 @@ two_process = true
 EOF
 fi
 
+# Generate 8 KiB sparse 16 GiB .isodisk template (used by installer when native exe is unselected)
+python3 "${REPO_ROOT}/portable/isovm.py" disk create "${STAGE_DIR}/vms/default/disk.isodisk.template" --size-gb 16 --force >/dev/null
+
 SIGN_ARGS=()
 if [ "${OFFLINE}" -eq 1 ]; then
   SIGN_ARGS+=(--offline)

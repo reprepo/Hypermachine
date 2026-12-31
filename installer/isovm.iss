@@ -101,6 +101,7 @@ Source: "{#StageDir}\README.md"; DestDir: "{app}"; Components: core; Flags: igno
 Source: "{#StageDir}\images\*"; DestDir: "{app}\images"; Components: core; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#StageDir}\scripts\setup-x86.ps1"; DestDir: "{app}\scripts"; Components: core; Flags: ignoreversion
 Source: "{#StageDir}\vms\default\vm.toml"; DestDir: "{app}\vms\default"; Components: core; Flags: ignoreversion onlyifdoesntexist uninsneveruninstall
+Source: "{#StageDir}\vms\default\disk.isodisk.template"; DestDir: "{app}\vms\default"; Components: core; Flags: ignoreversion
 
 ; Optional native engine component
 Source: "{#StageDir}\bin\isovm.exe"; DestDir: "{app}\bin"; Components: native; Flags: ignoreversion
@@ -263,92 +264,9 @@ begin
   end;
 end;
 
-procedure SetU32LE(var Buf: AnsiString; Offset: Integer; Value: Cardinal);
-begin
-  Buf[Offset + 1] := AnsiChar(Value and $FF);
-  Buf[Offset + 2] := AnsiChar((Value shr 8) and $FF);
-  Buf[Offset + 3] := AnsiChar((Value shr 16) and $FF);
-  Buf[Offset + 4] := AnsiChar((Value shr 24) and $FF);
-end;
-
-procedure SetU64LE(var Buf: AnsiString; Offset: Integer; Low32, High32: Cardinal);
-begin
-  SetU32LE(Buf, Offset, Low32);
-  SetU32LE(Buf, Offset + 4, High32);
-end;
-
-function ComputeCRC32(const Buf: AnsiString; Count: Integer): Cardinal;
-var
-  I, Bit: Integer;
-  Crc: Cardinal;
-begin
-  Crc := $FFFFFFFF;
-  for I := 1 to Count do
-  begin
-    Crc := Crc xor Cardinal(Ord(Buf[I]));
-    for Bit := 0 to 7 do
-    begin
-      if (Crc and 1) <> 0 then
-        Crc := ((Crc shr 1) and $7FFFFFFF) xor $EDB88320
-      else
-        Crc := (Crc shr 1) and $7FFFFFFF;
-    end;
-  end;
-  Result := Crc xor $FFFFFFFF;
-end;
-
-function CreateSparseIsoDisk16GiB(const DiskPath: string): Boolean;
-var
-  Buf: AnsiString;
-  I: Integer;
-  Crc: Cardinal;
-begin
-  { 4096-byte header + 4096-byte zeroed L1 table = 8192 bytes total }
-  SetLength(Buf, 8192);
-  for I := 1 to 8192 do
-    Buf[I] := AnsiChar(0);
-
-  { Offset 0..7: magic "ISODISK\0" }
-  Buf[1] := 'I';
-  Buf[2] := 'S';
-  Buf[3] := 'O';
-  Buf[4] := 'D';
-  Buf[5] := 'I';
-  Buf[6] := 'S';
-  Buf[7] := 'K';
-  Buf[8] := AnsiChar(0);
-
-  { Offset 8..11: version = 1 }
-  SetU32LE(Buf, 8, 1);
-
-  { Offset 12..15: block_size = 65536 (64 KiB) }
-  SetU32LE(Buf, 12, 65536);
-
-  { Offset 16..23: virtual_size = 16 GiB = 0x00000004_00000000 }
-  SetU64LE(Buf, 16, 0, 4);
-
-  { Offset 24..31: l1_offset = 4096 }
-  SetU64LE(Buf, 24, 4096, 0);
-
-  { Offset 32..35: l1_entries = 32 (16 GiB / 512 MiB per L2 table) }
-  SetU32LE(Buf, 32, 32);
-
-  { Offset 36..39: flags = 0 }
-  SetU32LE(Buf, 36, 0);
-
-  { Offset 40..43: backing_path_len = 0 }
-  SetU32LE(Buf, 40, 0);
-
-  { Offset 4092..4095: IEEE 802.3 CRC32 over bytes 0..4091 (expected: $F89FCB35) }
-  Crc := ComputeCRC32(Buf, 4092);
-  SetU32LE(Buf, 4092, Crc);
-
-  Result := SaveStringToFile(DiskPath, Buf, False);
-end;
-
 procedure InitializeDefaultVmProfile();
 var
-  DataDir, VmDir, SnapDir, SrcToml, DstToml, DiskPath, NativeExe: string;
+  DataDir, VmDir, SnapDir, SrcToml, DstToml, DiskPath, DiskTemplate, NativeExe: string;
   ResultCode: Integer;
   Created: Boolean;
 begin
@@ -386,8 +304,9 @@ begin
 
     if not Created then
     begin
-      if CreateSparseIsoDisk16GiB(DiskPath) then
-        Log('Created 16 GiB sparse .isodisk via installer fallback: ' + DiskPath)
+      DiskTemplate := ExpandConstant('{app}\vms\default\disk.isodisk.template');
+      if FileExists(DiskTemplate) and FileCopy(DiskTemplate, DiskPath, False) then
+        Log('Created 16 GiB sparse .isodisk from bundled template: ' + DiskPath)
       else
         Log('Warning: failed to create default .isodisk at ' + DiskPath);
     end;
