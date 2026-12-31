@@ -31,7 +31,7 @@ fn main() {
         _ => return,
     };
 
-    let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.3.0".to_string());
+    let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.3.1".to_string());
     let (major, minor, patch, build) = parse_version(&pkg_version);
     let version_str = format!("{major}.{minor}.{patch}.{build}");
 

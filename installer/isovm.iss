@@ -2,7 +2,7 @@
 ; Supports per-user (zero-admin, default) and per-machine (admin) installs.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.3.0"
+  #define MyAppVersion "0.3.1"
 #endif
 #ifndef StageDir
   #define StageDir "..\dist\installer-stage"
