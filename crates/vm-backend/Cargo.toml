@@ -10,4 +10,5 @@ vm-devices = { path = "../vm-devices" }
 vm-storage = { path = "../vm-storage" }
 vm-net = { path = "../vm-net" }
 serde.workspace = true
+bincode.workspace = true
 thiserror.workspace = true

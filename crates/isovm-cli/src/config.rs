@@ -62,6 +62,10 @@ pub struct VmSection {
     pub disk: Option<String>,
     #[serde(default)]
     pub bootargs: Option<String>,
+    #[serde(default)]
+    pub qemu_binary: Option<String>,
+    #[serde(default)]
+    pub qemu_arch: Option<String>,
 }
 
 impl Default for VmSection {
@@ -76,6 +80,8 @@ impl Default for VmSection {
             initrd: None,
             disk: None,
             bootargs: None,
+            qemu_binary: None,
+            qemu_arch: None,
         }
     }
 }

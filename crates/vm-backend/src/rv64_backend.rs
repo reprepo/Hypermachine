@@ -1,0 +1,1093 @@
+//! Plan A native Rust 64-bit RISC-V (`RV64GC`) virtual machine backend.
+
+use std::io::Read;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use rv64_core::{
+    memmap, ClintSnapshot, Cpu, CpuMode, CpuSnapshot, MmioDevice, PlicSnapshot, SystemBus,
+};
+use serde::{Deserialize, Serialize};
+use vm_devices::virtio::REG_STATUS;
+use vm_devices::{
+    build_boot_rom, build_fdt, FdtConfig, GpuFramebufferState, Uart16550, UartShared, UartSnapshot,
+    VirtioBlk, VirtioGpu, VirtioGpuSnapshot, VirtioInput, VirtioInputHandle, VirtioMmio,
+    VirtioMmioState, VirtioNet, VirtioRng,
+};
+use vm_net::UserNet;
+use vm_storage::{BlockDevice, CowDisk, RawDisk, SnapshotData, ISODISK_MAGIC};
+
+use crate::{BackendError, Rv64Config, VmBackend};
+
+/// Deterministic serialized snapshot of all non-DRAM machine state.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MachineStateSnapshot {
+    pub cpu: CpuSnapshot,
+    pub clint: ClintSnapshot,
+    pub plic: PlicSnapshot,
+    pub uart: UartSnapshot,
+    pub boot_rom: Vec<u8>,
+    pub total_instructions: u64,
+    pub virtio_blk_mmio: Option<VirtioMmioState>,
+    pub virtio_net_mmio: Option<VirtioMmioState>,
+    pub virtio_gpu_mmio: Option<VirtioMmioState>,
+    pub virtio_gpu_state: Option<VirtioGpuSnapshot>,
+    pub virtio_kbd_mmio: Option<VirtioMmioState>,
+    pub virtio_mouse_mmio: Option<VirtioMmioState>,
+    pub virtio_rng_mmio: Option<VirtioMmioState>,
+}
+
+/// Thin `MmioDevice` adapter wrapping `Arc<Mutex<T>>` so `Rv64Backend` retains typed access
+/// to every peripheral for live snapshotting and reset without touching the DRAM fast path.
+struct SharedMmio<T: MmioDevice> {
+    name: String,
+    inner: Arc<Mutex<T>>,
+}
+
+impl<T: MmioDevice> SharedMmio<T> {
+    fn new(inner: Arc<Mutex<T>>) -> Self {
+        let name = inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .name()
+            .to_owned();
+        Self { name, inner }
+    }
+}
+
+impl<T: MmioDevice> MmioDevice for SharedMmio<T> {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn read(&mut self, offset: u64, size: usize) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .read(offset, size)
+    }
+
+    fn write(&mut self, offset: u64, size: usize, value: u64) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .write(offset, size, value);
+    }
+
+    fn poll(&mut self, dram: &mut [u8], dram_base: u64) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .poll(dram, dram_base)
+    }
+
+    fn irq_pending(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .irq_pending()
+    }
+}
+
+/// Native Rust RV64GC virtual machine backend (QEMU `virt`-compatible platform).
+pub struct Rv64Backend {
+    config: Rv64Config,
+    raw_program: Option<Vec<u8>>,
+    cpu: Cpu,
+    bus: SystemBus,
+    dtb_addr: u64,
+    total_instructions: u64,
+    uart: Arc<Mutex<Uart16550>>,
+    uart_shared: Arc<Mutex<UartShared>>,
+    virtio_blk: Option<Arc<Mutex<VirtioMmio<VirtioBlk>>>>,
+    disk_handle: Option<Arc<Mutex<Box<dyn BlockDevice>>>>,
+    virtio_net: Arc<Mutex<VirtioMmio<VirtioNet>>>,
+    user_net: Arc<Mutex<UserNet>>,
+    virtio_gpu: Arc<Mutex<VirtioMmio<VirtioGpu>>>,
+    gpu_fb: Arc<Mutex<GpuFramebufferState>>,
+    virtio_kbd: Arc<Mutex<VirtioMmio<VirtioInput>>>,
+    kbd_handle: VirtioInputHandle,
+    virtio_mouse: Arc<Mutex<VirtioMmio<VirtioInput>>>,
+    mouse_handle: VirtioInputHandle,
+    virtio_rng: Arc<Mutex<VirtioMmio<VirtioRng>>>,
+}
+
+impl Rv64Backend {
+    /// Builds and initializes a complete RV64GC virtual machine from `config`.
+    pub fn new(config: Rv64Config) -> Result<Self, BackendError> {
+        let disk = match &config.disk_path {
+            Some(path) => Some(open_disk(path)?),
+            None => None,
+        };
+        Self::build(config, None, disk)
+    }
+
+    /// Convenience constructor for unit and integration tests: loads raw RV64 machine code
+    /// directly at `DRAM_BASE` (`0x8000_0000`) with full Boot ROM, FDT, UART, and VirtIO peripherals.
+    pub fn from_raw_program(
+        ram_bytes: u64,
+        program: &[u8],
+        cpu_mode: CpuMode,
+    ) -> Result<Self, BackendError> {
+        Self::from_raw_program_with_disk(ram_bytes, program, cpu_mode, None)
+    }
+
+    /// Like [`Rv64Backend::from_raw_program`], with an optional attached [`BlockDevice`].
+    pub fn from_raw_program_with_disk(
+        ram_bytes: u64,
+        program: &[u8],
+        cpu_mode: CpuMode,
+        disk: Option<Box<dyn BlockDevice>>,
+    ) -> Result<Self, BackendError> {
+        let config = Rv64Config {
+            ram_bytes,
+            cpu_mode,
+            display_width: 640,
+            display_height: 480,
+            ..Rv64Config::default()
+        };
+        Self::build(config, Some(program.to_vec()), disk)
+    }
+
+    fn build(
+        config: Rv64Config,
+        raw_program: Option<Vec<u8>>,
+        disk: Option<Box<dyn BlockDevice>>,
+    ) -> Result<Self, BackendError> {
+        let dram_len = usize::try_from(config.ram_bytes).map_err(|_| {
+            BackendError::Config(format!("RAM size {} overflows host usize", config.ram_bytes))
+        })?;
+        if dram_len < 32 * 1024 {
+            return Err(BackendError::Config(format!(
+                "RAM size {} bytes is too small (minimum 32 KiB)",
+                config.ram_bytes
+            )));
+        }
+        if config.display_width == 0 || config.display_height == 0 {
+            return Err(BackendError::Config(
+                "display width and height must be non-zero".to_string(),
+            ));
+        }
+
+        let mut bus = SystemBus::new(dram_len);
+        let disk_attached = disk.is_some();
+
+        // Register UART0 at 0x1000_0000 (IRQ 10).
+        let uart_dev = Uart16550::new();
+        let uart_shared = uart_dev.shared();
+        let uart = Arc::new(Mutex::new(uart_dev));
+        bus.register_device(
+            memmap::UART0_BASE,
+            memmap::UART0_SIZE,
+            Some(memmap::UART0_IRQ),
+            Box::new(SharedMmio::new(Arc::clone(&uart))),
+        );
+
+        // Slot 0: VirtIO-BLK at 0x1000_1000 (IRQ 1) if disk attached.
+        let (virtio_blk, disk_handle) = if let Some(block_dev) = disk {
+            let shared_disk = Arc::new(Mutex::new(block_dev));
+            let blk = Arc::new(Mutex::new(VirtioMmio::new(VirtioBlk::new(Arc::clone(
+                &shared_disk,
+            )))));
+            bus.register_device(
+                memmap::VIRTIO_BLK_BASE,
+                memmap::VIRTIO_SLOT_STRIDE,
+                Some(memmap::VIRTIO_BLK_IRQ),
+                Box::new(SharedMmio::new(Arc::clone(&blk))),
+            );
+            (Some(blk), Some(shared_disk))
+        } else {
+            (None, None)
+        };
+
+        // Slot 1: VirtIO-NET at 0x1000_2000 (IRQ 2).
+        let user_net = Arc::new(Mutex::new(UserNet::new(config.net_config.clone())));
+        let virtio_net = Arc::new(Mutex::new(VirtioMmio::new(VirtioNet::new(Arc::clone(
+            &user_net,
+        )))));
+        bus.register_device(
+            memmap::VIRTIO_NET_BASE,
+            memmap::VIRTIO_SLOT_STRIDE,
+            Some(memmap::VIRTIO_NET_IRQ),
+            Box::new(SharedMmio::new(Arc::clone(&virtio_net))),
+        );
+
+        // Slot 2: VirtIO-GPU at 0x1000_3000 (IRQ 3).
+        let gpu_dev = VirtioGpu::new(config.display_width, config.display_height);
+        let gpu_fb = gpu_dev.framebuffer();
+        let virtio_gpu = Arc::new(Mutex::new(VirtioMmio::new(gpu_dev)));
+        bus.register_device(
+            memmap::VIRTIO_GPU_BASE,
+            memmap::VIRTIO_SLOT_STRIDE,
+            Some(memmap::VIRTIO_GPU_IRQ),
+            Box::new(SharedMmio::new(Arc::clone(&virtio_gpu))),
+        );
+
+        // Slot 3: VirtIO-Input Keyboard at 0x1000_4000 (IRQ 4).
+        let kbd_dev = VirtioInput::keyboard();
+        let kbd_handle = kbd_dev.handle();
+        let virtio_kbd = Arc::new(Mutex::new(VirtioMmio::new(kbd_dev)));
+        bus.register_device(
+            memmap::VIRTIO_KBD_BASE,
+            memmap::VIRTIO_SLOT_STRIDE,
+            Some(memmap::VIRTIO_KBD_IRQ),
+            Box::new(SharedMmio::new(Arc::clone(&virtio_kbd))),
+        );
+
+        // Slot 4: VirtIO-Input Tablet (absolute mouse) at 0x1000_5000 (IRQ 5).
+        let mouse_dev = VirtioInput::tablet();
+        let mouse_handle = mouse_dev.handle();
+        let virtio_mouse = Arc::new(Mutex::new(VirtioMmio::new(mouse_dev)));
+        bus.register_device(
+            memmap::VIRTIO_MOUSE_BASE,
+            memmap::VIRTIO_SLOT_STRIDE,
+            Some(memmap::VIRTIO_MOUSE_IRQ),
+            Box::new(SharedMmio::new(Arc::clone(&virtio_mouse))),
+        );
+
+        // Slot 5: VirtIO-RNG at 0x1000_6000 (IRQ 6).
+        let virtio_rng = Arc::new(Mutex::new(VirtioMmio::new(VirtioRng::new())));
+        bus.register_device(
+            memmap::VIRTIO_RNG_BASE,
+            memmap::VIRTIO_SLOT_STRIDE,
+            Some(memmap::VIRTIO_RNG_IRQ),
+            Box::new(SharedMmio::new(Arc::clone(&virtio_rng))),
+        );
+
+        // Load guest firmware/kernel/initrd (or raw test program), FDT, and Boot ROM.
+        let dtb_addr = load_images_and_fdt(&mut bus, &config, raw_program.as_deref(), disk_attached)?;
+
+        let cpu = Cpu::with_mode(memmap::BOOT_ROM_BASE, config.cpu_mode);
+
+        Ok(Self {
+            config,
+            raw_program,
+            cpu,
+            bus,
+            dtb_addr,
+            total_instructions: 0,
+            uart,
+            uart_shared,
+            virtio_blk,
+            disk_handle,
+            virtio_net,
+            user_net,
+            virtio_gpu,
+            gpu_fb,
+            virtio_kbd,
+            kbd_handle,
+            virtio_mouse,
+            mouse_handle,
+            virtio_rng,
+        })
+    }
+
+    /// Returns a reference to the RV64 CPU core (useful for diagnostics and tests).
+    pub fn cpu(&self) -> &Cpu {
+        &self.cpu
+    }
+
+    /// Returns a mutable reference to the RV64 CPU core.
+    pub fn cpu_mut(&mut self) -> &mut Cpu {
+        &mut self.cpu
+    }
+
+    /// Returns a reference to the physical system bus (DRAM, CLINT, PLIC, devices).
+    pub fn bus(&self) -> &SystemBus {
+        &self.bus
+    }
+
+    /// Returns a mutable reference to the physical system bus.
+    pub fn bus_mut(&mut self) -> &mut SystemBus {
+        &mut self.bus
+    }
+
+    /// Returns the guest physical address where the dynamic FDT (DTB) was loaded.
+    pub fn dtb_addr(&self) -> u64 {
+        self.dtb_addr
+    }
+
+    /// Returns a cloned handle to the underlying user-mode network stack.
+    pub fn user_net(&self) -> Arc<Mutex<UserNet>> {
+        Arc::clone(&self.user_net)
+    }
+
+    /// Captures a deterministic [`MachineStateSnapshot`] of CPU and all devices.
+    pub fn capture_machine_state(&self) -> MachineStateSnapshot {
+        let (virtio_gpu_mmio, virtio_gpu_state) = {
+            let gpu = self.virtio_gpu.lock().unwrap_or_else(|e| e.into_inner());
+            (gpu.snapshot_state(), gpu.device().snapshot())
+        };
+
+        MachineStateSnapshot {
+            cpu: self.cpu.snapshot(),
+            clint: self.bus.clint.snapshot(),
+            plic: self.bus.plic.snapshot(),
+            uart: self.uart.lock().unwrap_or_else(|e| e.into_inner()).snapshot(),
+            boot_rom: self.bus.boot_rom.clone(),
+            total_instructions: self.total_instructions,
+            virtio_blk_mmio: self
+                .virtio_blk
+                .as_ref()
+                .map(|d| d.lock().unwrap_or_else(|e| e.into_inner()).snapshot_state()),
+            virtio_net_mmio: Some(
+                self.virtio_net
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .snapshot_state(),
+            ),
+            virtio_gpu_mmio: Some(virtio_gpu_mmio),
+            virtio_gpu_state: Some(virtio_gpu_state),
+            virtio_kbd_mmio: Some(
+                self.virtio_kbd
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .snapshot_state(),
+            ),
+            virtio_mouse_mmio: Some(
+                self.virtio_mouse
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .snapshot_state(),
+            ),
+            virtio_rng_mmio: Some(
+                self.virtio_rng
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .snapshot_state(),
+            ),
+        }
+    }
+}
+
+impl VmBackend for Rv64Backend {
+    fn ram_bytes(&self) -> u64 {
+        self.bus.dram.len() as u64
+    }
+
+    fn step_batch(&mut self, max_instructions: u64) -> Result<u64, BackendError> {
+        let executed = self.cpu.run_batch(&mut self.bus, max_instructions);
+        self.total_instructions = self.total_instructions.saturating_add(executed);
+        Ok(executed)
+    }
+
+    fn reset(&mut self) -> Result<(), BackendError> {
+        let dram_len = usize::try_from(self.config.ram_bytes).map_err(|_| {
+            BackendError::Config(format!(
+                "RAM size {} overflows host usize",
+                self.config.ram_bytes
+            ))
+        })?;
+        if self.bus.dram.len() != dram_len {
+            self.bus.dram = vec![0u8; dram_len];
+        } else {
+            self.bus.dram.fill(0);
+        }
+
+        self.cpu.reset(memmap::BOOT_ROM_BASE);
+        self.bus.clint.reset();
+        self.bus.plic.reset();
+
+        // Reset UART registers and clear RX/TX FIFOs.
+        let clean_uart = Uart16550::new().snapshot();
+        self.uart
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .restore(&clean_uart);
+
+        // Reset all VirtIO-MMIO transports & devices by writing 0 to Status register.
+        if let Some(blk) = &self.virtio_blk {
+            blk.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .write(REG_STATUS, 4, 0);
+        }
+        self.virtio_net
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .write(REG_STATUS, 4, 0);
+        self.virtio_gpu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .write(REG_STATUS, 4, 0);
+        {
+            let mut fb = self.gpu_fb.lock().unwrap_or_else(|e| e.into_inner());
+            *fb = GpuFramebufferState::new(self.config.display_width, self.config.display_height);
+        }
+        self.virtio_kbd
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .write(REG_STATUS, 4, 0);
+        self.virtio_mouse
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .write(REG_STATUS, 4, 0);
+        self.virtio_rng
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .write(REG_STATUS, 4, 0);
+
+        let disk_attached = self.virtio_blk.is_some();
+        self.dtb_addr = load_images_and_fdt(
+            &mut self.bus,
+            &self.config,
+            self.raw_program.as_deref(),
+            disk_attached,
+        )?;
+        self.total_instructions = 0;
+        Ok(())
+    }
+
+    fn save_snapshot(&mut self, path: &Path) -> Result<(), BackendError> {
+        // Ensure any dirty disk writes are flushed before taking a consistent snapshot.
+        if let Some(disk) = &self.disk_handle {
+            disk.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .flush()
+                .map_err(|e| BackendError::Snapshot(format!("disk flush failed: {e}")))?;
+        }
+
+        let state = self.capture_machine_state();
+        let machine_state = bincode::serialize(&state)
+            .map_err(|e| BackendError::Snapshot(format!("failed to serialize machine state: {e}")))?;
+
+        let disk_ref = self
+            .config
+            .disk_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned());
+
+        let data = SnapshotData {
+            ram_bytes: self.bus.dram.len() as u64,
+            disk_ref,
+            machine_state,
+            ram: self.bus.dram.clone(),
+        };
+
+        vm_storage::save_snapshot(path, &data)
+            .map_err(|e| BackendError::Snapshot(format!("failed to write snapshot: {e}")))?;
+        Ok(())
+    }
+
+    fn load_snapshot(&mut self, path: &Path) -> Result<(), BackendError> {
+        let snap = vm_storage::load_snapshot(path)
+            .map_err(|e| BackendError::Snapshot(format!("failed to read snapshot: {e}")))?;
+        let state: MachineStateSnapshot = bincode::deserialize(&snap.machine_state).map_err(|e| {
+            BackendError::Snapshot(format!("failed to deserialize machine state: {e}"))
+        })?;
+
+        // Auto-adapt guest DRAM size to match the restored snapshot (ARCHITECTURE.md §4.6).
+        self.bus.dram = snap.ram;
+        self.config.ram_bytes = snap.ram_bytes;
+        self.bus
+            .set_boot_rom(state.boot_rom)
+            .map_err(BackendError::Snapshot)?;
+
+        self.cpu.restore(&state.cpu);
+        self.bus.clint.restore(&state.clint);
+        self.bus.plic.restore(&state.plic);
+        self.uart
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .restore(&state.uart);
+
+        if let (Some(blk), Some(s)) = (&self.virtio_blk, &state.virtio_blk_mmio) {
+            blk.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .restore_state(s);
+        }
+        if let Some(s) = &state.virtio_net_mmio {
+            self.virtio_net
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .restore_state(s);
+        }
+        if let Some(s) = &state.virtio_gpu_mmio {
+            self.virtio_gpu
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .restore_state(s);
+        }
+        if let Some(g) = &state.virtio_gpu_state {
+            self.virtio_gpu
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .device_mut()
+                .restore(g);
+        }
+        if let Some(s) = &state.virtio_kbd_mmio {
+            self.virtio_kbd
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .restore_state(s);
+        }
+        if let Some(s) = &state.virtio_mouse_mmio {
+            self.virtio_mouse
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .restore_state(s);
+        }
+        if let Some(s) = &state.virtio_rng_mmio {
+            self.virtio_rng
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .restore_state(s);
+        }
+
+        self.total_instructions = state.total_instructions;
+        Ok(())
+    }
+
+    fn set_network_enabled(&mut self, enabled: bool) {
+        self.user_net
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_enabled(enabled);
+    }
+
+    fn is_network_enabled(&self) -> bool {
+        self.user_net
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_enabled()
+    }
+
+    fn push_serial_input(&mut self, data: &[u8]) {
+        self.uart_shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_rx(data);
+    }
+
+    fn drain_serial_output(&mut self) -> Vec<u8> {
+        self.uart_shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain_tx()
+    }
+
+    fn latest_framebuffer(&mut self) -> Option<(u32, u32, Vec<u32>)> {
+        let mut fb = self.gpu_fb.lock().unwrap_or_else(|e| e.into_inner());
+        if fb.dirty {
+            fb.dirty = false;
+            Some((fb.width, fb.height, fb.pixels.clone()))
+        } else {
+            None
+        }
+    }
+
+    fn push_key_event(&mut self, linux_code: u16, pressed: bool) {
+        self.kbd_handle.push_key(linux_code, pressed);
+    }
+
+    fn push_mouse_abs(&mut self, x: u32, y: u32, max_x: u32, max_y: u32) {
+        self.mouse_handle.push_mouse_abs(x, y, max_x, max_y);
+    }
+
+    fn push_mouse_button(&mut self, linux_btn_code: u16, pressed: bool) {
+        self.mouse_handle.push_mouse_button(linux_btn_code, pressed);
+    }
+
+    fn total_instructions(&self) -> u64 {
+        self.total_instructions
+    }
+
+    fn cpu_mode(&self) -> CpuMode {
+        self.cpu.mode
+    }
+
+    fn set_cpu_mode(&mut self, mode: CpuMode) {
+        self.config.cpu_mode = mode;
+        self.cpu.set_mode(mode);
+    }
+}
+
+/// Opens a `.isodisk` CoW image when the magic header matches, or falls back to a raw flat image.
+fn open_disk(path: &Path) -> Result<Box<dyn BlockDevice>, BackendError> {
+    let mut file = std::fs::File::open(path)?;
+    let mut magic = [0u8; 8];
+    let is_isodisk = file.read_exact(&mut magic).is_ok() && magic == ISODISK_MAGIC;
+    drop(file);
+
+    if is_isodisk {
+        let cow = CowDisk::open(path)?;
+        Ok(Box::new(cow))
+    } else {
+        let raw = RawDisk::open(path)?;
+        Ok(Box::new(raw))
+    }
+}
+
+/// Loads firmware, kernel, initrd (or raw program), generates dynamic FDT, and installs Boot ROM.
+fn load_images_and_fdt(
+    bus: &mut SystemBus,
+    config: &Rv64Config,
+    raw_program: Option<&[u8]>,
+    disk_attached: bool,
+) -> Result<u64, BackendError> {
+    let ram_bytes = bus.dram.len() as u64;
+    let mut low_water: u64 = 0;
+
+    if let Some(prog) = raw_program {
+        if (prog.len() as u64) > ram_bytes {
+            return Err(BackendError::Config(format!(
+                "raw program ({} bytes) exceeds RAM size ({ram_bytes} bytes)",
+                prog.len()
+            )));
+        }
+        bus.load_dram_bytes(0, prog).map_err(BackendError::Config)?;
+        low_water = low_water.max(prog.len() as u64);
+    } else {
+        if let Some(fw_path) = &config.firmware_path {
+            let fw = std::fs::read(fw_path)?;
+            if config.kernel_path.is_some() && (fw.len() as u64) > memmap::KERNEL_OFFSET {
+                return Err(BackendError::Config(format!(
+                    "firmware {} ({} bytes) exceeds kernel load offset {:#x}",
+                    fw_path.display(),
+                    fw.len(),
+                    memmap::KERNEL_OFFSET
+                )));
+            }
+            bus.load_dram_bytes(0, &fw).map_err(BackendError::Config)?;
+            low_water = low_water.max(fw.len() as u64);
+        }
+
+        if let Some(kernel_path) = &config.kernel_path {
+            let kernel = std::fs::read(kernel_path)?;
+            let kernel_offset = if config.firmware_path.is_some() {
+                memmap::KERNEL_OFFSET
+            } else {
+                0
+            };
+            let kernel_end = kernel_offset
+                .checked_add(kernel.len() as u64)
+                .ok_or_else(|| BackendError::Config("kernel size overflow".to_string()))?;
+            if kernel_end > ram_bytes {
+                return Err(BackendError::Config(format!(
+                    "kernel {} ({} bytes at +{:#x}) does not fit in {} bytes of RAM",
+                    kernel_path.display(),
+                    kernel.len(),
+                    kernel_offset,
+                    ram_bytes
+                )));
+            }
+            bus.load_dram_bytes(kernel_offset, &kernel)
+                .map_err(BackendError::Config)?;
+            low_water = low_water.max(kernel_end);
+        }
+    }
+
+    // Reserve top of DRAM for DTB (and initrd just below the DTB region).
+    let (dtb_offset, initrd_ceiling) = if ram_bytes >= 512 * 1024 {
+        (
+            (ram_bytes - 128 * 1024) & !0xFFF,
+            (ram_bytes - 256 * 1024) & !0xFFF,
+        )
+    } else if ram_bytes >= 32 * 1024 {
+        let dtb_off = (ram_bytes - 16 * 1024) & !0xFFF;
+        (dtb_off, dtb_off)
+    } else {
+        return Err(BackendError::Config(format!(
+            "RAM size {ram_bytes} bytes is below minimum 32 KiB"
+        )));
+    };
+
+    let mut initrd_start = None;
+    let mut initrd_end = None;
+
+    if let Some(initrd_path) = &config.initrd_path {
+        let initrd = std::fs::read(initrd_path)?;
+        let aligned_len = ((initrd.len() as u64).saturating_add(4095)) & !4095;
+        if aligned_len > initrd_ceiling {
+            return Err(BackendError::Config(format!(
+                "initrd {} ({} bytes) does not fit in {} bytes of RAM",
+                initrd_path.display(),
+                initrd.len(),
+                ram_bytes
+            )));
+        }
+        let initrd_offset = (initrd_ceiling - aligned_len) & !0xFFF;
+        if initrd_offset < low_water {
+            return Err(BackendError::Config(format!(
+                "initrd {} ({} bytes at +{:#x}) overlaps loaded firmware/kernel (end +{:#x}) in {} bytes of RAM",
+                initrd_path.display(),
+                initrd.len(),
+                initrd_offset,
+                low_water,
+                ram_bytes
+            )));
+        }
+        bus.load_dram_bytes(initrd_offset, &initrd)
+            .map_err(BackendError::Config)?;
+        let start = memmap::DRAM_BASE + initrd_offset;
+        initrd_start = Some(start);
+        initrd_end = Some(start + initrd.len() as u64);
+    }
+
+    let bootargs = if !config.bootargs.is_empty() {
+        config.bootargs.clone()
+    } else if initrd_start.is_some() {
+        "console=ttyS0 earlycon=sbi rw root=/dev/ram0 rdinit=/init".to_string()
+    } else if disk_attached {
+        "console=ttyS0 earlycon=sbi rw root=/dev/vda".to_string()
+    } else {
+        "console=ttyS0 earlycon=sbi rw".to_string()
+    };
+
+    let fdt_cfg = FdtConfig {
+        ram_base: memmap::DRAM_BASE,
+        ram_size: ram_bytes,
+        bootargs,
+        initrd_start,
+        initrd_end,
+        enable_virtio_blk: disk_attached,
+        enable_virtio_net: true,
+        enable_virtio_gpu: true,
+        enable_virtio_input: true,
+        enable_virtio_rng: true,
+    };
+    let dtb = build_fdt(&fdt_cfg);
+
+    if dtb_offset < low_water {
+        return Err(BackendError::Config(format!(
+            "DTB at +{dtb_offset:#x} overlaps firmware/kernel ending at +{low_water:#x}"
+        )));
+    }
+    if dtb_offset.saturating_add(dtb.len() as u64) > ram_bytes {
+        return Err(BackendError::Config(format!(
+            "DTB ({} bytes) does not fit at +{dtb_offset:#x} in {ram_bytes} bytes of RAM",
+            dtb.len()
+        )));
+    }
+
+    bus.load_dram_bytes(dtb_offset, &dtb)
+        .map_err(BackendError::Config)?;
+
+    let dtb_addr = memmap::DRAM_BASE + dtb_offset;
+    let boot_rom = build_boot_rom(memmap::DRAM_BASE, dtb_addr);
+    bus.set_boot_rom(boot_rom).map_err(BackendError::Config)?;
+
+    Ok(dtb_addr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_test_path(prefix: &str, ext: &str) -> PathBuf {
+        let id = TEST_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "isovm_backend_test_{}_{}_{}.{}",
+            prefix,
+            std::process::id(),
+            id,
+            ext
+        ))
+    }
+
+    // --- Minimal RV64I machine-code encoders for end-to-end backend tests ---
+
+    fn enc_lui(rd: u8, imm20: u32) -> u32 {
+        (imm20 << 12) | ((rd as u32) << 7) | 0x37
+    }
+
+    fn enc_auipc(rd: u8, imm20: u32) -> u32 {
+        (imm20 << 12) | ((rd as u32) << 7) | 0x17
+    }
+
+    fn enc_addi(rd: u8, rs1: u8, imm12: i32) -> u32 {
+        (((imm12 as u32) & 0xFFF) << 20)
+            | ((rs1 as u32) << 15)
+            | ((rd as u32) << 7)
+            | 0x13
+    }
+
+    fn enc_add(rd: u8, rs1: u8, rs2: u8) -> u32 {
+        ((rs2 as u32) << 20) | ((rs1 as u32) << 15) | ((rd as u32) << 7) | 0x33
+    }
+
+    fn enc_load(funct3: u32, rd: u8, rs1: u8, imm12: i32) -> u32 {
+        (((imm12 as u32) & 0xFFF) << 20)
+            | ((rs1 as u32) << 15)
+            | (funct3 << 12)
+            | ((rd as u32) << 7)
+            | 0x03
+    }
+
+    fn enc_lbu(rd: u8, rs1: u8, imm12: i32) -> u32 {
+        enc_load(4, rd, rs1, imm12)
+    }
+
+    fn enc_lhu(rd: u8, rs1: u8, imm12: i32) -> u32 {
+        enc_load(5, rd, rs1, imm12)
+    }
+
+    fn enc_ld(rd: u8, rs1: u8, imm12: i32) -> u32 {
+        enc_load(3, rd, rs1, imm12)
+    }
+
+    fn enc_store(funct3: u32, rs1: u8, rs2: u8, imm12: i32) -> u32 {
+        let u = (imm12 as u32) & 0xFFF;
+        ((u >> 5) << 25)
+            | ((rs2 as u32) << 20)
+            | ((rs1 as u32) << 15)
+            | (funct3 << 12)
+            | ((u & 0x1F) << 7)
+            | 0x23
+    }
+
+    fn enc_sb(rs1: u8, rs2: u8, imm12: i32) -> u32 {
+        enc_store(0, rs1, rs2, imm12)
+    }
+
+    fn enc_sh(rs1: u8, rs2: u8, imm12: i32) -> u32 {
+        enc_store(1, rs1, rs2, imm12)
+    }
+
+    fn enc_sw(rs1: u8, rs2: u8, imm12: i32) -> u32 {
+        enc_store(2, rs1, rs2, imm12)
+    }
+
+    fn enc_sd(rs1: u8, rs2: u8, imm12: i32) -> u32 {
+        enc_store(3, rs1, rs2, imm12)
+    }
+
+    fn enc_beq(rs1: u8, rs2: u8, offset: i32) -> u32 {
+        let u = offset as u32;
+        let b12 = (u >> 12) & 1;
+        let b11 = (u >> 11) & 1;
+        let b10_5 = (u >> 5) & 0x3F;
+        let b4_1 = (u >> 1) & 0xF;
+        (b12 << 31)
+            | (b10_5 << 25)
+            | ((rs2 as u32) << 20)
+            | ((rs1 as u32) << 15)
+            | (b4_1 << 8)
+            | (b11 << 7)
+            | 0x63
+    }
+
+    fn enc_jal(rd: u8, offset: i32) -> u32 {
+        let u = offset as u32;
+        let b20 = (u >> 20) & 1;
+        let b10_1 = (u >> 1) & 0x3FF;
+        let b11 = (u >> 11) & 1;
+        let b19_12 = (u >> 12) & 0xFF;
+        (b20 << 31)
+            | (b10_1 << 21)
+            | (b11 << 20)
+            | (b19_12 << 12)
+            | ((rd as u32) << 7)
+            | 0x6F
+    }
+
+    /// Builds an RV64 program loaded at `0x8000_0000` that:
+    /// 1. Prints `"Hello IsoVM!\n"` over UART 16550 (`0x1000_0000`),
+    /// 2. Initializes VirtIO-RNG (`0x1000_6000`) and requests 32 bytes of host entropy at `0x8000_2000`,
+    /// 3. Loads the first 8 random bytes into `x9`,
+    /// 4. Loops incrementing `x11` and writing it to `0x8000_3000`.
+    fn build_uart_rng_counter_program() -> Vec<u8> {
+        let mut insns: Vec<u32> = Vec::new();
+
+        // x20 = 0x8000_0000 (current PC via AUIPC, avoiding RV64 LUI sign-extension)
+        insns.push(enc_auipc(20, 0));
+        // x5 = 0x1000_0000 (UART0_BASE)
+        insns.push(enc_lui(5, 0x10000));
+        // x7 = 0x1000_6000 (VIRTIO_RNG_BASE)
+        insns.push(enc_lui(7, 0x10006));
+        // x6 = 0x8000_0400 (message string)
+        insns.push(enc_addi(6, 20, 0x400));
+
+        // x21 = 0x8000_1000 (desc), x22 = 0x8000_1100 (avail), x23 = 0x8000_1200 (used)
+        insns.push(enc_lui(21, 1));
+        insns.push(enc_add(21, 20, 21));
+        insns.push(enc_addi(22, 21, 0x100));
+        insns.push(enc_addi(23, 21, 0x200));
+
+        // x24 = 0x8000_2000 (RNG output buffer), x25 = 0x8000_3000 (counter address)
+        insns.push(enc_lui(24, 2));
+        insns.push(enc_add(24, 20, 24));
+        insns.push(enc_lui(25, 3));
+        insns.push(enc_add(25, 20, 25));
+
+        // --- Print loop: write NUL-terminated string at x6 to UART THR ---
+        insns.push(enc_lbu(8, 6, 0)); // +0
+        insns.push(enc_beq(8, 0, 16)); // +4 -> skip to +20
+        insns.push(enc_sb(5, 8, 0)); // +8
+        insns.push(enc_addi(6, 6, 1)); // +12
+        insns.push(enc_jal(0, -16)); // +16 -> back to +0
+
+        // --- Initialize VirtIO-RNG (0x1000_6000) ---
+        insns.push(enc_sw(7, 0, 0x070)); // STATUS = 0 (reset)
+        insns.push(enc_addi(8, 0, 11)); // ACK | DRIVER | FEATURES_OK
+        insns.push(enc_sw(7, 8, 0x070));
+        insns.push(enc_addi(8, 0, 1)); // VIRTIO_F_VERSION_1 (bit 32 -> sel 1, val 1)
+        insns.push(enc_sw(7, 8, 0x024)); // DRIVER_FEATURES_SEL = 1
+        insns.push(enc_sw(7, 8, 0x020)); // DRIVER_FEATURES = 1
+        insns.push(enc_sw(7, 0, 0x030)); // QUEUE_SEL = 0
+        insns.push(enc_addi(8, 0, 16));
+        insns.push(enc_sw(7, 8, 0x038)); // QUEUE_NUM = 16
+        insns.push(enc_sw(7, 21, 0x080)); // DESC_LOW
+        insns.push(enc_sw(7, 0, 0x084)); // DESC_HIGH
+        insns.push(enc_sw(7, 22, 0x090)); // DRIVER_LOW
+        insns.push(enc_sw(7, 0, 0x094)); // DRIVER_HIGH
+        insns.push(enc_sw(7, 23, 0x0a0)); // DEVICE_LOW
+        insns.push(enc_sw(7, 0, 0x0a4)); // DEVICE_HIGH
+        insns.push(enc_addi(8, 0, 1));
+        insns.push(enc_sw(7, 8, 0x044)); // QUEUE_READY = 1
+        insns.push(enc_addi(8, 0, 15)); // ACK | DRIVER | DRIVER_OK | FEATURES_OK
+        insns.push(enc_sw(7, 8, 0x070)); // STATUS = 15
+
+        // Descriptor 0: writable 32-byte buffer at 0x8000_2000
+        insns.push(enc_sd(21, 24, 0)); // desc[0].addr = 0x8000_2000
+        insns.push(enc_addi(8, 0, 32));
+        insns.push(enc_sw(21, 8, 8)); // desc[0].len = 32
+        insns.push(enc_addi(8, 0, 2)); // VRING_DESC_F_WRITE
+        insns.push(enc_sh(21, 8, 12)); // desc[0].flags = 2
+        insns.push(enc_sh(21, 0, 14)); // desc[0].next = 0
+
+        // Avail ring: ring[0] = 0, idx = 1
+        insns.push(enc_sh(22, 0, 4));
+        insns.push(enc_addi(8, 0, 1));
+        insns.push(enc_sh(22, 8, 2));
+
+        // Notify queue 0
+        insns.push(enc_sw(7, 0, 0x050));
+
+        // Spin until VirtIO-RNG completes DMA and bumps used.idx
+        insns.push(enc_lhu(8, 23, 2)); // +0
+        insns.push(enc_beq(8, 0, -4)); // +4 -> back to +0 while used.idx == 0
+
+        // Load first 64-bit random word into x9, then enter deterministic counter loop
+        insns.push(enc_ld(9, 24, 0));
+        insns.push(enc_addi(11, 0, 0));
+        insns.push(enc_addi(11, 11, 1)); // +0
+        insns.push(enc_sd(25, 11, 0)); // +4
+        insns.push(enc_jal(0, -8)); // +8 -> back to +0
+
+        let mut image = vec![0u8; 0x500];
+        for (i, word) in insns.iter().enumerate() {
+            image[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        let msg = b"Hello IsoVM!\n\0";
+        image[0x400..0x400 + msg.len()].copy_from_slice(msg);
+        image
+    }
+
+    #[test]
+    fn rv64_end_to_end_uart_rng_and_deterministic_snapshot() {
+        let program = build_uart_rng_counter_program();
+        let mut backend =
+            Rv64Backend::from_raw_program(256 * 1024, &program, CpuMode::Interpreter).unwrap();
+
+        // Execute enough instructions to run Boot ROM, print banner, complete VirtIO-RNG DMA,
+        // and advance the counter loop.
+        let executed = backend.step_batch(2_000).unwrap();
+        assert_eq!(executed, 2_000);
+        assert_eq!(backend.total_instructions(), 2_000);
+
+        // 1. Verify UART output.
+        let serial = backend.drain_serial_output();
+        assert_eq!(serial, b"Hello IsoVM!\n");
+
+        // 2. Verify VirtIO-RNG filled the 32-byte guest buffer and CPU loaded the first u64 into x9.
+        let rng_bytes = backend.bus().dram[0x2000..0x2020].to_vec();
+        assert!(
+            rng_bytes.iter().any(|&b| b != 0),
+            "expected non-zero entropy from VirtIO-RNG"
+        );
+        let expected_x9 = u64::from_le_bytes(rng_bytes[0..8].try_into().unwrap());
+        assert_eq!(backend.cpu().x[9], expected_x9);
+        assert!(backend.cpu().x[11] > 0, "counter loop should be running");
+
+        // 3. Save live .isosnap snapshot.
+        let snap_path = temp_test_path("e2e_snap", "isosnap");
+        backend.save_snapshot(&snap_path).unwrap();
+
+        let pc_at_snap = backend.cpu().pc;
+        let x11_at_snap = backend.cpu().x[11];
+        let insns_at_snap = backend.total_instructions();
+
+        // 4. Advance 900 instructions to obtain reference deterministic post-snapshot state.
+        backend.step_batch(900).unwrap();
+        let expected_pc_after = backend.cpu().pc;
+        let expected_x11_after = backend.cpu().x[11];
+        let expected_dram_counter =
+            u64::from_le_bytes(backend.bus().dram[0x3000..0x3008].try_into().unwrap());
+        assert!(expected_x11_after > x11_at_snap);
+
+        // 5. Mutate DRAM and diverge execution further.
+        backend.bus_mut().dram[0x2000..0x2020].fill(0xAA);
+        backend.bus_mut().dram[0x3000..0x3008].fill(0xFF);
+        backend.step_batch(450).unwrap();
+        assert_ne!(backend.cpu().x[11], expected_x11_after);
+
+        // 6. Restore live snapshot and verify exact state restoration.
+        backend.load_snapshot(&snap_path).unwrap();
+        assert_eq!(backend.cpu().pc, pc_at_snap);
+        assert_eq!(backend.cpu().x[11], x11_at_snap);
+        assert_eq!(backend.cpu().x[9], expected_x9);
+        assert_eq!(backend.total_instructions(), insns_at_snap);
+        assert_eq!(&backend.bus().dram[0x2000..0x2020], rng_bytes.as_slice());
+
+        // 7. Resume 900 instructions and verify exact bit-for-bit determinism.
+        backend.step_batch(900).unwrap();
+        assert_eq!(backend.cpu().pc, expected_pc_after);
+        assert_eq!(backend.cpu().x[11], expected_x11_after);
+        let actual_dram_counter =
+            u64::from_le_bytes(backend.bus().dram[0x3000..0x3008].try_into().unwrap());
+        assert_eq!(actual_dram_counter, expected_dram_counter);
+
+        let _ = std::fs::remove_file(&snap_path);
+    }
+
+    #[test]
+    fn snapshot_restore_auto_adapts_ram_size_and_controls_work() {
+        let program = build_uart_rng_counter_program();
+        let mut small_vm =
+            Rv64Backend::from_raw_program(128 * 1024, &program, CpuMode::Interpreter).unwrap();
+        assert_eq!(small_vm.ram_bytes(), 128 * 1024);
+
+        // Air-gap toggle and CPU mode switching.
+        assert!(!small_vm.is_network_enabled());
+        small_vm.set_network_enabled(true);
+        assert!(small_vm.is_network_enabled());
+        small_vm.set_cpu_mode(CpuMode::BlockCache);
+        assert_eq!(small_vm.cpu_mode(), CpuMode::BlockCache);
+
+        small_vm.step_batch(1_000).unwrap();
+        let snap_path = temp_test_path("ram_adapt", "isosnap");
+        small_vm.save_snapshot(&snap_path).unwrap();
+
+        // Load 128 KiB snapshot into a 256 KiB backend -> RAM size must auto-adapt to 128 KiB.
+        let mut big_vm =
+            Rv64Backend::from_raw_program(256 * 1024, &program, CpuMode::Interpreter).unwrap();
+        assert_eq!(big_vm.ram_bytes(), 256 * 1024);
+        big_vm.load_snapshot(&snap_path).unwrap();
+        assert_eq!(big_vm.ram_bytes(), 128 * 1024);
+        assert_eq!(big_vm.cpu().pc, small_vm.cpu().pc);
+        assert_eq!(big_vm.cpu().x[11], small_vm.cpu().x[11]);
+
+        let _ = std::fs::remove_file(&snap_path);
+    }
+
+    #[test]
+    fn rv64_backend_reset_replays_clean_boot() {
+        let program = build_uart_rng_counter_program();
+        let mut backend =
+            Rv64Backend::from_raw_program(128 * 1024, &program, CpuMode::Interpreter).unwrap();
+
+        backend.step_batch(1_500).unwrap();
+        assert_eq!(backend.drain_serial_output(), b"Hello IsoVM!\n");
+
+        backend.reset().unwrap();
+        assert_eq!(backend.total_instructions(), 0);
+        assert_eq!(backend.cpu().pc, memmap::BOOT_ROM_BASE);
+
+        backend.step_batch(1_500).unwrap();
+        assert_eq!(backend.drain_serial_output(), b"Hello IsoVM!\n");
+    }
+}

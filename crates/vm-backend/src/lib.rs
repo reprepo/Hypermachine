@@ -1,8 +1,18 @@
 //! Common `VmBackend` trait supporting Plan A (`Rv64Backend`) and Plan B (`QemuTcgBackend`).
 
-use std::path::Path;
+pub mod qemu_backend;
+pub mod rv64_backend;
+
+use std::path::{Path, PathBuf};
+
 use thiserror::Error;
 
+pub use qemu_backend::{build_qemu_args, QemuConfig, QemuTcgBackend};
+pub use rv64_backend::{MachineStateSnapshot, Rv64Backend};
+pub use rv64_core::CpuMode;
+pub use vm_net::NetConfig;
+
+/// Errors returned by VM backend initialization, execution, and snapshotting.
 #[derive(Debug, Error)]
 pub enum BackendError {
     #[error("I/O error: {0}")]
@@ -13,9 +23,55 @@ pub enum BackendError {
     Snapshot(String),
     #[error("Execution error: {0}")]
     Execution(String),
+    #[error("Storage error: {0}")]
+    Storage(#[from] vm_storage::StorageError),
 }
 
-/// Abstract virtual machine backend interface.
+/// Configuration for the native Rust RV64GC backend ([`Rv64Backend`], Plan A).
+#[derive(Debug, Clone)]
+pub struct Rv64Config {
+    /// Guest DRAM size in bytes (e.g. `512 * 1024 * 1024`).
+    pub ram_bytes: u64,
+    /// CPU execution mode (`Interpreter`, `BlockCache`, or `Jit`).
+    pub cpu_mode: CpuMode,
+    /// Optional firmware binary (e.g. OpenSBI `fw_jump.bin`) loaded at `0x8000_0000`.
+    pub firmware_path: Option<PathBuf>,
+    /// Optional kernel image loaded at `0x8020_0000` (if firmware present) or `0x8000_0000`.
+    pub kernel_path: Option<PathBuf>,
+    /// Optional initramfs archive loaded near top of DRAM below the DTB (4 KiB aligned).
+    pub initrd_path: Option<PathBuf>,
+    /// Optional virtual disk image (`.isodisk` CoW image or raw `.img` file).
+    pub disk_path: Option<PathBuf>,
+    /// Kernel command-line arguments embedded in `/chosen/bootargs`.
+    /// When empty, a sensible default is generated automatically.
+    pub bootargs: String,
+    /// User-mode virtual network configuration (`vm-net`).
+    pub net_config: NetConfig,
+    /// VirtIO-GPU 2D display width in pixels.
+    pub display_width: u32,
+    /// VirtIO-GPU 2D display height in pixels.
+    pub display_height: u32,
+}
+
+impl Default for Rv64Config {
+    fn default() -> Self {
+        Self {
+            ram_bytes: 512 * 1024 * 1024,
+            cpu_mode: CpuMode::Interpreter,
+            firmware_path: None,
+            kernel_path: None,
+            initrd_path: None,
+            disk_path: None,
+            bootargs: String::new(),
+            net_config: NetConfig::default(),
+            display_width: 1024,
+            display_height: 768,
+        }
+    }
+}
+
+/// Abstract virtual machine backend interface implemented by Plan A (`Rv64Backend`)
+/// and Plan B (`QemuTcgBackend`).
 pub trait VmBackend: Send {
     fn ram_bytes(&self) -> u64;
     fn step_batch(&mut self, max_instructions: u64) -> Result<u64, BackendError>;
@@ -23,6 +79,14 @@ pub trait VmBackend: Send {
     fn save_snapshot(&mut self, path: &Path) -> Result<(), BackendError>;
     fn load_snapshot(&mut self, path: &Path) -> Result<(), BackendError>;
     fn set_network_enabled(&mut self, enabled: bool);
+    fn is_network_enabled(&self) -> bool;
     fn push_serial_input(&mut self, data: &[u8]);
     fn drain_serial_output(&mut self) -> Vec<u8>;
+    fn latest_framebuffer(&mut self) -> Option<(u32, u32, Vec<u32>)>;
+    fn push_key_event(&mut self, linux_code: u16, pressed: bool);
+    fn push_mouse_abs(&mut self, x: u32, y: u32, max_x: u32, max_y: u32);
+    fn push_mouse_button(&mut self, linux_btn_code: u16, pressed: bool);
+    fn total_instructions(&self) -> u64;
+    fn cpu_mode(&self) -> CpuMode;
+    fn set_cpu_mode(&mut self, mode: CpuMode);
 }
