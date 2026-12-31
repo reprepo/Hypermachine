@@ -460,6 +460,13 @@ impl Rv64Backend {
         Some((guard.size_bytes(), guard.allocated_blocks()))
     }
 
+    fn flush_user_net(&mut self) {
+        let mut net = self.user_net.lock().unwrap_or_else(|e| e.into_inner());
+        let was_enabled = net.is_enabled();
+        net.set_enabled(false);
+        net.set_enabled(was_enabled);
+    }
+
     fn apply_snapshot_data(&mut self, snap: SnapshotData) -> Result<(), BackendError> {
         let state: MachineStateSnapshot = bincode::deserialize(&snap.machine_state).map_err(|e| {
             BackendError::Snapshot(format!("failed to deserialize machine state: {e}"))
@@ -524,6 +531,7 @@ impl Rv64Backend {
         }
 
         self.total_instructions = state.total_instructions;
+        self.flush_user_net();
         Ok(())
     }
 
@@ -650,6 +658,7 @@ impl VmBackend for Rv64Backend {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .write(REG_STATUS, 4, 0);
+        self.flush_user_net();
         self.virtio_gpu
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1318,5 +1327,65 @@ mod tests {
 
         backend.step_batch(1_500).unwrap();
         assert_eq!(backend.drain_serial_output(), b"Hello IsoVM!\n");
+    }
+
+    /// Minimal Ethernet ARP request frame from guest (`10.0.2.15`) asking for gateway (`10.0.2.2`),
+    /// which causes `UserNet::send_frame()` to enqueue an ARP reply in its RX queue.
+    fn build_guest_arp_request() -> Vec<u8> {
+        let mut frame = vec![0u8; 42];
+        // Ethernet dst = broadcast
+        frame[0..6].copy_from_slice(&[0xff; 6]);
+        // Ethernet src = guest MAC
+        frame[6..12].copy_from_slice(&[0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+        // EtherType = ARP (0x0806)
+        frame[12..14].copy_from_slice(&0x0806u16.to_be_bytes());
+        // HTYPE=1 (Ethernet), PTYPE=0x0800 (IPv4), HLEN=6, PLEN=4, OPER=1 (Request)
+        frame[14..16].copy_from_slice(&1u16.to_be_bytes());
+        frame[16..18].copy_from_slice(&0x0800u16.to_be_bytes());
+        frame[18] = 6;
+        frame[19] = 4;
+        frame[20..22].copy_from_slice(&1u16.to_be_bytes());
+        // SHA = guest MAC, SPA = 10.0.2.15
+        frame[22..28].copy_from_slice(&[0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+        frame[28..32].copy_from_slice(&[10, 0, 2, 15]);
+        // THA = 0, TPA = 10.0.2.2 (gateway)
+        frame[38..42].copy_from_slice(&[10, 0, 2, 2]);
+        frame
+    }
+
+    #[test]
+    fn rv64_reset_and_snapshot_restore_flush_user_net_state() {
+        let program = build_uart_rng_counter_program();
+        let mut backend =
+            Rv64Backend::from_raw_program(128 * 1024, &program, CpuMode::Interpreter).unwrap();
+
+        backend.set_network_enabled(true);
+        assert!(backend.is_network_enabled());
+
+        // Inject an ARP request so `UserNet` queues an ARP reply in its RX queue.
+        let arp = build_guest_arp_request();
+        backend.user_net().lock().unwrap().send_frame(&arp);
+
+        // `reset()` must flush queued RX frames while preserving the enabled flag.
+        backend.reset().unwrap();
+        assert!(backend.is_network_enabled());
+        assert!(
+            backend.user_net().lock().unwrap().recv_frame().is_none(),
+            "reset() must flush stale UserNet RX frames"
+        );
+
+        // Save snapshot, then queue a stale ARP reply, then restore snapshot.
+        let snap_path = temp_test_path("net_flush", "isosnap");
+        backend.save_snapshot(&snap_path).unwrap();
+        backend.user_net().lock().unwrap().send_frame(&arp);
+        backend.load_snapshot(&snap_path).unwrap();
+
+        assert!(backend.is_network_enabled());
+        assert!(
+            backend.user_net().lock().unwrap().recv_frame().is_none(),
+            "load_snapshot() must flush stale UserNet RX frames"
+        );
+
+        let _ = std::fs::remove_file(&snap_path);
     }
 }
