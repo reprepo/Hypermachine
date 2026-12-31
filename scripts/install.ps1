@@ -1,87 +1,109 @@
-﻿# IsoVM Zero-Admin Portable Installer for Windows 10/11 (x86_64)
-# Usage:
-#   powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
-# Or portable USB install:
+﻿# IsoVM (Hypermachine) — One-Command Zero-Admin Installer for Windows 10/11 (x86_64)
+#
+# Quick install (no Admin, no Rust, no Git needed):
+#   irm https://raw.githubusercontent.com/reprepo/Hypermachine/main/scripts/install.ps1 | iex
+#
+# Portable USB install:
 #   powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -InstallDir "E:\IsoVM" -Portable
-# Optional GitHub release download:
-#   powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -Repo "USER/isovm"
 
 param(
     [string]$InstallDir = "$env:LOCALAPPDATA\IsoVM",
-    [string]$Repo = "",
+    [string]$Repo = "reprepo/Hypermachine",
     [switch]$Portable,
-    [switch]$SkipImages,
+    [switch]$SkipShortcut,
     [int]$RamMb = 512
 )
 
 $ErrorActionPreference = "Stop"
 
-Write-Host "=== IsoVM Zero-Admin Installer (Windows x86_64) ===" -ForegroundColor Cyan
-Write-Host "Target directory: $InstallDir"
+Write-Host ""
+Write-Host "====================================================" -ForegroundColor Cyan
+Write-Host "  IsoVM (Hypermachine) — Zero-Admin Windows Setup"   -ForegroundColor Cyan
+Write-Host "====================================================" -ForegroundColor Cyan
+Write-Host "Install folder: $InstallDir"
 
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $InstallDir "images") | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $InstallDir "vms\default\snapshots") | Out-Null
 
 $ExeDest = Join-Path $InstallDir "isovm.exe"
-$LocalBuild = Join-Path $PSScriptRoot "..\target\x86_64-pc-windows-gnullvm\release\isovm.exe"
-$LocalNative = Join-Path $PSScriptRoot "..\target\release\isovm.exe"
-$LocalSibling = Join-Path $PSScriptRoot "..\isovm.exe"
+$ScriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { "" }
 
-if (Test-Path $LocalSibling) {
-    Write-Host "[1/4] Copying bundled isovm.exe..."
-    Copy-Item -Force $LocalSibling $ExeDest
-} elseif (Test-Path $LocalBuild) {
-    Write-Host "[1/4] Copying cross-compiled isovm.exe..."
-    Copy-Item -Force $LocalBuild $ExeDest
-} elseif (Test-Path $LocalNative) {
-    Write-Host "[1/4] Copying native release isovm.exe..."
-    Copy-Item -Force $LocalNative $ExeDest
-} elseif ($Repo -ne "") {
-    Write-Host "[1/4] Downloading latest release from GitHub ($Repo)..."
-    $Release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest"
-    $Asset = $Release.assets | Where-Object { $_.name -like "*windows*x86_64*.zip" } | Select-Object -First 1
-    if (-not $Asset) {
-        throw "No Windows x86_64 zip asset found in latest release of $Repo."
-    }
-    $ZipPath = Join-Path $env:TEMP "isovm-win.zip"
-    Invoke-WebRequest -Uri $Asset.browser_download_url -OutFile $ZipPath
-    Expand-Archive -Path $ZipPath -DestinationPath $InstallDir -Force
-    Remove-Item -Force $ZipPath
-} else {
-    Write-Host "[1/4] Building isovm.exe from source via Cargo..."
-    Push-Location (Join-Path $PSScriptRoot "..")
-    try {
-        cargo build --release -p isovm-cli
-        Copy-Item -Force ".\target\release\isovm.exe" $ExeDest
-    } finally {
-        Pop-Location
-    }
-}
-
-# Copy local guest images if already present beside repo
-$RepoImages = Join-Path $PSScriptRoot "..\images"
-if (-not $SkipImages -and (Test-Path $RepoImages)) {
-    Write-Host "[2/4] Copying guest firmware and Linux images..."
-    foreach ($f in @("fw_jump.bin", "linux-rv64-Image", "initramfs.cpio.gz")) {
-        $src = Join-Path $RepoImages $f
-        if (Test-Path $src) {
-            Copy-Item -Force $src (Join-Path $InstallDir "images\$f")
+$LocalFound = $false
+if ($ScriptDir -ne "") {
+    $Candidates = @(
+        (Join-Path $ScriptDir "isovm.exe"),
+        (Join-Path $ScriptDir "..\isovm.exe"),
+        (Join-Path $ScriptDir "..\target\x86_64-pc-windows-gnullvm\release\isovm.exe"),
+        (Join-Path $ScriptDir "..\target\release\isovm.exe")
+    )
+    foreach ($cand in $Candidates) {
+        if (Test-Path $cand) {
+            Write-Host "[1/4] Copying local isovm.exe from $cand..."
+            Copy-Item -Force $cand $ExeDest
+            $LocalFound = $true
+            break
         }
     }
-} elseif (-not $SkipImages) {
-    Write-Host "[2/4] Note: Place fw_jump.bin, linux-rv64-Image, and initramfs.cpio.gz in $(Join-Path $InstallDir 'images')" -ForegroundColor Yellow
-    Write-Host "      (or run scripts/fetch-images.sh in WSL/Git Bash, or download the portable ZIP release)."
 }
 
-Write-Host "[3/4] Initializing default VM profile (RAM: ${RamMb} MiB)..."
+if (-not $LocalFound) {
+    Write-Host "[1/4] Downloading latest self-contained Windows bundle from GitHub ($Repo)..."
+    $Headers = @{ "User-Agent" = "IsoVM-Installer" }
+    $Release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers $Headers
+    $Asset = $Release.assets | Where-Object { $_.name -like "*windows*x86_64*.zip" } | Select-Object -First 1
+    if (-not $Asset) {
+        throw "No Windows x86_64 portable ZIP found in the latest release of $Repo."
+    }
+    $ZipPath = Join-Path $env:TEMP "isovm-windows-x86_64.zip"
+    Write-Host "      Fetching $($Asset.name) ($([math]::Round($Asset.size / 1MB, 1)) MB)..."
+    Invoke-WebRequest -Uri $Asset.browser_download_url -OutFile $ZipPath -UseBasicParsing
+    Expand-Archive -Path $ZipPath -DestinationPath $InstallDir -Force
+    Remove-Item -Force $ZipPath
+} elseif ($ScriptDir -ne "") {
+    # Copy bundled local guest images if present next to the repo/package
+    foreach ($ImgDir in @((Join-Path $ScriptDir "images"), (Join-Path $ScriptDir "..\images"))) {
+        if (Test-Path $ImgDir) {
+            Write-Host "[2/4] Copying local guest firmware and Linux images..."
+            foreach ($f in @("fw_jump.bin", "linux-rv64-Image", "initramfs.cpio.gz")) {
+                $src = Join-Path $ImgDir $f
+                if (Test-Path $src) {
+                    Copy-Item -Force $src (Join-Path $InstallDir "images\$f")
+                }
+            }
+            break
+        }
+    }
+}
+
+if (-not (Test-Path $ExeDest)) {
+    throw "Installation failed: $ExeDest was not found after extraction."
+}
+
+Write-Host "[2/4] Checking guest images..."
+$MissingImages = @()
+foreach ($f in @("fw_jump.bin", "linux-rv64-Image", "initramfs.cpio.gz")) {
+    if (-not (Test-Path (Join-Path $InstallDir "images\$f"))) {
+        $MissingImages += $f
+    }
+}
+if ($MissingImages.Count -eq 0) {
+    Write-Host "      OpenSBI + Alpine RISC-V Linux + initramfs ready!" -ForegroundColor Green
+} else {
+    Write-Host "      Missing guest images: $($MissingImages -join ', ')" -ForegroundColor Yellow
+}
+
+Write-Host "[3/4] Initializing default VM profile (RAM: ${RamMb} MiB, 16 GiB sparse CoW disk)..."
 $DefaultVmDir = Join-Path $InstallDir "vms\default"
 $VmTomlPath = Join-Path $DefaultVmDir "vm.toml"
+$DiskPath = Join-Path $DefaultVmDir "disk.isodisk"
 if (-not (Test-Path $VmTomlPath)) {
-    & $ExeDest init $DefaultVmDir --ram "${RamMb}M"
+    & $ExeDest --ram "${RamMb}M" init $DefaultVmDir
+} elseif (-not (Test-Path $DiskPath)) {
+    & $ExeDest disk create $DiskPath --size-gb 16
 }
 
-# Create double-click helper launchers
+# Create convenient double-click launchers
 $GuiBat = @"
 @echo off
 cd /d "%~dp0"
@@ -98,21 +120,36 @@ isovm.exe run --headless --config vms\default\vm.toml --firmware images\fw_jump.
 Set-Content -Path (Join-Path $InstallDir "Run-IsoVM-Headless.bat") -Value $HeadlessBat -Encoding ASCII
 
 if (-not $Portable) {
-    Write-Host "[4/4] Adding $InstallDir to current user PATH (no Admin required)..."
+    Write-Host "[4/4] Configuring User PATH and Desktop shortcut (0 Admin rights)..."
     $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
     if ($UserPath -notlike "*$InstallDir*") {
         $NewPath = if ([string]::IsNullOrWhiteSpace($UserPath)) { $InstallDir } else { "$UserPath;$InstallDir" }
         [Environment]::SetEnvironmentVariable("Path", $NewPath, "User")
-        Write-Host "      Added to User PATH. Re-open terminal to run 'isovm' anywhere."
-    } else {
-        Write-Host "      Already in User PATH."
+        Write-Host "      Added $InstallDir to User PATH."
+    }
+    if (-not $SkipShortcut) {
+        try {
+            $Desktop = [Environment]::GetFolderPath("Desktop")
+            if ($Desktop -and (Test-Path $Desktop)) {
+                $Shell = New-Object -ComObject WScript.Shell
+                $Shortcut = $Shell.CreateShortcut((Join-Path $Desktop "IsoVM Linux.lnk"))
+                $Shortcut.TargetPath = Join-Path $InstallDir "Run-IsoVM.bat"
+                $Shortcut.WorkingDirectory = $InstallDir
+                $Shortcut.Description = "Launch IsoVM (Hypermachine) 64-bit RISC-V Linux VM"
+                $Shortcut.Save()
+                Write-Host "      Created Desktop shortcut: IsoVM Linux.lnk"
+            }
+        } catch {
+            Write-Host "      (Skipped Desktop shortcut: $($_.Exception.Message))" -ForegroundColor DarkGray
+        }
     }
 } else {
-    Write-Host "[4/4] Portable mode enabled — skipped User PATH modification."
+    Write-Host "[4/4] Portable mode enabled — no User PATH or Desktop changes made."
 }
 
 Write-Host ""
-Write-Host "IsoVM installed successfully!" -ForegroundColor Green
-Write-Host "  Run GUI:      $(Join-Path $InstallDir 'Run-IsoVM.bat')"
-Write-Host "  Run Headless: $(Join-Path $InstallDir 'Run-IsoVM-Headless.bat')"
-Write-Host "  Check config: $ExeDest info --ram ${RamMb}M"
+Write-Host "IsoVM installed successfully! (0 Admin rights used)" -ForegroundColor Green
+Write-Host "  GUI Window:     $(Join-Path $InstallDir 'Run-IsoVM.bat')"
+Write-Host "  Serial Console: $(Join-Path $InstallDir 'Run-IsoVM-Headless.bat')"
+Write-Host "  CLI Check:      $ExeDest info --ram ${RamMb}M"
+Write-Host ""

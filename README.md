@@ -1,9 +1,9 @@
-# IsoVM
+# Hypermachine (IsoVM)
 
 **IsoVM** on täysin Windowsista ja isännästä eristetty, siirrettävä (portable) 64-bittinen RISC-V (`RV64GC`) -järjestelmävirtuaalikone Rustilla, joka toimii **100 % user-spacessa ilman järjestelmänvalvojan (Admin) oikeuksia**.
 
 - **0 Admin-oikeutta Windows 10/11:ssä:** Ei ytimen ajureita, ei UAC-kehotteita, ei palveluita, ei ulkoisia DLL-riippuvuuksia (`isovm.exe` on yksi itsenäinen binääri).
-- **Aito RISC-V 64-bit Linux:** Oma `RV64IMAFDC` + `Zicsr`/`Zifencei` CPU + `Sv39` MMU + Softa-TLB + Block Cache + **Cranelift JIT** käynnistää muokkaamattoman OpenSBI:n ja Linux-ytimen.
+- **Aito RISC-V 64-bit Linux:** Oma `RV64IMAFDC` + `Zicsr`/`Zifencei` + `Sstc` CPU + `Sv39` MMU + Softa-TLB + Block Cache + **Cranelift JIT** käynnistää muokkaamattoman OpenSBI:n ja Alpine Linux -ytimen.
 - **Täysi laitteistotuki:** Boot ROM, dynaaminen FDT, CLINT, PLIC, UART 16550 sekä VirtIO-MMIO v2 (`virtio-blk`, `virtio-net`, `virtio-gpu` 2D, `virtio-input` näppäimistö & absoluuttihiiri, `virtio-rng`).
 - **Eristetty tallennus & Live-snapshotit:** Sparse Copy-on-Write `.isodisk` (64 KiB blokit, delta-ketjutus) + pure-Rust Zstd -pakatut nollasivut ohittavat `.isosnap` live-snapshotit.
 - **User-Mode NAT-verkko + palomuuri:** `smoltcp`-pohjainen NAT/DHCP/DNS ilman admin-ajureita, lennossa toimiva air-gap on/off -kytkin sekä oletuksena `localhost`- ja LAN-yhteydet estävä egress-palomuuri.
@@ -12,24 +12,22 @@
 
 ---
 
-## Helppo asennus mille tahansa koneelle (0 Admin-oikeutta)
+## Helppo 1 komennon asennus mille tahansa koneelle (0 Admin-oikeutta, ei Rustia)
 
-### Windows 10/11 (PowerShell, ei järjestelmänvalvojaoikeuksia)
+### Windows 10/11 (PowerShell — ei järjestelmänvalvojaoikeuksia)
+Avaa tavallinen PowerShell ja suorita:
 ```powershell
-# Asennus käyttäjän omaan kansioon (%LOCALAPPDATA%\IsoVM):
-powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
-
-# Tai 100 % siirrettävä USB-tikkuasennus (ei koske PATH:iin):
-powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -InstallDir "E:\IsoVM" -Portable
+irm https://raw.githubusercontent.com/reprepo/Hypermachine/main/scripts/install.ps1 | iex
 ```
-Asennuksen jälkeen voit käynnistää virtuaalikoneen suoraan tuplaklikkaamalla `Run-IsoVM.bat` (graafinen ikkuna) tai `Run-IsoVM-Headless.bat` (sarjakonsoli).
+Skripti lataa valmiin `isovm.exe`:n, OpenSBI-firmwaren ja Alpine RISC-V Linux -ytimen kansioon `%LOCALAPPDATA%\IsoVM`, luo 16 GiB sparse CoW -levyn, lisää `isovm`:n käyttäjän omaan PATH:iin ja luo työpöydälle **IsoVM Linux** -pikakuvakkeen!
+
+> **100 % siirrettävä USB-tikkuasennus:** Lataa valmis `isovm-windows-x86_64.zip` suoraan [Releases-sivulta](https://github.com/reprepo/Hypermachine/releases/latest), pura USB-tikulle ja tuplaklikkaa `Run-IsoVM.bat` (graafinen ikkuna) tai `Run-IsoVM-Headless.bat` (sarjakonsoli).
 
 ### Linux (ei `sudo`-oikeuksia)
 ```bash
-chmod +x scripts/install.sh scripts/fetch-images.sh
-./scripts/install.sh
+curl -fsSL https://raw.githubusercontent.com/reprepo/Hypermachine/main/scripts/install.sh | bash
 ```
-Skripti kääntää julkaisuversion, hakee OpenSBI-firmwaren + Alpine RISC-V Linux -ytimen + `initramfs`:n, luo `vms/default/vm.toml`-profiilin ja linkittää `~/.local/bin/isovm`:n.
+Skripti asentaa valmiin `isovm`-binäärin ja Linux-kuvat kansioon `~/.local/share/isovm`, linkittää `~/.local/bin/isovm`:n ja luo käynnistysskriptin `~/.local/share/isovm/run-isovm.sh`.
 
 ---
 
@@ -42,7 +40,7 @@ isovm info --ram 1G
 # Luo uusi portable VM-profiili ja 16 GiB sparse CoW -levy
 isovm init vms/default --ram 512M
 
-# Käynnistä Linux sarjakonsoliin (headless, JIT päällä)
+# Käynnistä Linux sarjakonsoliin (headless, Cranelift JIT päällä)
 isovm run --headless --ram 256M --cpu-mode jit \
   --firmware images/fw_jump.bin \
   --kernel images/linux-rv64-Image \
@@ -71,7 +69,7 @@ isovm snapshot inspect vms/default/snapshots/live.isosnap
 ## Kääntäminen lähdekoodista & Windows-ristiinkäännös
 
 ```bash
-# Testaa koko workspace
+# Testaa koko workspace (69 testiä, 8 cratea)
 cargo test --workspace
 
 # Ristiinkäännä itsenäinen Windows isovm.exe Linuxista
