@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Hypermachine (IsoVM) — RV64GC WebAssembly VM</title>
+<title>Hypermachine (IsoVM) — Multi-OS Web VM (Alpine / Ubuntu / Windows)</title>
 <style>
   :root {
     --bg: #0a0e17;
@@ -696,6 +696,177 @@
     clip: rect(0, 0, 0, 0);
     white-space: nowrap;
   }
+
+  .hidden {
+    display: none !important;
+  }
+
+  /* Multi-OS Switcher */
+  .os-switcher {
+    display: inline-flex;
+    align-items: center;
+    background: var(--bg);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius);
+    padding: 3px;
+    gap: 3px;
+  }
+
+  .os-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-muted);
+    padding: 4px 10px;
+    border-radius: 5px;
+    font-family: var(--font-ui);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background 0.14s, color 0.14s, border-color 0.14s;
+  }
+
+  .os-tab:hover {
+    color: var(--text);
+    background: var(--bg-elev);
+  }
+
+  .os-tab .os-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--text-dim);
+    flex-shrink: 0;
+  }
+
+  .os-tab[data-os="alpine"].active {
+    background: rgba(56, 189, 248, 0.16);
+    border-color: rgba(56, 189, 248, 0.45);
+    color: #7dd3fc;
+  }
+  .os-tab[data-os="ubuntu"].active {
+    background: rgba(249, 115, 22, 0.18);
+    border-color: rgba(249, 115, 22, 0.5);
+    color: #fdba74;
+  }
+  .os-tab[data-os="windows"].active {
+    background: rgba(14, 165, 233, 0.22);
+    border-color: rgba(56, 189, 248, 0.55);
+    color: #bae6fd;
+  }
+  .os-tab.is-running .os-dot {
+    background: var(--green);
+    box-shadow: 0 0 6px var(--green);
+  }
+
+  /* x86_64 OS Settings Drawer */
+  .caps-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 10px;
+  }
+
+  .cap-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--bg-panel);
+    color: var(--text-muted);
+  }
+  .cap-pill.ok {
+    color: #86efac;
+    border-color: rgba(34, 197, 94, 0.35);
+    background: var(--green-bg);
+  }
+  .cap-pill.warn {
+    color: #fcd34d;
+    border-color: rgba(245, 158, 11, 0.35);
+    background: var(--amber-bg);
+  }
+  .cap-pill.err {
+    color: #fca5a5;
+    border-color: rgba(239, 68, 68, 0.35);
+    background: var(--red-bg);
+  }
+
+  .x86-banner {
+    padding: 9px 12px;
+    margin-bottom: 10px;
+    border-radius: var(--radius-sm);
+    border: 1px solid rgba(245, 158, 11, 0.4);
+    background: rgba(245, 158, 11, 0.1);
+    color: #fde68a;
+    font-size: 12px;
+    line-height: 1.45;
+  }
+  .x86-banner code {
+    font-family: var(--font-mono);
+    background: rgba(0, 0, 0, 0.35);
+    padding: 1px 5px;
+    border-radius: 3px;
+    color: #fff;
+  }
+
+  .x86-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
+    gap: 10px;
+  }
+
+  .field-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .text-input {
+    flex: 1 1 160px;
+    min-width: 0;
+    padding: 5px 8px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--bg-term);
+    color: var(--text);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    outline: none;
+  }
+  .text-input:focus { border-color: var(--accent); }
+
+  .hw-mini-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 7px;
+  }
+
+  .hw-field {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .hw-field label {
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .gpu-overlay-actions {
+    margin-top: 12px;
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    justify-content: center;
+    pointer-events: auto;
+  }
 </style>
 </head>
 <body>
@@ -712,14 +883,26 @@
       </div>
       <div>
         <div class="brand-title">Hypermachine (IsoVM)</div>
-        <div class="brand-sub">RV64GC WebAssembly VM · 100 % offline</div>
+        <div id="brand-sub" class="brand-sub">RV64GC WebAssembly VM · 100 % offline</div>
       </div>
     </div>
 
-    <div class="header-center">
+    <div class="header-center" style="flex-wrap:wrap;">
+      <div id="os-switcher" class="os-switcher" role="tablist" aria-label="Käyttöjärjestelmän valinta">
+        <button id="os-tab-alpine" class="os-tab active" data-os="alpine" type="button" title="Alpine Linux (RV64GC WebAssembly, toimii myös 100 % offline)">
+          <span class="os-dot"></span>Alpine (Wasm)
+        </button>
+        <button id="os-tab-ubuntu" class="os-tab" data-os="ubuntu" type="button" title="Ubuntu x86_64 (QEMU + Internet NAT)">
+          <span class="os-dot"></span>Ubuntu
+        </button>
+        <button id="os-tab-windows" class="os-tab" data-os="windows" type="button" title="Windows 11 / 10 / ReactOS x86_64 (QEMU + Internet NAT)">
+          <span class="os-dot"></span>Windows
+        </button>
+      </div>
+
       <div class="seg" role="tablist" aria-label="Näkymätila">
-        <button id="view-split" class="active" type="button">Jaettu (Konsoli + 2D)</button>
-        <button id="view-console" type="button">Sarjakonsoli</button>
+        <button id="view-split" class="active" type="button">Jaettu</button>
+        <button id="view-console" type="button">Konsoli</button>
         <button id="view-gpu" type="button">2D-näyttö</button>
       </div>
     </div>
@@ -727,7 +910,7 @@
     <div class="header-right">
       <span id="api-badge" class="badge" title="Tallennustila">Offline-tiedosto</span>
       <span id="status-badge" class="badge booting"><span class="dot"></span><span id="status-text">Alustetaan</span></span>
-      <button id="btn-drawer" class="btn btn-sm" type="button">Kuvat &amp; Asetukset</button>
+      <button id="btn-drawer" class="btn btn-sm" type="button">OS &amp; Asetukset</button>
     </div>
   </header>
 
@@ -737,9 +920,11 @@
       <button id="btn-boot" class="btn btn-primary" type="button">Käynnistä VM</button>
       <button id="btn-pause" class="btn" type="button" disabled>Tauko</button>
       <button id="btn-reset" class="btn btn-warn" type="button" disabled>Reset <span class="kbd">F8</span></button>
+      <button id="btn-stop-x86" class="btn btn-danger hidden" type="button" disabled title="Sammuta x86_64 virtuaalikone">Sammuta</button>
     </div>
 
-    <div class="tb-group">
+    <!-- Alpine RV64 Wasm HW group -->
+    <div id="tb-wasm-hw" class="tb-group">
       <span class="tb-label">RAM</span>
       <select id="sel-ram" class="ctrl-select" aria-label="Vieraan RAM-muisti">
         <option value="128">128 MiB</option>
@@ -751,6 +936,33 @@
         <option value="1" selected>BlockCache</option>
         <option value="0">Interpreter</option>
       </select>
+    </div>
+
+    <!-- Ubuntu / Windows x86_64 QEMU HW group -->
+    <div id="tb-x86-hw" class="tb-group hidden">
+      <select id="sel-win-preset" class="ctrl-select hidden" aria-label="Windows-profiili" title="Valitse Windows-versioprofiili">
+        <option value="win11">Windows 11 (UEFI + TPM 2.0)</option>
+        <option value="win10">Windows 10 (UEFI)</option>
+        <option value="legacy">Legacy / ReactOS (BIOS)</option>
+      </select>
+      <span class="tb-label">RAM</span>
+      <select id="sel-x86-ram" class="ctrl-select" aria-label="x86_64 RAM-muisti">
+        <option value="1024">1 GiB</option>
+        <option value="2048" selected>2 GiB</option>
+        <option value="4096">4 GiB</option>
+        <option value="6144">6 GiB</option>
+        <option value="8192">8 GiB</option>
+        <option value="16384">16 GiB</option>
+      </select>
+      <span class="tb-label">vCPU</span>
+      <select id="sel-x86-cpus" class="ctrl-select" aria-label="x86_64 prosessoriytimet">
+        <option value="1">1</option>
+        <option value="2" selected>2</option>
+        <option value="4">4</option>
+        <option value="6">6</option>
+        <option value="8">8</option>
+      </select>
+      <button id="btn-cad" class="btn" type="button" disabled title="Lähetä Ctrl+Alt+Del vieraalle">Ctrl+Alt+Del</button>
     </div>
 
     <div class="tb-group">
@@ -766,60 +978,188 @@
       <input id="file-snap-up" type="file" accept=".isosnap" class="sr-only">
     </div>
 
-    <div class="tb-group">
+    <div id="tb-wasm-disk" class="tb-group">
       <span class="tb-label">Levy</span>
       <button id="btn-disk-save" class="btn" type="button" disabled>Tallenna levy</button>
       <button id="btn-disk-export" class="btn" type="button" disabled>Vie .isodisk</button>
       <button id="btn-disk-import" class="btn" type="button">Tuo .isodisk</button>
       <input id="file-disk-up" type="file" accept=".isodisk" class="sr-only">
     </div>
+
+    <div id="tb-x86-media" class="tb-group hidden">
+      <button id="btn-open-x86-media" class="btn" type="button">ISO &amp; Levyasetukset</button>
+    </div>
   </div>
 
-  <!-- Collapsible Custom Images Drawer -->
-  <section id="images-drawer" class="drawer" aria-label="Omat kuvat ja käynnistysasetukset">
+  <!-- Collapsible OS Settings & Images Drawer -->
+  <section id="images-drawer" class="drawer" aria-label="Käyttöjärjestelmän kuvat ja asetukset">
     <div class="drawer-head">
       <div>
-        <div class="drawer-title">Järjestelmäkuvat (OpenSBI, Linux-ydin, Initramfs, WebAssembly)</div>
+        <div id="drawer-title" class="drawer-title">Järjestelmäkuvat (OpenSBI, Linux-ydin, Initramfs, WebAssembly)</div>
         <div id="drawer-note" class="drawer-note">Upotetut kuvat käynnistyvät automaattisesti. Voit myös korvata minkä tahansa kuvan paikallisella tiedostolla.</div>
       </div>
       <button id="btn-drawer-close" class="btn btn-sm" type="button">Sulje</button>
     </div>
-    <div class="drawer-grid">
-      <div class="img-card">
-        <div class="img-card-top">
-          <span class="img-card-name">Wasm-moottori (.wasm)</span>
-          <span id="img-st-wasm" class="img-status">Tarkistetaan...</span>
+
+    <!-- Panel A: Alpine RV64 Wasm images -->
+    <div id="drawer-wasm-panel">
+      <div class="drawer-grid">
+        <div class="img-card">
+          <div class="img-card-top">
+            <span class="img-card-name">Wasm-moottori (.wasm)</span>
+            <span id="img-st-wasm" class="img-status">Tarkistetaan...</span>
+          </div>
+          <input id="pick-wasm" type="file" accept=".wasm,.gz">
         </div>
-        <input id="pick-wasm" type="file" accept=".wasm,.gz">
+        <div class="img-card">
+          <div class="img-card-top">
+            <span class="img-card-name">Firmware (OpenSBI)</span>
+            <span id="img-st-fw" class="img-status">Tarkistetaan...</span>
+          </div>
+          <input id="pick-fw" type="file" accept=".bin,.elf,.gz,*">
+        </div>
+        <div class="img-card">
+          <div class="img-card-top">
+            <span class="img-card-name">Linux-ydin (Image)</span>
+            <span id="img-st-kernel" class="img-status">Tarkistetaan...</span>
+          </div>
+          <input id="pick-kernel" type="file" accept=".bin,.gz,*">
+        </div>
+        <div class="img-card">
+          <div class="img-card-top">
+            <span class="img-card-name">Initramfs (.cpio.gz)</span>
+            <span id="img-st-initrd" class="img-status">Tarkistetaan...</span>
+          </div>
+          <input id="pick-initrd" type="file" accept=".gz,.cpio,.img,*">
+        </div>
       </div>
-      <div class="img-card">
-        <div class="img-card-top">
-          <span class="img-card-name">Firmware (OpenSBI)</span>
-          <span id="img-st-fw" class="img-status">Tarkistetaan...</span>
+      <div class="drawer-actions">
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <button id="btn-boot-custom" class="btn btn-primary" type="button">Käynnistä valituilla kuvilla</button>
+          <button id="btn-clear-saved-disk" class="btn btn-danger btn-sm" type="button">Nollaa tallennettu levy (tuore 16 GiB)</button>
         </div>
-        <input id="pick-fw" type="file" accept=".bin,.elf,.gz,*">
-      </div>
-      <div class="img-card">
-        <div class="img-card-top">
-          <span class="img-card-name">Linux-ydin (Image)</span>
-          <span id="img-st-kernel" class="img-status">Tarkistetaan...</span>
-        </div>
-        <input id="pick-kernel" type="file" accept=".bin,.gz,*">
-      </div>
-      <div class="img-card">
-        <div class="img-card-top">
-          <span class="img-card-name">Initramfs (.cpio.gz)</span>
-          <span id="img-st-initrd" class="img-status">Tarkistetaan...</span>
-        </div>
-        <input id="pick-initrd" type="file" accept=".gz,.cpio,.img,*">
+        <span class="drawer-note">VirtIO-GPU: 800×600 · VirtIO-Blk: 16 GiB sparse .isodisk · VirtIO-RNG: selaimen CSPRNG</span>
       </div>
     </div>
-    <div class="drawer-actions">
-      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-        <button id="btn-boot-custom" class="btn btn-primary" type="button">Käynnistä valituilla kuvilla</button>
-        <button id="btn-clear-saved-disk" class="btn btn-danger btn-sm" type="button">Nollaa tallennettu levy (tuore 16 GiB)</button>
+
+    <!-- Panel B: Ubuntu & Windows x86_64 QEMU profile settings -->
+    <div id="drawer-x86-panel" class="hidden">
+      <div id="x86-banner" class="x86-banner hidden"></div>
+      <div id="x86-caps-row" class="caps-row"></div>
+
+      <div class="x86-grid">
+        <div class="img-card">
+          <div class="img-card-top">
+            <span class="img-card-name" id="x86-iso-card-title">Asennusmedia (.iso)</span>
+            <span id="x86-iso-status" class="img-status">Ei valittu</span>
+          </div>
+          <div class="field-row">
+            <input id="x86-iso-path" class="text-input" type="text" placeholder="Polku ISO-tiedostoon (esim. ~/Downloads/ubuntu.iso tai Win11.iso)">
+            <button id="btn-x86-eject-iso" class="btn btn-sm" type="button" title="Poista ISO">Poista</button>
+          </div>
+          <div class="field-row">
+            <select id="x86-iso-scan" class="ctrl-select" style="flex:1 1 150px;min-width:0;">
+              <option value="">— Valitse koneelta löytynyt ISO —</option>
+            </select>
+            <button id="btn-x86-rescan" class="btn btn-sm" type="button">Skannaa</button>
+            <button id="btn-x86-upload-iso" class="btn btn-sm" type="button">Lataa tiedosto...</button>
+            <input id="file-x86-iso" type="file" accept=".iso" class="sr-only">
+          </div>
+          <div id="x86-iso-hint" class="drawer-note" style="font-size:11px;"></div>
+        </div>
+
+        <div id="x86-drv-card" class="img-card hidden">
+          <div class="img-card-top">
+            <span class="img-card-name">Ajuri-ISO (valinnainen, esim. virtio-win.iso)</span>
+            <span id="x86-drv-status" class="img-status">Ei valittu</span>
+          </div>
+          <div class="field-row">
+            <input id="x86-drv-path" class="text-input" type="text" placeholder="Valinnainen virtio-win.iso (nopeammat levy- ja verkkoajurit)">
+            <button id="btn-x86-eject-drv" class="btn btn-sm" type="button">Poista</button>
+          </div>
+          <div class="field-row">
+            <select id="x86-drv-scan" class="ctrl-select" style="flex:1 1 150px;min-width:0;">
+              <option value="">— Valitse ajuri-ISO —</option>
+            </select>
+            <button id="btn-x86-upload-drv" class="btn btn-sm" type="button">Lataa tiedosto...</button>
+            <input id="file-x86-drv" type="file" accept=".iso" class="sr-only">
+          </div>
+          <div class="drawer-note" style="font-size:11px;">Windows 10/11 toimii suoraan SATA + e1000e -ajureilla ilman erillistä ajuri-ISOa.</div>
+        </div>
+
+        <div class="img-card">
+          <div class="img-card-top">
+            <span class="img-card-name">Laitteisto, Internet &amp; Käynnistys</span>
+            <span id="x86-net-pill" class="img-status ok">Internet (NAT) päällä</span>
+          </div>
+          <div class="hw-mini-grid">
+            <div class="hw-field">
+              <label for="x86-firmware">Firmware</label>
+              <select id="x86-firmware" class="ctrl-select">
+                <option value="uefi">UEFI (OVMF)</option>
+                <option value="bios">Legacy BIOS (SeaBIOS)</option>
+              </select>
+            </div>
+            <div class="hw-field">
+              <label for="x86-boot-order">Käynnistysjärjestys</label>
+              <select id="x86-boot-order" class="ctrl-select">
+                <option value="auto">Auto (ISO → Levy)</option>
+                <option value="disk">Levy ensin</option>
+                <option value="cd">ISO ensin</option>
+              </select>
+            </div>
+            <div class="hw-field">
+              <label for="x86-disk-bus">Levyväylä</label>
+              <select id="x86-disk-bus" class="ctrl-select">
+                <option value="virtio">VirtIO (nopein Linuxille)</option>
+                <option value="sata">SATA / AHCI (Windows 10/11)</option>
+                <option value="ide">IDE (Legacy / ReactOS)</option>
+              </select>
+            </div>
+            <div class="hw-field">
+              <label for="x86-nic-model">Verkkokortti (Internet)</label>
+              <select id="x86-nic-model" class="ctrl-select">
+                <option value="virtio">VirtIO Net (Linux)</option>
+                <option value="e1000e">Intel e1000e (Windows)</option>
+              </select>
+            </div>
+          </div>
+          <div class="field-row" style="margin-top:4px;gap:14px;">
+            <label class="chk-label"><input id="x86-net-chk" type="checkbox" checked> Internet-yhteys päällä (User-mode NAT)</label>
+            <label class="chk-label"><input id="x86-tpm-chk" type="checkbox"> TPM 2.0 (swtpm, Windows 11)</label>
+          </div>
+        </div>
+
+        <div class="img-card">
+          <div class="img-card-top">
+            <span class="img-card-name">Virtuaalilevy (profiilikohtainen)</span>
+            <span id="x86-disk-status" class="img-status">Luodaan käynnistyksessä</span>
+          </div>
+          <div class="field-row">
+            <input id="x86-disk-path" class="text-input" type="text" readonly>
+          </div>
+          <div class="field-row">
+            <span class="tb-label">Koko (GiB)</span>
+            <select id="x86-disk-gb" class="ctrl-select">
+              <option value="20">20 GiB</option>
+              <option value="32">32 GiB</option>
+              <option value="40">40 GiB</option>
+              <option value="64">64 GiB</option>
+              <option value="128">128 GiB</option>
+            </select>
+            <button id="btn-x86-reset-disk" class="btn btn-danger btn-sm" type="button">Nollaa profiilin levy</button>
+          </div>
+          <div class="drawer-note" style="font-size:11px;">QCOW2-levy kasvaa dynaamisesti käytön mukaan ja tukee live-snapshoteja (F5 / F6).</div>
+        </div>
       </div>
-      <span class="drawer-note">VirtIO-GPU: 800×600 · VirtIO-Blk: 16 GiB sparse .isodisk · VirtIO-RNG: selaimen CSPRNG</span>
+
+      <div class="drawer-actions">
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <button id="btn-x86-save-boot" class="btn btn-primary" type="button">Tallenna &amp; Käynnistä</button>
+          <button id="btn-x86-save-only" class="btn" type="button">Tallenna asetukset</button>
+        </div>
+        <span class="drawer-note">Vaihda käyttöjärjestelmää yläpalkista milloin tahansa — jokaisella OS:llä on oma erillinen levynsä.</span>
+      </div>
     </div>
   </section>
 
@@ -857,10 +1197,10 @@
     </section>
 
     <!-- 2D GPU Display Pane -->
-    <section id="pane-gpu" class="pane" aria-label="VirtIO-GPU 2D-näyttö">
+    <section id="pane-gpu" class="pane" aria-label="2D-näyttö">
       <div class="pane-head">
         <div class="pane-title">
-          2D-näyttö (VirtIO-GPU)
+          <span id="gpu-pane-title">2D-näyttö (VirtIO-GPU)</span>
           <span id="gpu-res-meta" class="pane-meta">800×600</span>
         </div>
         <div class="pane-tools">
@@ -870,8 +1210,12 @@
       <div class="gpu-stage">
         <canvas id="gpu-canvas" width="800" height="600" tabindex="0"></canvas>
         <div id="gpu-overlay" class="gpu-overlay">
-          <h3>VirtIO-GPU 2D-näyttö valmiustilassa</h3>
-          <p>Alpine Linux käynnistyy oletuksena sarjakonsoliin. 2D-näyttö aktivoituu automaattisesti heti kun vierasjärjestelmä piirtää kehyspuskuriin (framebuffer). Klikkaa näyttöä ohjataksesi VirtIO-näppäimistöä ja -hiirtä.</p>
+          <h3 id="gpu-overlay-title">VirtIO-GPU 2D-näyttö valmiustilassa</h3>
+          <p id="gpu-overlay-desc">Alpine Linux käynnistyy oletuksena sarjakonsoliin. 2D-näyttö aktivoituu automaattisesti heti kun vierasjärjestelmä piirtää kehyspuskuriin (framebuffer). Klikkaa näyttöä ohjataksesi VirtIO-näppäimistöä ja -hiirtä.</p>
+          <div id="gpu-overlay-actions" class="gpu-overlay-actions hidden">
+            <button id="btn-overlay-boot" class="btn btn-primary" type="button">Käynnistä</button>
+            <button id="btn-overlay-settings" class="btn" type="button">Valitse ISO &amp; Asetukset</button>
+          </div>
         </div>
       </div>
     </section>
@@ -880,8 +1224,9 @@
   <!-- Bottom Status Bar -->
   <footer class="statusbar">
     <div class="stats-left">
-      <span class="stat-item">Nopeus: <span id="stat-mips" class="stat-val">0.00 MIPS</span></span>
-      <span class="stat-item">Käskyt: <span id="stat-insns" class="stat-val">0</span></span>
+      <span class="stat-item">OS: <span id="stat-os" class="stat-val">Alpine (RV64)</span></span>
+      <span class="stat-item"><span id="stat-speed-label">Nopeus:</span> <span id="stat-mips" class="stat-val">0.00 MIPS</span></span>
+      <span class="stat-item"><span id="stat-insns-label">Käskyt:</span> <span id="stat-insns" class="stat-val">0</span></span>
       <span class="stat-item">Levy: <span id="stat-disk" class="stat-val">0 blokkia (0.0 MiB)</span></span>
       <span class="stat-item">RAM: <span id="stat-ram" class="stat-val">256 MiB</span></span>
       <span class="stat-item">Verkko: <span id="stat-net" class="stat-val">Air-gap</span></span>
@@ -957,13 +1302,20 @@
   const $ = (id) => document.getElementById(id);
 
   const dom = {
+    brandSub: $('brand-sub'),
+    osTabAlpine: $('os-tab-alpine'),
+    osTabUbuntu: $('os-tab-ubuntu'),
+    osTabWindows: $('os-tab-windows'),
     apiBadge: $('api-badge'),
     statusBadge: $('status-badge'),
     statusText: $('status-text'),
     btnDrawer: $('btn-drawer'),
     btnDrawerClose: $('btn-drawer-close'),
     drawer: $('images-drawer'),
+    drawerTitle: $('drawer-title'),
     drawerNote: $('drawer-note'),
+    drawerWasmPanel: $('drawer-wasm-panel'),
+    drawerX86Panel: $('drawer-x86-panel'),
     progressWrap: $('progress-wrap'),
     progressText: $('progress-text'),
     workspace: $('workspace'),
@@ -975,8 +1327,15 @@
     btnBoot: $('btn-boot'),
     btnPause: $('btn-pause'),
     btnReset: $('btn-reset'),
+    btnStopX86: $('btn-stop-x86'),
+    tbWasmHw: $('tb-wasm-hw'),
+    tbX86Hw: $('tb-x86-hw'),
     selRam: $('sel-ram'),
     selCpu: $('sel-cpu'),
+    selWinPreset: $('sel-win-preset'),
+    selX86Ram: $('sel-x86-ram'),
+    selX86Cpus: $('sel-x86-cpus'),
+    btnCad: $('btn-cad'),
     btnNet: $('btn-net'),
 
     btnSnapSave: $('btn-snap-save'),
@@ -985,11 +1344,46 @@
     btnSnapUp: $('btn-snap-up'),
     fileSnapUp: $('file-snap-up'),
 
+    tbWasmDisk: $('tb-wasm-disk'),
+    tbX86Media: $('tb-x86-media'),
+    btnOpenX86Media: $('btn-open-x86-media'),
     btnDiskSave: $('btn-disk-save'),
     btnDiskExport: $('btn-disk-export'),
     btnDiskImport: $('btn-disk-import'),
     fileDiskUp: $('file-disk-up'),
     btnClearSavedDisk: $('btn-clear-saved-disk'),
+
+    x86Banner: $('x86-banner'),
+    x86CapsRow: $('x86-caps-row'),
+    x86IsoCardTitle: $('x86-iso-card-title'),
+    x86IsoStatus: $('x86-iso-status'),
+    x86IsoPath: $('x86-iso-path'),
+    btnX86EjectIso: $('btn-x86-eject-iso'),
+    x86IsoScan: $('x86-iso-scan'),
+    btnX86Rescan: $('btn-x86-rescan'),
+    btnX86UploadIso: $('btn-x86-upload-iso'),
+    fileX86Iso: $('file-x86-iso'),
+    x86IsoHint: $('x86-iso-hint'),
+    x86DrvCard: $('x86-drv-card'),
+    x86DrvStatus: $('x86-drv-status'),
+    x86DrvPath: $('x86-drv-path'),
+    btnX86EjectDrv: $('btn-x86-eject-drv'),
+    x86DrvScan: $('x86-drv-scan'),
+    btnX86UploadDrv: $('btn-x86-upload-drv'),
+    fileX86Drv: $('file-x86-drv'),
+    x86NetPill: $('x86-net-pill'),
+    x86Firmware: $('x86-firmware'),
+    x86BootOrder: $('x86-boot-order'),
+    x86DiskBus: $('x86-disk-bus'),
+    x86NicModel: $('x86-nic-model'),
+    x86NetChk: $('x86-net-chk'),
+    x86TpmChk: $('x86-tpm-chk'),
+    x86DiskStatus: $('x86-disk-status'),
+    x86DiskPath: $('x86-disk-path'),
+    x86DiskGb: $('x86-disk-gb'),
+    btnX86ResetDisk: $('btn-x86-reset-disk'),
+    btnX86SaveBoot: $('btn-x86-save-boot'),
+    btnX86SaveOnly: $('btn-x86-save-only'),
 
     imgStWasm: $('img-st-wasm'),
     imgStFw: $('img-st-fw'),
@@ -1011,11 +1405,20 @@
     btnTermClear: $('btn-term-clear'),
     chkAutoscroll: $('chk-autoscroll'),
 
+    gpuPaneTitle: $('gpu-pane-title'),
     gpuCanvas: $('gpu-canvas'),
     gpuOverlay: $('gpu-overlay'),
+    gpuOverlayTitle: $('gpu-overlay-title'),
+    gpuOverlayDesc: $('gpu-overlay-desc'),
+    gpuOverlayActions: $('gpu-overlay-actions'),
+    btnOverlayBoot: $('btn-overlay-boot'),
+    btnOverlaySettings: $('btn-overlay-settings'),
     gpuResMeta: $('gpu-res-meta'),
     gpuFocusPill: $('gpu-focus-pill'),
 
+    statOs: $('stat-os'),
+    statSpeedLabel: $('stat-speed-label'),
+    statInsnsLabel: $('stat-insns-label'),
     statMips: $('stat-mips'),
     statInsns: $('stat-insns'),
     statDisk: $('stat-disk'),
@@ -1227,6 +1630,92 @@
   })();
 
   let pythonApiAvailable = false;
+  let activeOsId = 'alpine'; // 'alpine' | 'ubuntu' | 'windows'
+  let x86Caps = {
+    available: false,
+    qemu_x86_64: null,
+    qemu_img: null,
+    swtpm: null,
+    ovmf_code: null,
+    ovmf_vars: null,
+    kvm_available: false,
+    recommended_accel: 'tcg'
+  };
+  let x86State = {
+    running: false,
+    profile_id: null,
+    paused: false,
+    net_enabled: true,
+    vnc_ready: false,
+    accel: null,
+    uptime_sec: 0,
+    disk_bytes: 0,
+    last_error: ''
+  };
+  let scannedMedia = [];
+
+  const WINDOWS_PRESETS = {
+    win11: { ram_mb: 4096, cpus: 4, disk_gb: 64, firmware: 'uefi', disk_bus: 'sata', nic_model: 'e1000e', tpm_enabled: true },
+    win10: { ram_mb: 2048, cpus: 2, disk_gb: 40, firmware: 'uefi', disk_bus: 'sata', nic_model: 'e1000e', tpm_enabled: false },
+    legacy: { ram_mb: 1024, cpus: 2, disk_gb: 20, firmware: 'bios', disk_bus: 'ide', nic_model: 'e1000e', tpm_enabled: false }
+  };
+
+  let osProfiles = {
+    alpine: {
+      id: 'alpine', name: 'Alpine Linux (RV64)', engine: 'wasm-rv64', guest_os: 'linux',
+      preset: 'alpine-rv64', ram_mb: 256, cpus: 1, disk_gb: 16, net_enabled: false
+    },
+    ubuntu: {
+      id: 'ubuntu', name: 'Ubuntu (x86_64)', engine: 'qemu-x86_64', guest_os: 'linux',
+      preset: 'ubuntu', ram_mb: 2048, cpus: 2, disk_gb: 32, disk_path: '', iso_path: '',
+      drivers_iso_path: '', firmware: 'uefi', disk_bus: 'virtio', nic_model: 'virtio',
+      tpm_enabled: false, net_enabled: true, accel: 'auto', boot_order: 'auto',
+      disk_exists: false, disk_bytes: 0
+    },
+    windows: {
+      id: 'windows', name: 'Windows (x86_64)', engine: 'qemu-x86_64', guest_os: 'windows',
+      preset: 'win11', ram_mb: 4096, cpus: 4, disk_gb: 64, disk_path: '', iso_path: '',
+      drivers_iso_path: '', firmware: 'uefi', disk_bus: 'sata', nic_model: 'e1000e',
+      tpm_enabled: true, net_enabled: true, accel: 'auto', boot_order: 'auto',
+      disk_exists: false, disk_bytes: 0
+    }
+  };
+
+  function isX86Mode() {
+    return activeOsId === 'ubuntu' || activeOsId === 'windows';
+  }
+
+  function currentProfile() {
+    return osProfiles[activeOsId] || osProfiles.alpine;
+  }
+
+  async function apiGetJson(path) {
+    if (!pythonApiAvailable) return null;
+    try {
+      const res = await fetch(path, { method: 'GET', cache: 'no-store' });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) return data || { ok: false, error: `HTTP ${res.status}` };
+      return data;
+    } catch (err) {
+      return { ok: false, error: String(err) };
+    }
+  }
+
+  async function apiPostJson(path, body = {}) {
+    if (!pythonApiAvailable) return { ok: false, error: 'Paikallinen isovm.py-palvelin ei ole käynnissä.' };
+    try {
+      const res = await fetch(path, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok) return data || { ok: false, error: `HTTP ${res.status}` };
+      return data;
+    } catch (err) {
+      return { ok: false, error: String(err) };
+    }
+  }
 
   async function probePythonApi() {
     if (location.protocol !== 'http:' && location.protocol !== 'https:') {
@@ -1244,8 +1733,18 @@
       });
       if (timer) clearTimeout(timer);
       if (res.ok) {
+        const info = await res.json().catch(() => null);
         pythonApiAvailable = true;
-        dom.apiBadge.textContent = 'Paikallinen palvelin';
+        if (info && info.x86_caps) x86Caps = info.x86_caps;
+        if (info && info.profiles) {
+          for (const k of Object.keys(info.profiles)) {
+            osProfiles[k] = Object.assign({}, osProfiles[k] || {}, info.profiles[k]);
+          }
+        }
+        if (info && info.active_x86) x86State = info.active_x86;
+        dom.apiBadge.textContent = x86Caps.available
+          ? `Palvelin · QEMU (${(x86Caps.recommended_accel || 'tcg').toUpperCase()})`
+          : 'Paikallinen palvelin';
         dom.apiBadge.className = 'badge running';
         return true;
       }
@@ -1790,7 +2289,14 @@
   }
 
   function sendSerialBytes(bytes) {
-    if (!wasmExports || !vmInitialized || !bytes || bytes.byteLength === 0) return;
+    if (!bytes || bytes.byteLength === 0) return;
+    if (isX86Mode()) {
+      if (x86State.running) {
+        apiPostJson('/api/x86/console', { text: textDecoder.decode(bytes) });
+      }
+      return;
+    }
+    if (!wasmExports || !vmInitialized) return;
     withWasmBytes(bytes, (ptr, len) => {
       wasmExports.isovm_serial_write(ptr, len);
     });
@@ -1812,11 +2318,462 @@
   }
 
   /* =========================================================================
-   * 6. Framebuffer (VirtIO-GPU) Rendering
+   * 6. Framebuffer (VirtIO-GPU) & Built-in RFB 3.8 VNC Client (x86_64 QEMU)
    * ========================================================================= */
   const gpuCtx = dom.gpuCanvas.getContext('2d', { alpha: false });
 
+  // DOM KeyboardEvent -> X11 keysym for RFB KeyEvent
+  const KEY_TO_X11_KEYSYM = {
+    Backspace: 0xff08, Tab: 0xff09, Enter: 0xff0d, Escape: 0xff1b,
+    Insert: 0xff63, Delete: 0xffff, Home: 0xff50, End: 0xff57,
+    PageUp: 0xff55, PageDown: 0xff56,
+    ArrowLeft: 0xff51, ArrowUp: 0xff52, ArrowRight: 0xff53, ArrowDown: 0xff54,
+    F1: 0xffbe, F2: 0xffbf, F3: 0xffc0, F4: 0xffc1, F5: 0xffc2, F6: 0xffc3,
+    F7: 0xffc4, F8: 0xffc5, F9: 0xffc6, F10: 0xffc7, F11: 0xffc8, F12: 0xffc9,
+    Shift: 0xffe1, Control: 0xffe3, Alt: 0xffe9, Meta: 0xffeb, OS: 0xffeb,
+    AltGraph: 0xfe03, CapsLock: 0xffe5, NumLock: 0xff7f, ScrollLock: 0xff14,
+    PrintScreen: 0xff61, Pause: 0xff13, ContextMenu: 0xff67
+  };
+
+  function domEventToX11Keysym(e) {
+    if (e.code === 'ShiftRight') return 0xffe2;
+    if (e.code === 'ControlRight') return 0xffe4;
+    if (e.code === 'AltRight') return e.key === 'AltGraph' ? 0xfe03 : 0xffea;
+    if (e.code === 'MetaRight' || e.code === 'OSRight') return 0xffec;
+    if (e.code === 'NumpadEnter') return 0xff8d;
+    if (Object.prototype.hasOwnProperty.call(KEY_TO_X11_KEYSYM, e.key)) {
+      return KEY_TO_X11_KEYSYM[e.key];
+    }
+    if (e.key && e.key.length === 1) {
+      const cp = e.key.codePointAt(0);
+      if (cp >= 0x20 && cp <= 0x7e) return cp;
+      if (cp >= 0xa0 && cp <= 0xff) return cp;
+      if (cp > 0xff) return 0x01000000 | cp;
+    }
+    return null;
+  }
+
+  class RfbVncClient {
+    constructor(canvas, ctx, callbacks = {}) {
+      this.canvas = canvas;
+      this.ctx = ctx;
+      this.cb = callbacks;
+      this.ws = null;
+      this.connected = false;
+      this.ready = false;
+      this.fbW = 800;
+      this.fbH = 600;
+      this.desktopName = '';
+      this.frameCount = 0;
+      this.btnMask = 0;
+      this.lastX = 0;
+      this.lastY = 0;
+      this.state = 'idle';
+      this.buf = new Uint8Array(65536);
+      this.bufLen = 0;
+      this.bufPos = 0;
+      this.pendingRects = 0;
+      this.curRect = null;
+      this.needNameLen = 0;
+      this.skipBytes = 0;
+      this.rectImgData = null;
+      this.retryTimer = null;
+      this.shouldReconnect = false;
+    }
+
+    connect() {
+      this.disconnect(false);
+      this.shouldReconnect = true;
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const url = `${proto}//${location.host}/api/x86/vnc`;
+      this.bufLen = 0;
+      this.bufPos = 0;
+      this.state = 'version';
+      this.ready = false;
+      this.connected = false;
+      this.frameCount = 0;
+      this.btnMask = 0;
+
+      const ws = new WebSocket(url);
+      ws.binaryType = 'arraybuffer';
+      this.ws = ws;
+
+      ws.onopen = () => {
+        if (this.ws !== ws) return;
+        this.connected = true;
+      };
+      ws.onmessage = (ev) => {
+        if (this.ws !== ws) return;
+        if (ev.data instanceof ArrayBuffer) {
+          this._append(new Uint8Array(ev.data));
+          this._process();
+        }
+      };
+      ws.onerror = () => {
+        // onclose handles retry
+      };
+      ws.onclose = () => {
+        if (this.ws !== ws) return;
+        this.ws = null;
+        this.connected = false;
+        this.ready = false;
+        if (this.cb.onDisconnect) this.cb.onDisconnect();
+        if (this.shouldReconnect && isX86Mode() && x86State.running) {
+          this.retryTimer = setTimeout(() => {
+            if (this.shouldReconnect && isX86Mode() && x86State.running) {
+              this.connect();
+            }
+          }, 900);
+        }
+      };
+    }
+
+    disconnect(stopReconnect = true) {
+      if (stopReconnect) this.shouldReconnect = false;
+      if (this.retryTimer) {
+        clearTimeout(this.retryTimer);
+        this.retryTimer = null;
+      }
+      const ws = this.ws;
+      this.ws = null;
+      this.connected = false;
+      this.ready = false;
+      this.btnMask = 0;
+      if (ws) {
+        try { ws.close(); } catch (_) {}
+      }
+    }
+
+    _send(u8) {
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        this.ws.send(u8);
+      }
+    }
+
+    _append(chunk) {
+      const avail = this.bufLen - this.bufPos;
+      if (this.bufPos > 0 && (this.buf.length - this.bufLen < chunk.length)) {
+        this.buf.copyWithin(0, this.bufPos, this.bufLen);
+        this.bufLen = avail;
+        this.bufPos = 0;
+      }
+      const needed = this.bufLen + chunk.length;
+      if (needed > this.buf.length) {
+        let cap = this.buf.length * 2;
+        while (cap < needed) cap *= 2;
+        const next = new Uint8Array(cap);
+        next.set(this.buf.subarray(this.bufPos, this.bufLen), 0);
+        this.bufLen -= this.bufPos;
+        this.bufPos = 0;
+        this.buf = next;
+      }
+      this.buf.set(chunk, this.bufLen);
+      this.bufLen += chunk.length;
+    }
+
+    _avail() {
+      return this.bufLen - this.bufPos;
+    }
+
+    _u8() {
+      return this.buf[this.bufPos++];
+    }
+
+    _u16() {
+      const p = this.bufPos;
+      this.bufPos += 2;
+      return (this.buf[p] << 8) | this.buf[p + 1];
+    }
+
+    _u32() {
+      const p = this.bufPos;
+      this.bufPos += 4;
+      return (((this.buf[p] << 24) >>> 0) | (this.buf[p + 1] << 16) | (this.buf[p + 2] << 8) | this.buf[p + 3]) >>> 0;
+    }
+
+    _i32() {
+      return this._u32() | 0;
+    }
+
+    _take(n) {
+      const slice = this.buf.subarray(this.bufPos, this.bufPos + n);
+      this.bufPos += n;
+      return slice;
+    }
+
+    _requestUpdate(incremental) {
+      const msg = new Uint8Array(10);
+      msg[0] = 3; // FramebufferUpdateRequest
+      msg[1] = incremental ? 1 : 0;
+      msg[2] = 0; msg[3] = 0; // x = 0
+      msg[4] = 0; msg[5] = 0; // y = 0
+      msg[6] = (this.fbW >> 8) & 0xff; msg[7] = this.fbW & 0xff;
+      msg[8] = (this.fbH >> 8) & 0xff; msg[9] = this.fbH & 0xff;
+      this._send(msg);
+    }
+
+    _sendInitMessages() {
+      // SetPixelFormat: 32bpp little-endian RGBA (R=0, G=8, B=16 -> direct ImageData layout!)
+      const pf = new Uint8Array(20);
+      pf[0] = 0; // SetPixelFormat
+      pf[4] = 32; // bits-per-pixel
+      pf[5] = 24; // depth
+      pf[6] = 0;  // little-endian
+      pf[7] = 1;  // true-color
+      pf[8] = 0; pf[9] = 255;   // red-max
+      pf[10] = 0; pf[11] = 255; // green-max
+      pf[12] = 0; pf[13] = 255; // blue-max
+      pf[14] = 0;  // red-shift
+      pf[15] = 8;  // green-shift
+      pf[16] = 16; // blue-shift
+      this._send(pf);
+
+      // SetEncodings: Raw (0), CopyRect (1), DesktopSize (-223)
+      const encodings = [0, 1, -223];
+      const enc = new Uint8Array(4 + encodings.length * 4);
+      const dv = new DataView(enc.buffer);
+      enc[0] = 2; // SetEncodings
+      dv.setUint16(2, encodings.length, false);
+      for (let i = 0; i < encodings.length; i++) {
+        dv.setInt32(4 + i * 4, encodings[i], false);
+      }
+      this._send(enc);
+
+      this._requestUpdate(false);
+    }
+
+    _resizeCanvas(w, h) {
+      if (w <= 0 || h <= 0) return;
+      this.fbW = w;
+      this.fbH = h;
+      if (this.canvas.width !== w || this.canvas.height !== h) {
+        this.canvas.width = w;
+        this.canvas.height = h;
+      }
+      if (this.cb.onResize) this.cb.onResize(w, h);
+    }
+
+    _process() {
+      for (;;) {
+        if (this.bufPos === this.bufLen) {
+          this.bufPos = 0;
+          this.bufLen = 0;
+          return;
+        }
+        if (this.state === 'version') {
+          if (this._avail() < 12) return;
+          this._take(12); // e.g. "RFB 003.008\n"
+          this._send(textEncoder.encode('RFB 003.008\n'));
+          this.state = 'sec_count';
+        } else if (this.state === 'sec_count') {
+          if (this._avail() < 1) return;
+          const count = this._u8();
+          if (count === 0) {
+            this.disconnect(false);
+            return;
+          }
+          this.skipBytes = count;
+          this.state = 'sec_types';
+        } else if (this.state === 'sec_types') {
+          if (this._avail() < this.skipBytes) return;
+          const types = this._take(this.skipBytes);
+          let hasNone = false;
+          for (let i = 0; i < types.length; i++) {
+            if (types[i] === 1) hasNone = true;
+          }
+          if (!hasNone) {
+            this.disconnect(false);
+            return;
+          }
+          this._send(new Uint8Array([1])); // Security type 1: None
+          this.state = 'sec_result';
+        } else if (this.state === 'sec_result') {
+          if (this._avail() < 4) return;
+          const res = this._u32();
+          if (res !== 0) {
+            this.disconnect(false);
+            return;
+          }
+          this._send(new Uint8Array([1])); // ClientInit: shared = 1
+          this.state = 'server_init';
+        } else if (this.state === 'server_init') {
+          if (this._avail() < 24) return;
+          const w = this._u16();
+          const h = this._u16();
+          this._take(16); // server pixel format
+          this.needNameLen = this._u32();
+          this._resizeCanvas(w, h);
+          this.state = 'server_name';
+        } else if (this.state === 'server_name') {
+          if (this._avail() < this.needNameLen) return;
+          this.desktopName = textDecoder.decode(this._take(this.needNameLen));
+          this.ready = true;
+          this.state = 'msg_type';
+          if (this.cb.onReady) this.cb.onReady(this.fbW, this.fbH, this.desktopName);
+          this._sendInitMessages();
+        } else if (this.state === 'msg_type') {
+          if (this._avail() < 1) return;
+          const t = this._u8();
+          if (t === 0) {
+            this.state = 'fbu_header';
+          } else if (t === 1) {
+            this.state = 'cmap_header';
+          } else if (t === 2) {
+            // Bell: no payload
+          } else if (t === 3) {
+            this.state = 'cut_header';
+          } else {
+            // Unknown server message — reconnect cleanly
+            this.disconnect(false);
+            return;
+          }
+        } else if (this.state === 'fbu_header') {
+          if (this._avail() < 3) return;
+          this._u8(); // padding
+          this.pendingRects = this._u16();
+          if (this.pendingRects === 0) {
+            this.state = 'msg_type';
+            this._requestUpdate(true);
+          } else {
+            this.state = 'rect_header';
+          }
+        } else if (this.state === 'rect_header') {
+          if (this._avail() < 12) return;
+          const x = this._u16();
+          const y = this._u16();
+          const w = this._u16();
+          const h = this._u16();
+          const enc = this._i32();
+          this.curRect = { x, y, w, h, enc };
+          if (enc === -223) {
+            this._resizeCanvas(w, h);
+            this._finishRect();
+          } else if (enc === 0) {
+            this.state = 'rect_raw';
+          } else if (enc === 1) {
+            this.state = 'rect_copy';
+          } else {
+            this.disconnect(false);
+            return;
+          }
+        } else if (this.state === 'rect_raw') {
+          const r = this.curRect;
+          const byteLen = r.w * r.h * 4;
+          if (this._avail() < byteLen) return;
+          const raw = this._take(byteLen);
+          if (r.w > 0 && r.h > 0) {
+            if (!this.rectImgData || this.rectImgData.width !== r.w || this.rectImgData.height !== r.h) {
+              this.rectImgData = this.ctx.createImageData(r.w, r.h);
+            }
+            const dst = this.rectImgData.data;
+            dst.set(raw);
+            for (let i = 3; i < byteLen; i += 4) {
+              dst[i] = 255;
+            }
+            this.ctx.putImageData(this.rectImgData, r.x, r.y);
+          }
+          this._finishRect();
+        } else if (this.state === 'rect_copy') {
+          if (this._avail() < 4) return;
+          const srcX = this._u16();
+          const srcY = this._u16();
+          const r = this.curRect;
+          if (r.w > 0 && r.h > 0) {
+            this.ctx.drawImage(this.canvas, srcX, srcY, r.w, r.h, r.x, r.y, r.w, r.h);
+          }
+          this._finishRect();
+        } else if (this.state === 'cmap_header') {
+          if (this._avail() < 5) return;
+          this._take(3);
+          const nColors = this._u16();
+          this.skipBytes = nColors * 6;
+          this.state = 'skip_bytes';
+        } else if (this.state === 'cut_header') {
+          if (this._avail() < 7) return;
+          this._take(3);
+          this.skipBytes = this._u32();
+          this.state = 'skip_bytes';
+        } else if (this.state === 'skip_bytes') {
+          if (this._avail() < this.skipBytes) return;
+          this._take(this.skipBytes);
+          this.state = 'msg_type';
+        } else {
+          return;
+        }
+      }
+    }
+
+    _finishRect() {
+      this.pendingRects--;
+      if (this.pendingRects <= 0) {
+        this.frameCount++;
+        if (this.cb.onFrame) this.cb.onFrame(this.frameCount, this.fbW, this.fbH);
+        this.state = 'msg_type';
+        this._requestUpdate(true);
+      } else {
+        this.state = 'rect_header';
+      }
+    }
+
+    sendKey(keysym, down) {
+      if (!this.ready || keysym == null) return;
+      const msg = new Uint8Array(8);
+      msg[0] = 4; // KeyEvent
+      msg[1] = down ? 1 : 0;
+      msg[4] = (keysym >>> 24) & 0xff;
+      msg[5] = (keysym >>> 16) & 0xff;
+      msg[6] = (keysym >>> 8) & 0xff;
+      msg[7] = keysym & 0xff;
+      this._send(msg);
+    }
+
+    sendPointer(x, y, mask = this.btnMask) {
+      if (!this.ready) return;
+      const cx = Math.max(0, Math.min(this.fbW - 1, Math.round(x)));
+      const cy = Math.max(0, Math.min(this.fbH - 1, Math.round(y)));
+      this.lastX = cx;
+      this.lastY = cy;
+      this.btnMask = mask & 0xff;
+      const msg = new Uint8Array(6);
+      msg[0] = 5; // PointerEvent
+      msg[1] = this.btnMask;
+      msg[2] = (cx >> 8) & 0xff;
+      msg[3] = cx & 0xff;
+      msg[4] = (cy >> 8) & 0xff;
+      msg[5] = cy & 0xff;
+      this._send(msg);
+    }
+
+    sendWheel(x, y, deltaY) {
+      if (!this.ready) return;
+      const bit = deltaY < 0 ? 8 : 16; // bit 3 = scroll up, bit 4 = scroll down
+      const prev = this.btnMask;
+      this.sendPointer(x, y, prev | bit);
+      this.sendPointer(x, y, prev & ~bit);
+    }
+  }
+
+  const vncClient = new RfbVncClient(dom.gpuCanvas, gpuCtx, {
+    onReady(w, h) {
+      dom.gpuOverlay.classList.add('hidden');
+      dom.gpuResMeta.textContent = `${w}×${h} · x86_64 VNC`;
+    },
+    onResize(w, h) {
+      dom.gpuResMeta.textContent = `${w}×${h} · x86_64 VNC`;
+    },
+    onFrame(count, w, h) {
+      dom.gpuOverlay.classList.add('hidden');
+      dom.gpuResMeta.textContent = `${w}×${h} · kehys #${count}`;
+    },
+    onDisconnect() {
+      if (isX86Mode() && !x86State.running) {
+        updateOverlayForActiveOs();
+      }
+    }
+  });
+
   function pollFramebuffer(force) {
+    if (isX86Mode()) return;
     if (!wasmExports || !vmInitialized) return;
     const gen = wasmExports.isovm_fb_generation() >>> 0;
     if (gen > 0 && lastFbGen === 0) {
@@ -1934,28 +2891,42 @@
   }
 
   function animationLoop() {
-    if (vmInitialized) {
+    if (!isX86Mode() && vmInitialized) {
       pollFramebuffer(false);
     }
     terminal.render();
 
     const now = performance.now();
     if (now - statLastTime >= 400) {
-      const insns = getTotalInstructions();
-      const dtSec = (now - statLastTime) / 1000;
-      const mips = vmRunning && !vmPaused && dtSec > 0
-        ? Math.max(0, (insns - statLastInsns) / dtSec / 1e6)
-        : 0;
-      statLastTime = now;
-      statLastInsns = insns;
+      if (!isX86Mode()) {
+        const insns = getTotalInstructions();
+        const dtSec = (now - statLastTime) / 1000;
+        const mips = vmRunning && !vmPaused && dtSec > 0
+          ? Math.max(0, (insns - statLastInsns) / dtSec / 1e6)
+          : 0;
+        statLastTime = now;
+        statLastInsns = insns;
 
-      dom.statMips.textContent = mips.toFixed(2) + ' MIPS';
-      dom.statInsns.textContent = formatCount(insns);
+        dom.statMips.textContent = mips.toFixed(2) + ' MIPS';
+        dom.statInsns.textContent = formatCount(insns);
 
-      if (wasmExports && vmInitialized) {
-        const blocks = wasmExports.isovm_disk_allocated_blocks() >>> 0;
-        const mib = (blocks * 64) / 1024;
-        dom.statDisk.textContent = `${blocks} blokkia (${mib.toFixed(1)} MiB / ${DEFAULT_DISK_GB} GiB)`;
+        if (wasmExports && vmInitialized) {
+          const blocks = wasmExports.isovm_disk_allocated_blocks() >>> 0;
+          const mib = (blocks * 64) / 1024;
+          dom.statDisk.textContent = `${blocks} blokkia (${mib.toFixed(1)} MiB / ${DEFAULT_DISK_GB} GiB)`;
+        }
+      } else {
+        statLastTime = now;
+        const prof = currentProfile();
+        const accelStr = x86State.running
+          ? `QEMU (${(x86State.accel || x86Caps.recommended_accel || 'tcg').toUpperCase()})`
+          : (x86Caps.available ? `Valmis (${(x86Caps.recommended_accel || 'tcg').toUpperCase()})` : 'QEMU puuttuu');
+        dom.statMips.textContent = accelStr;
+        dom.statInsns.textContent = x86State.running
+          ? (vncClient.ready ? `VNC OK · ${Math.floor(x86State.uptime_sec || 0)} s` : 'Yhdistetään VNC...')
+          : 'Pysäytetty';
+        const dBytes = x86State.running ? (x86State.disk_bytes || 0) : (prof.disk_bytes || 0);
+        dom.statDisk.textContent = `${formatBytes(dBytes)} / ${prof.disk_gb || 32} GiB`;
       }
     }
 
@@ -2032,32 +3003,526 @@
   }
 
   function updateNetworkUi() {
+    if (isX86Mode()) {
+      const prof = currentProfile();
+      const enabled = x86State.running ? Boolean(x86State.net_enabled) : Boolean(prof.net_enabled !== false);
+      dom.btnNet.innerHTML = enabled
+        ? 'Internet: Päällä (NAT) <span class="kbd">F7</span>'
+        : 'Verkko: Air-gap <span class="kbd">F7</span>';
+      dom.btnNet.className = enabled ? 'btn btn-success' : 'btn';
+      dom.statNet.textContent = enabled ? 'Internet (NAT)' : 'Air-gap';
+      if (dom.x86NetPill) {
+        dom.x86NetPill.textContent = enabled ? 'Internet (NAT) päällä' : 'Air-gap (estetty)';
+        dom.x86NetPill.className = 'img-status ' + (enabled ? 'ok' : 'missing');
+      }
+      return;
+    }
     const enabled = wasmExports && vmInitialized ? (wasmExports.isovm_is_network_enabled() >>> 0) !== 0 : false;
     dom.btnNet.innerHTML = enabled
-      ? 'Verkko: Päällä <span class="kbd">F7</span>'
+      ? 'Verkko: LAN <span class="kbd">F7</span>'
       : 'Verkko: Air-gap <span class="kbd">F7</span>';
     dom.btnNet.className = enabled ? 'btn btn-success' : 'btn';
-    dom.statNet.textContent = enabled ? 'Päällä (NAT)' : 'Air-gap';
+    dom.statNet.textContent = enabled ? 'Virtuaali-LAN' : 'Air-gap';
+  }
+
+  function updateOsTabsUi() {
+    const tabs = [
+      ['alpine', dom.osTabAlpine],
+      ['ubuntu', dom.osTabUbuntu],
+      ['windows', dom.osTabWindows]
+    ];
+    for (const [id, el] of tabs) {
+      el.classList.toggle('active', activeOsId === id);
+      const isRun = id === 'alpine'
+        ? (vmInitialized && vmRunning && !vmPaused)
+        : (x86State.running && x86State.profile_id === id);
+      el.classList.toggle('is-running', isRun);
+    }
+  }
+
+  function updateOverlayForActiveOs() {
+    if (!isX86Mode()) {
+      dom.gpuPaneTitle.textContent = '2D-näyttö (VirtIO-GPU)';
+      dom.gpuOverlayTitle.textContent = 'VirtIO-GPU 2D-näyttö valmiustilassa';
+      dom.gpuOverlayDesc.textContent =
+        'Alpine Linux käynnistyy oletuksena sarjakonsoliin. 2D-näyttö aktivoituu automaattisesti heti kun vierasjärjestelmä piirtää kehyspuskuriin. Vaihda yläpalkista Ubuntuun tai Windowsiin graafista x86_64-työpöytää varten.';
+      dom.gpuOverlayActions.classList.add('hidden');
+      if (lastFbGen === 0) dom.gpuOverlay.classList.remove('hidden');
+      return;
+    }
+
+    const prof = currentProfile();
+    const osTitle = activeOsId === 'windows' ? 'Windows (x86_64 · QEMU)' : 'Ubuntu (x86_64 · QEMU)';
+    dom.gpuPaneTitle.textContent = `2D-näyttö (${osTitle})`;
+
+    if (x86State.running && x86State.profile_id === activeOsId) {
+      if (vncClient.ready) {
+        dom.gpuOverlay.classList.add('hidden');
+      } else {
+        dom.gpuOverlay.classList.remove('hidden');
+        dom.gpuOverlayTitle.textContent = `Yhdistetään ${prof.name} -näyttöön (VNC)...`;
+        dom.gpuOverlayDesc.textContent = 'QEMU käynnistää virtuaalikonetta. Näyttö ilmestyy automaattisesti muutamassa sekunnissa.';
+        dom.gpuOverlayActions.classList.add('hidden');
+      }
+      return;
+    }
+
+    dom.gpuOverlay.classList.remove('hidden');
+    dom.gpuOverlayTitle.textContent = `${prof.name} — valmiina käynnistykseen`;
+    if (!pythonApiAvailable) {
+      dom.gpuOverlayDesc.textContent =
+        'Avasit offline-HTML-tiedoston sellaisenaan. Käynnistä paikallinen palvelin komennolla "python3 portable/isovm.py" ajaaksesi oikeaa x86_64 Ubuntua ja Windowsia nettiyhteydellä suoraan selaimessa.';
+    } else if (!x86Caps.available) {
+      dom.gpuOverlayDesc.textContent =
+        'qemu-system-x86_64 puuttuu. Asenna se ilman Admin-oikeuksia komennolla "./scripts/setup-x86.sh --portable" (Linux) tai "./scripts/setup-x86.ps1" (Windows).';
+    } else if (!prof.iso_path && !prof.disk_exists) {
+      dom.gpuOverlayDesc.textContent =
+        activeOsId === 'windows'
+          ? 'Valitse Windows 11/10- tai ReactOS-.iso asennusmedia "Valitse ISO & Asetukset" -paneelista ja paina Käynnistä. Internet (NAT) on automaattisesti päällä.'
+          : 'Valitse Ubuntu Desktop/Server .iso asennusmedia "Valitse ISO & Asetukset" -paneelista ja paina Käynnistä. Internet (NAT) on automaattisesti päällä.';
+    } else {
+      dom.gpuOverlayDesc.textContent =
+        `Levy: ${prof.disk_exists ? formatBytes(prof.disk_bytes || 0) : 'luodaan (' + (prof.disk_gb || 32) + ' GiB)'}` +
+        (prof.iso_path ? ` · ISO: ${prof.iso_path.split(/[\\/]/).pop()}` : ' · Käynnistyy levyltä') +
+        ' · Internet (NAT) käytettävissä.';
+    }
+    dom.btnOverlayBoot.textContent = `Käynnistä ${activeOsId === 'windows' ? 'Windows' : 'Ubuntu'}`;
+    dom.btnOverlayBoot.disabled = !pythonApiAvailable || !x86Caps.available;
+    dom.gpuOverlayActions.classList.remove('hidden');
   }
 
   function updateUiControls() {
-    const ready = Boolean(wasmExports && vmInitialized);
-    dom.btnBoot.textContent = ready ? 'Käynnistä uudelleen' : 'Käynnistä VM';
-    dom.btnPause.disabled = !ready;
-    dom.btnPause.textContent = vmPaused ? 'Jatka' : 'Tauko';
-    dom.btnPause.className = vmPaused ? 'btn btn-success' : 'btn';
-    dom.btnReset.disabled = !ready;
-    dom.btnNet.disabled = !ready;
+    const x86 = isX86Mode();
+    const prof = currentProfile();
 
-    dom.btnSnapSave.disabled = !ready;
-    dom.btnSnapLoad.disabled = !ready;
-    dom.btnSnapDl.disabled = !ready && !lastSnapshotBytes;
-    dom.btnSnapUp.disabled = !ready;
+    // Toggle toolbar & drawer panels by engine
+    dom.tbWasmHw.classList.toggle('hidden', x86);
+    dom.tbX86Hw.classList.toggle('hidden', !x86);
+    dom.btnStopX86.classList.toggle('hidden', !x86);
+    dom.selWinPreset.classList.toggle('hidden', activeOsId !== 'windows');
+    dom.btnSnapDl.classList.toggle('hidden', x86);
+    dom.btnSnapUp.classList.toggle('hidden', x86);
+    dom.tbWasmDisk.classList.toggle('hidden', x86);
+    dom.tbX86Media.classList.toggle('hidden', !x86);
+    dom.drawerWasmPanel.classList.toggle('hidden', x86);
+    dom.drawerX86Panel.classList.toggle('hidden', !x86);
+    dom.x86DrvCard.classList.toggle('hidden', activeOsId !== 'windows');
 
-    dom.btnDiskSave.disabled = !ready;
-    dom.btnDiskExport.disabled = !ready;
-    dom.statRam.textContent = activeRamMb + ' MiB';
+    if (!x86) {
+      dom.brandSub.textContent = 'RV64GC WebAssembly VM · Alpine Linux (offline)';
+      dom.drawerTitle.textContent = 'Alpine Linux (RV64GC) — Järjestelmäkuvat';
+      dom.statOs.textContent = 'Alpine (RV64)';
+      dom.statSpeedLabel.textContent = 'Nopeus:';
+      dom.statInsnsLabel.textContent = 'Käskyt:';
+
+      const ready = Boolean(wasmExports && vmInitialized);
+      dom.btnBoot.textContent = ready ? 'Käynnistä uudelleen' : 'Käynnistä Alpine';
+      dom.btnBoot.disabled = false;
+      dom.btnPause.disabled = !ready;
+      dom.btnPause.textContent = vmPaused ? 'Jatka' : 'Tauko';
+      dom.btnPause.className = vmPaused ? 'btn btn-success' : 'btn';
+      dom.btnReset.disabled = !ready;
+      dom.btnNet.disabled = !ready;
+
+      dom.btnSnapSave.disabled = !ready;
+      dom.btnSnapLoad.disabled = !ready;
+      dom.btnSnapDl.disabled = !ready && !lastSnapshotBytes;
+      dom.btnSnapUp.disabled = !ready;
+
+      dom.btnDiskSave.disabled = !ready;
+      dom.btnDiskExport.disabled = !ready;
+      dom.statRam.textContent = activeRamMb + ' MiB';
+    } else {
+      const label = activeOsId === 'windows' ? 'Windows' : 'Ubuntu';
+      dom.brandSub.textContent = `${prof.name} · QEMU x86_64 + Internet (NAT)`;
+      dom.drawerTitle.textContent = `${prof.name} — ISO, Virtuaalilevy & Laitteistoasetukset`;
+      dom.drawerNote.textContent =
+        activeOsId === 'windows'
+          ? 'Valitse Windows 11/10 tai ReactOS .iso -tiedosto. Internet-yhteys (NAT) on oletuksena päällä.'
+          : 'Valitse Ubuntu Desktop/Server .iso -tiedosto. Internet-yhteys (NAT) on oletuksena päällä.';
+      dom.statOs.textContent = prof.name;
+      dom.statSpeedLabel.textContent = 'Moottori:';
+      dom.statInsnsLabel.textContent = 'Näyttö:';
+
+      const runningThis = Boolean(x86State.running && x86State.profile_id === activeOsId);
+      const canStart = pythonApiAvailable && x86Caps.available;
+      dom.btnBoot.textContent = runningThis ? `Käynnistä ${label} uudelleen` : `Käynnistä ${label}`;
+      dom.btnBoot.disabled = !canStart;
+      dom.btnPause.disabled = !runningThis;
+      dom.btnPause.textContent = x86State.paused ? 'Jatka' : 'Tauko';
+      dom.btnPause.className = x86State.paused ? 'btn btn-success' : 'btn';
+      dom.btnReset.disabled = !runningThis;
+      dom.btnStopX86.disabled = !runningThis;
+      dom.btnCad.disabled = !runningThis;
+      dom.btnNet.disabled = !canStart;
+      dom.btnSnapSave.disabled = !runningThis;
+      dom.btnSnapLoad.disabled = !runningThis;
+      dom.statRam.textContent = `${prof.ram_mb || 2048} MiB · ${prof.cpus || 2} vCPU`;
+    }
+
     updateNetworkUi();
+    updateOsTabsUi();
+    updateOverlayForActiveOs();
+  }
+
+  /* =========================================================================
+   * 8b. Multi-OS Profile Management & x86_64 QEMU Bridge Control
+   * ========================================================================= */
+  let x86ConsoleOffset = 0;
+  let x86PollTimer = null;
+
+  function renderX86CapsAndBanner() {
+    dom.x86CapsRow.innerHTML = '';
+    const addPill = (text, cls) => {
+      const s = document.createElement('span');
+      s.className = 'cap-pill ' + cls;
+      s.textContent = text;
+      dom.x86CapsRow.appendChild(s);
+    };
+
+    if (!pythonApiAvailable) {
+      dom.x86Banner.classList.remove('hidden');
+      dom.x86Banner.innerHTML =
+        '<strong>Paikallinen isovm.py-palvelin vaaditaan x86_64 Ubuntulle ja Windowsille:</strong> ' +
+        'Käynnistä päätteessä <code>python3 portable/isovm.py</code> (tai <code>python3 dist/isovm-standalone.py</code>) ilman Admin-oikeuksia ja avaa avautuva osoite selaimessa.';
+      addPill('Palvelin: Offline', 'err');
+      addPill('Internet (NAT): vaatii isovm.py', 'warn');
+      return;
+    }
+
+    if (!x86Caps.available) {
+      dom.x86Banner.classList.remove('hidden');
+      dom.x86Banner.innerHTML =
+        '<strong>QEMU x86_64 ei löytynyt:</strong> Asenna ilman järjestelmänvalvojaoikeuksia: ' +
+        'Linux <code>./scripts/setup-x86.sh --portable</code> (tai <code>--install-apt</code>) · ' +
+        'Windows <code>./scripts/setup-x86.ps1</code> (tai <code>scoop install qemu</code>).';
+    } else {
+      dom.x86Banner.classList.add('hidden');
+    }
+
+    addPill(x86Caps.available ? 'QEMU x86_64: OK' : 'QEMU x86_64: Puuttuu', x86Caps.available ? 'ok' : 'err');
+    const accel = (x86Caps.recommended_accel || 'tcg').toUpperCase();
+    addPill(`Kiihdytys: ${accel}`, accel !== 'TCG' ? 'ok' : 'warn');
+    addPill(x86Caps.ovmf_code ? 'UEFI (OVMF): OK' : 'UEFI: puuttuu (BIOS)', x86Caps.ovmf_code ? 'ok' : 'warn');
+    addPill(x86Caps.swtpm ? 'TPM 2.0 (swtpm): OK' : 'TPM 2.0: puuttuu', x86Caps.swtpm ? 'ok' : 'warn');
+    addPill('Internet: User-mode NAT (0 Admin)', 'ok');
+  }
+
+  function populateMediaDropdowns() {
+    const isos = scannedMedia.filter((m) => m.kind === 'iso');
+    const fill = (sel, currentVal, placeholder) => {
+      sel.innerHTML = '';
+      const def = document.createElement('option');
+      def.value = '';
+      def.textContent = isos.length > 0 ? `${placeholder} (${isos.length} löytyi)` : '— Ei löytyneitä .iso-tiedostoja —';
+      sel.appendChild(def);
+      for (const item of isos) {
+        const opt = document.createElement('option');
+        opt.value = item.path;
+        opt.textContent = `${item.name} (${formatBytes(item.size)})`;
+        if (item.path === currentVal) opt.selected = true;
+        sel.appendChild(opt);
+      }
+    };
+    const prof = currentProfile();
+    fill(dom.x86IsoScan, prof.iso_path || '', '— Valitse koneelta löytynyt ISO —');
+    fill(dom.x86DrvScan, prof.drivers_iso_path || '', '— Valitse ajuri-ISO —');
+  }
+
+  async function refreshScannedMedia(silent = true) {
+    if (!pythonApiAvailable) return;
+    const res = await apiGetJson('/api/x86/scan-media');
+    if (res && res.ok && Array.isArray(res.media)) {
+      scannedMedia = res.media;
+      populateMediaDropdowns();
+      if (!silent) {
+        const isoCount = scannedMedia.filter((m) => m.kind === 'iso').length;
+        showToast(`Skannaus valmis: löytyi ${isoCount} .iso-tiedostoa.`, 'info', 2400);
+      }
+    }
+  }
+
+  function syncX86FormFromProfile() {
+    if (!isX86Mode()) return;
+    const p = currentProfile();
+    renderX86CapsAndBanner();
+
+    dom.selX86Ram.value = String(p.ram_mb || (activeOsId === 'windows' ? 4096 : 2048));
+    dom.selX86Cpus.value = String(p.cpus || 2);
+    if (activeOsId === 'windows') {
+      dom.selWinPreset.value = p.preset || 'win11';
+    }
+
+    dom.x86IsoCardTitle.textContent =
+      activeOsId === 'windows' ? 'Windows / ReactOS asennusmedia (.iso)' : 'Ubuntu asennusmedia (.iso)';
+    dom.x86IsoHint.textContent =
+      activeOsId === 'windows'
+        ? 'Lataa virallinen Windows 11/10 ISO (microsoft.com) tai ilmainen ReactOS LiveCD (./scripts/setup-x86.sh --fetch-reactos).'
+        : 'Lataa virallinen Ubuntu Desktop / Server x86_64 ISO osoitteesta ubuntu.com/download ja osoita se tähän.';
+
+    dom.x86IsoPath.value = p.iso_path || '';
+    dom.x86IsoStatus.textContent = p.iso_path ? (p.iso_exists === false ? 'Polku asetettu' : 'Valittu') : 'Ei valittu';
+    dom.x86IsoStatus.className = 'img-status ' + (p.iso_path ? 'ok' : 'missing');
+
+    dom.x86DrvPath.value = p.drivers_iso_path || '';
+    dom.x86DrvStatus.textContent = p.drivers_iso_path ? 'Valittu' : 'Ei valittu';
+    dom.x86DrvStatus.className = 'img-status ' + (p.drivers_iso_path ? 'ok' : '');
+
+    dom.x86Firmware.value = p.firmware || 'uefi';
+    dom.x86BootOrder.value = p.boot_order || 'auto';
+    dom.x86DiskBus.value = p.disk_bus || (activeOsId === 'windows' ? 'sata' : 'virtio');
+    dom.x86NicModel.value = p.nic_model || (activeOsId === 'windows' ? 'e1000e' : 'virtio');
+    dom.x86NetChk.checked = p.net_enabled !== false;
+    dom.x86TpmChk.checked = Boolean(p.tpm_enabled);
+
+    dom.x86DiskPath.value = p.disk_path || '(luodaan automaattisesti)';
+    dom.x86DiskGb.value = String(p.disk_gb || (activeOsId === 'windows' ? 64 : 32));
+    dom.x86DiskStatus.textContent = p.disk_exists
+      ? `Olemassa (${formatBytes(p.disk_bytes || 0)})`
+      : 'Luodaan käynnistyksessä';
+    dom.x86DiskStatus.className = 'img-status ' + (p.disk_exists ? 'ok' : '');
+
+    populateMediaDropdowns();
+  }
+
+  function readX86FormIntoProfile() {
+    if (!isX86Mode()) return {};
+    const updates = {
+      ram_mb: parseInt(dom.selX86Ram.value, 10) || 2048,
+      cpus: parseInt(dom.selX86Cpus.value, 10) || 2,
+      disk_gb: parseInt(dom.x86DiskGb.value, 10) || 32,
+      iso_path: (dom.x86IsoPath.value || '').trim(),
+      drivers_iso_path: activeOsId === 'windows' ? (dom.x86DrvPath.value || '').trim() : '',
+      firmware: dom.x86Firmware.value,
+      boot_order: dom.x86BootOrder.value,
+      disk_bus: dom.x86DiskBus.value,
+      nic_model: dom.x86NicModel.value,
+      net_enabled: dom.x86NetChk.checked,
+      tpm_enabled: dom.x86TpmChk.checked
+    };
+    if (activeOsId === 'windows') {
+      updates.preset = dom.selWinPreset.value;
+    }
+    Object.assign(osProfiles[activeOsId], updates);
+    return updates;
+  }
+
+  async function saveCurrentX86Profile(silent = true) {
+    if (!isX86Mode()) return true;
+    const updates = readX86FormIntoProfile();
+    if (!pythonApiAvailable) return false;
+    const res = await apiPostJson(`/api/profiles/${activeOsId}`, updates);
+    if (res && res.ok && res.profile) {
+      osProfiles[activeOsId] = Object.assign({}, osProfiles[activeOsId], res.profile);
+      syncX86FormFromProfile();
+      updateUiControls();
+      if (!silent) showToast(`${osProfiles[activeOsId].name} -asetukset tallennettu.`, 'ok', 2200);
+      return true;
+    }
+    if (!silent) showToast('Asetusten tallennus epäonnistui: ' + ((res && res.error) || ''), 'err', 4000);
+    return false;
+  }
+
+  function startX86Polling() {
+    if (x86PollTimer) return;
+    x86PollTimer = setInterval(async () => {
+      if (!pythonApiAvailable) return;
+      if (!isX86Mode() && !x86State.running) return;
+      const [stRes, conRes] = await Promise.all([
+        apiGetJson('/api/x86/status'),
+        x86State.running ? apiGetJson(`/api/x86/console?offset=${x86ConsoleOffset}`) : Promise.resolve(null)
+      ]);
+      if (conRes && conRes.ok && conRes.text) {
+        x86ConsoleOffset = conRes.offset || x86ConsoleOffset;
+        terminal.writeText(conRes.text);
+      }
+      if (stRes && stRes.ok && stRes.active_x86) {
+        const wasRunning = x86State.running;
+        x86State = stRes.active_x86;
+        if (wasRunning && !x86State.running && isX86Mode()) {
+          vncClient.disconnect(true);
+          setStatus('paused', 'Pysäytetty');
+          updateUiControls();
+          showToast('x86_64 virtuaalikone pysähtyi.', 'warn', 3500);
+        } else if (x86State.running && isX86Mode()) {
+          setStatus(x86State.paused ? 'paused' : 'running', x86State.paused ? 'Tauolla' : 'Käynnissä');
+          updateUiControls();
+        }
+      }
+    }, 450);
+  }
+
+  async function startX86Vm() {
+    if (!isX86Mode()) return;
+    if (!pythonApiAvailable) {
+      dom.drawer.classList.add('open');
+      showToast('Käynnistä "python3 portable/isovm.py" ajaaksesi Ubuntua tai Windowsia.', 'warn', 5000);
+      return;
+    }
+    if (!x86Caps.available) {
+      dom.drawer.classList.add('open');
+      showToast('qemu-system-x86_64 puuttuu. Katso asennusohje yläpaneelista.', 'err', 5500);
+      return;
+    }
+
+    const updates = readX86FormIntoProfile();
+    const profName = osProfiles[activeOsId].name;
+    setStatus('booting', 'Käynnistetään');
+    setProgress(`Käynnistetään ${profName} (QEMU x86_64)...`);
+    dom.drawer.classList.remove('open');
+    vncClient.disconnect(true);
+    x86ConsoleOffset = 0;
+
+    // Ensure 2D screen is visible when booting graphical Ubuntu / Windows
+    if (dom.workspace.classList.contains('mode-console')) {
+      setViewMode('split');
+    }
+
+    const res = await apiPostJson('/api/x86/start', Object.assign({ profile: activeOsId }, updates));
+    setProgress('');
+    if (!res || !res.ok) {
+      const err = (res && res.error) || 'Tuntematon virhe';
+      setStatus('error', 'Virhe');
+      terminal.writeSystemLine(`\r\n[IsoVM x86_64 virhe] ${err}`);
+      showToast(`${profName} käynnistys epäonnistui: ${err}`, 'err', 6500);
+      dom.drawer.classList.add('open');
+      updateUiControls();
+      return;
+    }
+
+    x86State = res.active_x86 || x86State;
+    if (res.profiles) {
+      for (const k of Object.keys(res.profiles)) {
+        osProfiles[k] = Object.assign({}, osProfiles[k] || {}, res.profiles[k]);
+      }
+    }
+    setStatus('running', 'Käynnissä');
+    syncX86FormFromProfile();
+    updateUiControls();
+    startX86Polling();
+
+    // Connect built-in browser RFB/VNC client directly to QEMU display
+    vncClient.connect();
+    showToast(
+      `${profName} käynnistetty (${(x86State.accel || 'tcg').toUpperCase()} · Internet ${x86State.net_enabled ? 'PÄÄLLÄ' : 'Air-gap'}).`,
+      'ok',
+      3800
+    );
+  }
+
+  async function stopX86Vm(quiet = false) {
+    vncClient.disconnect(true);
+    if (!pythonApiAvailable) return;
+    const res = await apiPostJson('/api/x86/stop', {});
+    if (res && res.active_x86) x86State = res.active_x86;
+    else x86State.running = false;
+    if (isX86Mode()) {
+      setStatus('paused', 'Pysäytetty');
+      updateUiControls();
+    }
+    if (!quiet) showToast('Virtuaalikone sammutettu.', 'info', 2400);
+  }
+
+  async function uploadX86MediaFile(file, kind) {
+    if (!file || !pythonApiAvailable) return;
+    const label = kind === 'drivers_iso' ? 'ajuri-ISO' : 'ISO';
+    setProgress(`Ladataan ${label}-tiedostoa (${file.name}, ${formatBytes(file.size)}) palvelimelle...`);
+    try {
+      const qs = new URLSearchParams({ profile: activeOsId, kind, name: file.name });
+      const res = await fetch(`/api/x86/upload-media?${qs.toString()}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/octet-stream' },
+        body: file
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data || !data.ok) {
+        throw new Error((data && data.error) || `HTTP ${res.status}`);
+      }
+      if (data.profile) {
+        osProfiles[activeOsId] = Object.assign({}, osProfiles[activeOsId], data.profile);
+      }
+      await refreshScannedMedia(true);
+      syncX86FormFromProfile();
+      updateUiControls();
+      showToast(`Ladattu ${file.name} (${formatBytes(data.bytes || file.size)}).`, 'ok', 3500);
+    } catch (err) {
+      showToast('Tiedoston lataus epäonnistui: ' + (err.message || err), 'err', 5500);
+    } finally {
+      setProgress('');
+    }
+  }
+
+  async function switchOsProfile(targetId) {
+    if (targetId === activeOsId) return;
+    if (!osProfiles[targetId]) return;
+
+    // 1. Save pending edits for current x86 profile
+    if (isX86Mode() && pythonApiAvailable) {
+      await saveCurrentX86Profile(true);
+    }
+
+    // 2. Cleanly suspend or stop previous VM
+    const prevId = activeOsId;
+    if (prevId === 'alpine' && vmInitialized && vmRunning && !vmPaused) {
+      vmPaused = true;
+      terminal.writeSystemLine('\r\n[IsoVM] Alpine Linux (Wasm) asetettu tauolle OS-vaihdon ajaksi.');
+    } else if (prevId !== 'alpine' && x86State.running && x86State.profile_id === prevId) {
+      await stopX86Vm(true);
+      terminal.writeSystemLine(`\r\n[IsoVM] ${osProfiles[prevId].name} pysäytetty — vaihdetaan käyttöjärjestelmää.`);
+    }
+
+    // 3. Activate target OS
+    activeOsId = targetId;
+    const prof = currentProfile();
+
+    if (targetId === 'alpine') {
+      vncClient.disconnect(true);
+      dom.drawer.classList.remove('open');
+      if (vmInitialized) {
+        lastFbGen = 0;
+        pollFramebuffer(true);
+        if (vmPaused) {
+          vmPaused = false;
+          setStatus('running', 'Käynnissä');
+          statLastTime = performance.now();
+          statLastInsns = getTotalInstructions();
+          scheduleMicroYield();
+        }
+      } else {
+        setStatus('paused', 'Valmis');
+      }
+      updateUiControls();
+      showToast('Vaihdettu käyttöjärjestelmään: Alpine Linux (RV64 Wasm).', 'info', 2600);
+      return;
+    }
+
+    // Switching to Ubuntu or Windows (x86_64 QEMU)
+    // Clear canvas cleanly for the new OS
+    gpuCtx.fillStyle = '#05070c';
+    gpuCtx.fillRect(0, 0, dom.gpuCanvas.width, dom.gpuCanvas.height);
+
+    if (pythonApiAvailable && scannedMedia.length === 0) {
+      await refreshScannedMedia(true);
+    }
+    syncX86FormFromProfile();
+
+    const alreadyRunning = Boolean(x86State.running && x86State.profile_id === targetId);
+    if (alreadyRunning) {
+      setStatus(x86State.paused ? 'paused' : 'running', x86State.paused ? 'Tauolla' : 'Käynnissä');
+      vncClient.connect();
+      startX86Polling();
+    } else {
+      setStatus('paused', 'Valmis');
+      // Open settings drawer automatically if user hasn't picked an ISO or disk yet, or if offline
+      if (!pythonApiAvailable || !x86Caps.available || (!prof.iso_path && !prof.disk_exists)) {
+        dom.drawer.classList.add('open');
+      } else {
+        dom.drawer.classList.remove('open');
+      }
+    }
+
+    updateUiControls();
+    showToast(`Käyttöjärjestelmä vaihdettu: ${prof.name}.`, 'info', 2800);
   }
 
   async function bootVm(options = {}) {
@@ -2160,7 +3625,21 @@
     }
   }
 
-  function togglePause() {
+  async function togglePause() {
+    if (isX86Mode()) {
+      if (!x86State.running) return;
+      const next = !x86State.paused;
+      const res = await apiPostJson('/api/x86/pause', { paused: next });
+      if (res && res.ok) {
+        x86State = res.active_x86 || Object.assign(x86State, { paused: next });
+        setStatus(x86State.paused ? 'paused' : 'running', x86State.paused ? 'Tauolla' : 'Käynnissä');
+        updateUiControls();
+        showToast(x86State.paused ? 'x86_64 VM tauolla.' : 'x86_64 VM jatkettu.', 'info', 2000);
+      } else {
+        showToast('Tauko epäonnistui: ' + ((res && res.error) || ''), 'err');
+      }
+      return;
+    }
     if (!vmInitialized) return;
     vmPaused = !vmPaused;
     if (vmPaused) {
@@ -2175,7 +3654,20 @@
     updateUiControls();
   }
 
-  function resetVm() {
+  async function resetVm() {
+    if (isX86Mode()) {
+      if (!x86State.running) return;
+      const res = await apiPostJson('/api/x86/reset', {});
+      if (res && res.ok) {
+        x86State = res.active_x86 || x86State;
+        setStatus('running', 'Käynnissä');
+        updateUiControls();
+        showToast(`${currentProfile().name} resetoitu (F8).`, 'warn', 2400);
+      } else {
+        showToast('Reset epäonnistui: ' + ((res && res.error) || ''), 'err');
+      }
+      return;
+    }
     if (!wasmExports || !vmInitialized) return;
     const rc = wasmExports.isovm_reset() | 0;
     if (rc !== 0) {
@@ -2196,7 +3688,28 @@
     showToast('Virtuaalikone resetoitu.', 'warn', 2400);
   }
 
-  function toggleNetwork() {
+  async function toggleNetwork() {
+    if (isX86Mode()) {
+      const prof = currentProfile();
+      const current = x86State.running ? Boolean(x86State.net_enabled) : Boolean(prof.net_enabled !== false);
+      const next = !current;
+      prof.net_enabled = next;
+      dom.x86NetChk.checked = next;
+      const res = await apiPostJson('/api/x86/net', { enabled: next, profile: activeOsId });
+      if (res && res.ok) {
+        if (res.active_x86) x86State = res.active_x86;
+        else x86State.net_enabled = next;
+        updateNetworkUi();
+        showToast(
+          next ? 'Internet-yhteys (NAT) kytketty PÄÄLLE (F7).' : 'Air-gap aktivoitu: Internet ESTETTY (F7).',
+          next ? 'ok' : 'warn',
+          2600
+        );
+      } else {
+        showToast('Verkon vaihto epäonnistui: ' + ((res && res.error) || ''), 'err');
+      }
+      return;
+    }
     if (!wasmExports || !vmInitialized) return;
     const current = (wasmExports.isovm_is_network_enabled() >>> 0) !== 0;
     const next = !current;
@@ -2210,9 +3723,23 @@
   }
 
   /* =========================================================================
-   * 9. Snapshots (.isosnap) & Storage (.isodisk)
+   * 9. Snapshots (.isosnap / QCOW2) & Storage (.isodisk)
    * ========================================================================= */
   async function saveSnapshot() {
+    if (isX86Mode()) {
+      if (!x86State.running) return;
+      setProgress('Tallennetaan x86_64 live-snapshotia (QCOW2)...');
+      const res = await apiPostJson('/api/x86/snapshot/save', {});
+      setProgress('');
+      if (res && res.ok) {
+        const timeStr = new Date().toLocaleTimeString('fi-FI', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+        dom.statSnap.textContent = `${timeStr} (QCOW2)`;
+        showToast('x86_64 live-snapshot tallennettu (F5).', 'ok', 3000);
+      } else {
+        showToast('Snapshot epäonnistui: ' + ((res && res.error) || ''), 'err', 5000);
+      }
+      return;
+    }
     if (!wasmExports || !vmInitialized) return;
     const unixSec = Math.floor(Date.now() / 1000);
     const tsLo = unixSec >>> 0;
@@ -2264,6 +3791,18 @@
   }
 
   async function restoreLatestSnapshot() {
+    if (isX86Mode()) {
+      if (!x86State.running) return;
+      setProgress('Palautetaan x86_64 live-snapshotia (QCOW2)...');
+      const res = await apiPostJson('/api/x86/snapshot/load', {});
+      setProgress('');
+      if (res && res.ok) {
+        showToast('x86_64 live-snapshot palautettu (F6).', 'ok', 3000);
+      } else {
+        showToast('Snapshotin palautus epäonnistui: ' + ((res && res.error) || ''), 'err', 5000);
+      }
+      return;
+    }
     if (!wasmExports || !vmInitialized) return;
     if (lastSnapshotBytes && lastSnapshotBytes.byteLength > 0) {
       await restoreSnapshotBytes(lastSnapshotBytes, 'pikapaikka');
@@ -2463,8 +4002,9 @@
     }
   });
 
-  // VirtIO-Input (2D Canvas Keyboard & Mouse)
+  // 2D Canvas Keyboard & Mouse (VirtIO-Input for Alpine Wasm, RFB/VNC for Ubuntu & Windows x86_64)
   const heldCanvasKeys = new Set();
+  const heldVncKeysyms = new Set();
 
   dom.gpuCanvas.addEventListener('focus', () => {
     dom.gpuFocusPill.textContent = 'Näppäimistö & hiiri aktiivinen';
@@ -2474,7 +4014,12 @@
   dom.gpuCanvas.addEventListener('blur', () => {
     dom.gpuFocusPill.textContent = 'Klikkaa näyttöä syöttääksesi';
     dom.gpuFocusPill.classList.remove('active');
-    if (wasmExports && vmInitialized) {
+    if (isX86Mode()) {
+      for (const ks of heldVncKeysyms) {
+        vncClient.sendKey(ks, false);
+      }
+      heldVncKeysyms.clear();
+    } else if (wasmExports && vmInitialized) {
       for (const code of heldCanvasKeys) {
         wasmExports.isovm_push_key(code, 0);
       }
@@ -2484,6 +4029,15 @@
 
   dom.gpuCanvas.addEventListener('keydown', (e) => {
     if (e.key === 'F5' || e.key === 'F6' || e.key === 'F7' || e.key === 'F8') return;
+    if (isX86Mode()) {
+      if (!vncClient.ready) return;
+      const ks = domEventToX11Keysym(e);
+      if (ks === null) return;
+      e.preventDefault();
+      heldVncKeysyms.add(ks);
+      vncClient.sendKey(ks, true);
+      return;
+    }
     const linuxCode = DOM_CODE_TO_LINUX[e.code];
     if (linuxCode === undefined) return;
     e.preventDefault();
@@ -2495,6 +4049,15 @@
 
   dom.gpuCanvas.addEventListener('keyup', (e) => {
     if (e.key === 'F5' || e.key === 'F6' || e.key === 'F7' || e.key === 'F8') return;
+    if (isX86Mode()) {
+      if (!vncClient.ready) return;
+      const ks = domEventToX11Keysym(e);
+      if (ks === null) return;
+      e.preventDefault();
+      heldVncKeysyms.delete(ks);
+      vncClient.sendKey(ks, false);
+      return;
+    }
     const linuxCode = DOM_CODE_TO_LINUX[e.code];
     if (linuxCode === undefined) return;
     e.preventDefault();
@@ -2504,16 +4067,32 @@
     }
   });
 
-  function pushCanvasPointer(e) {
-    if (!wasmExports || !vmInitialized) return;
+  function canvasCoords(e) {
     const rect = dom.gpuCanvas.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
-    const fbW = (wasmExports.isovm_fb_width() >>> 0) || dom.gpuCanvas.width || DEFAULT_FB_W;
-    const fbH = (wasmExports.isovm_fb_height() >>> 0) || dom.gpuCanvas.height || DEFAULT_FB_H;
+    if (rect.width <= 0 || rect.height <= 0) return null;
+    const fbW = isX86Mode()
+      ? (vncClient.fbW || dom.gpuCanvas.width || DEFAULT_FB_W)
+      : ((wasmExports && vmInitialized ? (wasmExports.isovm_fb_width() >>> 0) : 0) || dom.gpuCanvas.width || DEFAULT_FB_W);
+    const fbH = isX86Mode()
+      ? (vncClient.fbH || dom.gpuCanvas.height || DEFAULT_FB_H)
+      : ((wasmExports && vmInitialized ? (wasmExports.isovm_fb_height() >>> 0) : 0) || dom.gpuCanvas.height || DEFAULT_FB_H);
     const x = Math.max(0, Math.min(fbW - 1, Math.round(((e.clientX - rect.left) / rect.width) * fbW)));
     const y = Math.max(0, Math.min(fbH - 1, Math.round(((e.clientY - rect.top) / rect.height) * fbH)));
-    wasmExports.isovm_push_mouse_abs(x >>> 0, y >>> 0, fbW >>> 0, fbH >>> 0);
+    return { x, y, fbW, fbH };
   }
+
+  function pushCanvasPointer(e) {
+    const pt = canvasCoords(e);
+    if (!pt) return;
+    if (isX86Mode()) {
+      if (vncClient.ready) vncClient.sendPointer(pt.x, pt.y);
+      return;
+    }
+    if (!wasmExports || !vmInitialized) return;
+    wasmExports.isovm_push_mouse_abs(pt.x >>> 0, pt.y >>> 0, pt.fbW >>> 0, pt.fbH >>> 0);
+  }
+
+  const MOUSE_BUTTON_TO_RFB_BIT = { 0: 1, 1: 2, 2: 4 };
 
   dom.gpuCanvas.addEventListener('mousemove', (e) => {
     pushCanvasPointer(e);
@@ -2521,6 +4100,15 @@
 
   dom.gpuCanvas.addEventListener('mousedown', (e) => {
     dom.gpuCanvas.focus();
+    const pt = canvasCoords(e);
+    if (isX86Mode()) {
+      if (pt && vncClient.ready) {
+        const bit = MOUSE_BUTTON_TO_RFB_BIT[e.button] || 0;
+        e.preventDefault();
+        vncClient.sendPointer(pt.x, pt.y, vncClient.btnMask | bit);
+      }
+      return;
+    }
     pushCanvasPointer(e);
     const btn = MOUSE_BUTTON_TO_LINUX[e.button];
     if (btn !== undefined && wasmExports && vmInitialized) {
@@ -2530,6 +4118,15 @@
   });
 
   dom.gpuCanvas.addEventListener('mouseup', (e) => {
+    const pt = canvasCoords(e);
+    if (isX86Mode()) {
+      if (pt && vncClient.ready) {
+        const bit = MOUSE_BUTTON_TO_RFB_BIT[e.button] || 0;
+        e.preventDefault();
+        vncClient.sendPointer(pt.x, pt.y, vncClient.btnMask & ~bit);
+      }
+      return;
+    }
     pushCanvasPointer(e);
     const btn = MOUSE_BUTTON_TO_LINUX[e.button];
     if (btn !== undefined && wasmExports && vmInitialized) {
@@ -2538,24 +4135,33 @@
     }
   });
 
+  dom.gpuCanvas.addEventListener('wheel', (e) => {
+    if (!isX86Mode() || !vncClient.ready) return;
+    const pt = canvasCoords(e);
+    if (!pt) return;
+    e.preventDefault();
+    vncClient.sendWheel(pt.x, pt.y, e.deltaY);
+  }, { passive: false });
+
   dom.gpuCanvas.addEventListener('contextmenu', (e) => {
     e.preventDefault();
   });
 
   // Global VM Hotkeys: F5, F6, F7, F8
   window.addEventListener('keydown', (e) => {
+    const activeReady = isX86Mode() ? x86State.running : vmInitialized;
     if (e.key === 'F5') {
       e.preventDefault();
-      if (vmInitialized) saveSnapshot();
+      if (activeReady) saveSnapshot();
     } else if (e.key === 'F6') {
       e.preventDefault();
-      if (vmInitialized) restoreLatestSnapshot();
+      if (activeReady) restoreLatestSnapshot();
     } else if (e.key === 'F7') {
       e.preventDefault();
-      if (vmInitialized) toggleNetwork();
+      if (activeReady || isX86Mode()) toggleNetwork();
     } else if (e.key === 'F8') {
       e.preventDefault();
-      if (vmInitialized) resetVm();
+      if (activeReady) resetVm();
     }
   });
 
@@ -2569,21 +4175,127 @@
     dom.viewGpu.classList.toggle('active', mode === 'gpu');
   }
 
+  dom.osTabAlpine.addEventListener('click', () => switchOsProfile('alpine'));
+  dom.osTabUbuntu.addEventListener('click', () => switchOsProfile('ubuntu'));
+  dom.osTabWindows.addEventListener('click', () => switchOsProfile('windows'));
+
   dom.viewSplit.addEventListener('click', () => setViewMode('split'));
   dom.viewConsole.addEventListener('click', () => setViewMode('console'));
   dom.viewGpu.addEventListener('click', () => setViewMode('gpu'));
 
   dom.btnDrawer.addEventListener('click', () => dom.drawer.classList.toggle('open'));
   dom.btnDrawerClose.addEventListener('click', () => dom.drawer.classList.remove('open'));
+  dom.btnOpenX86Media.addEventListener('click', () => dom.drawer.classList.toggle('open'));
+  dom.btnOverlaySettings.addEventListener('click', () => dom.drawer.classList.add('open'));
+  dom.btnOverlayBoot.addEventListener('click', () => startX86Vm());
 
-  dom.btnBoot.addEventListener('click', () => bootVm({ preserveLiveDisk: true }));
+  dom.btnBoot.addEventListener('click', () => {
+    if (isX86Mode()) startX86Vm();
+    else bootVm({ preserveLiveDisk: true });
+  });
   dom.btnBootCustom.addEventListener('click', () => {
     dom.drawer.classList.remove('open');
     bootVm({ preserveLiveDisk: true });
   });
   dom.btnPause.addEventListener('click', togglePause);
   dom.btnReset.addEventListener('click', resetVm);
+  dom.btnStopX86.addEventListener('click', () => stopX86Vm(false));
   dom.btnNet.addEventListener('click', toggleNetwork);
+
+  dom.btnCad.addEventListener('click', async () => {
+    if (!x86State.running) return;
+    const res = await apiPostJson('/api/x86/sendkey', { keys: 'ctrl-alt-delete' });
+    if (res && res.ok) showToast('Lähetetty Ctrl+Alt+Del vieraalle.', 'info', 2000);
+    else showToast('Ctrl+Alt+Del epäonnistui.', 'err', 2500);
+  });
+
+  // x86_64 profile form events
+  dom.selWinPreset.addEventListener('change', () => {
+    const presetKey = dom.selWinPreset.value;
+    const preset = WINDOWS_PRESETS[presetKey];
+    if (preset && activeOsId === 'windows') {
+      Object.assign(osProfiles.windows, preset, { preset: presetKey });
+      syncX86FormFromProfile();
+      updateUiControls();
+      saveCurrentX86Profile(true);
+      showToast(`Windows-profiili vaihdettu: ${dom.selWinPreset.options[dom.selWinPreset.selectedIndex].text}`, 'info', 2600);
+    }
+  });
+
+  dom.selX86Ram.addEventListener('change', () => { saveCurrentX86Profile(true); });
+  dom.selX86Cpus.addEventListener('change', () => { saveCurrentX86Profile(true); });
+  dom.x86NetChk.addEventListener('change', () => {
+    if (isX86Mode()) {
+      osProfiles[activeOsId].net_enabled = dom.x86NetChk.checked;
+      updateNetworkUi();
+      if (x86State.running) {
+        apiPostJson('/api/x86/net', { enabled: dom.x86NetChk.checked, profile: activeOsId });
+      } else {
+        saveCurrentX86Profile(true);
+      }
+    }
+  });
+
+  dom.x86IsoScan.addEventListener('change', () => {
+    if (dom.x86IsoScan.value) {
+      dom.x86IsoPath.value = dom.x86IsoScan.value;
+      saveCurrentX86Profile(true);
+    }
+  });
+  dom.x86DrvScan.addEventListener('change', () => {
+    if (dom.x86DrvScan.value) {
+      dom.x86DrvPath.value = dom.x86DrvScan.value;
+      saveCurrentX86Profile(true);
+    }
+  });
+  dom.btnX86Rescan.addEventListener('click', () => refreshScannedMedia(false));
+  dom.btnX86EjectIso.addEventListener('click', () => {
+    dom.x86IsoPath.value = '';
+    dom.x86IsoScan.value = '';
+    saveCurrentX86Profile(false);
+  });
+  dom.btnX86EjectDrv.addEventListener('click', () => {
+    dom.x86DrvPath.value = '';
+    dom.x86DrvScan.value = '';
+    saveCurrentX86Profile(false);
+  });
+  dom.btnX86UploadIso.addEventListener('click', () => dom.fileX86Iso.click());
+  dom.fileX86Iso.addEventListener('change', async (e) => {
+    const f = e.target.files && e.target.files[0];
+    e.target.value = '';
+    await uploadX86MediaFile(f, 'iso');
+  });
+  dom.btnX86UploadDrv.addEventListener('click', () => dom.fileX86Drv.click());
+  dom.fileX86Drv.addEventListener('change', async (e) => {
+    const f = e.target.files && e.target.files[0];
+    e.target.value = '';
+    await uploadX86MediaFile(f, 'drivers_iso');
+  });
+  dom.btnX86SaveOnly.addEventListener('click', () => saveCurrentX86Profile(false));
+  dom.btnX86SaveBoot.addEventListener('click', () => startX86Vm());
+  dom.btnX86ResetDisk.addEventListener('click', async () => {
+    if (!isX86Mode() || !pythonApiAvailable) return;
+    const prof = currentProfile();
+    if (!confirm(`Haluatko varmasti tyhjentää profiilin "${prof.name}" virtuaalilevyn? Kaikki sille asennetut tiedot poistetaan.`)) {
+      return;
+    }
+    const res = await apiPostJson('/api/x86/disk/reset', { profile: activeOsId });
+    if (res && res.ok) {
+      if (res.profiles) {
+        for (const k of Object.keys(res.profiles)) {
+          osProfiles[k] = Object.assign({}, osProfiles[k] || {}, res.profiles[k]);
+        }
+      }
+      vncClient.disconnect(true);
+      x86State.running = false;
+      setStatus('paused', 'Valmis');
+      syncX86FormFromProfile();
+      updateUiControls();
+      showToast(`Profiilin ${prof.name} virtuaalilevy nollattu.`, 'warn', 3500);
+    } else {
+      showToast('Levyn nollaus epäonnistui: ' + ((res && res.error) || ''), 'err', 4500);
+    }
+  });
 
   dom.selCpu.addEventListener('change', () => {
     const mode = parseInt(dom.selCpu.value, 10) || 0;
@@ -2716,6 +4428,20 @@
         }
       }
 
+      // If an x86_64 OS (Ubuntu/Windows) is already running on the local server, reconnect to it directly!
+      if (apiOk && x86State && x86State.running && x86State.profile_id && osProfiles[x86State.profile_id]) {
+        activeOsId = x86State.profile_id;
+        await refreshScannedMedia(true);
+        syncX86FormFromProfile();
+        setProgress('');
+        setStatus(x86State.paused ? 'paused' : 'running', x86State.paused ? 'Tauolla' : 'Käynnissä');
+        updateUiControls();
+        startX86Polling();
+        vncClient.connect();
+        terminal.writeSystemLine(`[IsoVM] Yhdistetty käynnissä olevaan ${osProfiles[activeOsId].name} -instanssiin.`);
+        return;
+      }
+
       if (hasEmbedded) {
         await bootVm({ preserveLiveDisk: false });
       } else {
@@ -2723,8 +4449,8 @@
         setStatus('paused', 'Odottaa kuvia');
         dom.drawer.classList.add('open');
         dom.drawerNote.textContent =
-          'Upotetut kuvat puuttuvat (templaatti avattu sellaisenaan). Valitse .wasm, firmware, Linux-ydin ja initramfs alta käynnistääksesi VM:n.';
-        terminal.writeSystemLine('[IsoVM] Templaatti avattu ilman upotettuja kuvia. Valitse kuvat yläpaneelista.');
+          'Upotetut kuvat puuttuvat (templaatti avattu sellaisenaan). Valitse .wasm, firmware, Linux-ydin ja initramfs alta tai vaihda yläpalkista Ubuntuun / Windowsiin.';
+        terminal.writeSystemLine('[IsoVM] Templaatti avattu ilman upotettuja kuvia. Valitse kuvat tai vaihda OS yläpalkista.');
       }
     } catch (err) {
       setProgress('');
@@ -2737,6 +4463,7 @@
 
   window.addEventListener('pagehide', () => {
     vmRunning = false;
+    vncClient.disconnect(true);
     if (wasmExports && vmInitialized) {
       try { wasmExports.isovm_destroy(); } catch (_) {}
     }

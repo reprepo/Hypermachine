@@ -21,14 +21,19 @@ import argparse
 import base64
 import ctypes
 import gzip
+import hashlib
 import http.server
 import importlib.util
 import json
 import os
 import re
 import secrets
+import select
 import shutil
 import signal
+import socket
+import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -67,7 +72,11 @@ SCRIPT_TAG_RE = re.compile(
 )
 
 SAFE_SNAPSHOT_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
-MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB safety limit
+SAFE_PROFILE_ID_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
+SAFE_SENDKEY_RE = re.compile(r"^[a-z0-9_-]{1,64}$")
+MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB safety limit for disk/snapshot
+MAX_MEDIA_UPLOAD_BYTES = 16 * 1024 * 1024 * 1024  # 16 GiB limit for ISO uploads
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 
 # ---------------------------------------------------------------------------
@@ -487,6 +496,1048 @@ def probe_tkinter() -> Tuple[bool, str]:
 
 
 # ---------------------------------------------------------------------------
+# x86_64 QEMU Bridge, Multi-OS Profiles & WebSocket-to-VNC Proxy (0 pip deps)
+# ---------------------------------------------------------------------------
+def _portable_qemu_dirs(data_dir: Path) -> List[Path]:
+    dirs: List[Path] = []
+    sd = _script_dir()
+    for base in (sd, sd.parent, data_dir):
+        dirs.append(base / "qemu" / "bin")
+        dirs.append(base / "qemu")
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA")
+        if local_app:
+            base = Path(local_app) / "IsoVM" / "qemu"
+            dirs.extend([base / "bin", base])
+        user_profile = os.environ.get("USERPROFILE")
+        if user_profile:
+            up = Path(user_profile)
+            dirs.extend([
+                up / "scoop" / "apps" / "qemu" / "current",
+                up / "scoop" / "shims",
+            ])
+        dirs.extend([
+            Path(r"C:\Program Files\qemu"),
+            Path(r"C:\Program Files (x86)\qemu"),
+        ])
+    else:
+        home_base = Path.home() / ".local" / "share" / "isovm" / "qemu"
+        dirs.extend([home_base / "bin", home_base / "usr" / "bin", home_base])
+    return dirs
+
+
+def find_x86_tool(base_name: str, data_dir: Path) -> Optional[Path]:
+    exe_name = f"{base_name}.exe" if os.name == "nt" and not base_name.endswith(".exe") else base_name
+    for d in _portable_qemu_dirs(data_dir):
+        cand = d / exe_name
+        if cand.is_file():
+            return cand
+        if os.name == "nt" and exe_name != base_name:
+            plain = d / base_name
+            if plain.is_file():
+                return plain
+    found = shutil.which(exe_name) or shutil.which(base_name)
+    return Path(found) if found else None
+
+
+def find_ovmf_pair(qemu_bin: Optional[Path], data_dir: Path) -> Tuple[Optional[Path], Optional[Path]]:
+    candidates: List[Tuple[Path, Optional[Path]]] = []
+    if qemu_bin is not None:
+        qdir = qemu_bin.parent
+        candidates.extend([
+            (qdir / "share" / "edk2-x86_64-code.fd", qdir / "share" / "edk2-i386-vars.fd"),
+            (qdir / "share" / "qemu" / "edk2-x86_64-code.fd", qdir / "share" / "qemu" / "edk2-i386-vars.fd"),
+            (qdir / "OVMF_CODE_4M.fd", qdir / "OVMF_VARS_4M.fd"),
+            (qdir / "OVMF_CODE.fd", qdir / "OVMF_VARS.fd"),
+        ])
+    for d in _portable_qemu_dirs(data_dir):
+        candidates.extend([
+            (d / "share" / "edk2-x86_64-code.fd", d / "share" / "edk2-i386-vars.fd"),
+            (d / "ovmf" / "OVMF_CODE_4M.fd", d / "ovmf" / "OVMF_VARS_4M.fd"),
+            (d / "ovmf" / "OVMF_CODE.fd", d / "ovmf" / "OVMF_VARS.fd"),
+            (d / "OVMF_CODE_4M.fd", d / "OVMF_VARS_4M.fd"),
+            (d / "OVMF_CODE.fd", d / "OVMF_VARS.fd"),
+        ])
+    if os.name != "nt":
+        candidates.extend([
+            (Path("/usr/share/OVMF/OVMF_CODE_4M.fd"), Path("/usr/share/OVMF/OVMF_VARS_4M.fd")),
+            (Path("/usr/share/OVMF/OVMF_CODE.fd"), Path("/usr/share/OVMF/OVMF_VARS.fd")),
+            (Path("/usr/share/edk2/ovmf/OVMF_CODE.fd"), Path("/usr/share/edk2/ovmf/OVMF_VARS.fd")),
+            (Path("/usr/share/edk2-ovmf/x64/OVMF_CODE.4m.fd"), Path("/usr/share/edk2-ovmf/x64/OVMF_VARS.4m.fd")),
+            (Path("/usr/share/edk2-ovmf/x64/OVMF_CODE.fd"), Path("/usr/share/edk2-ovmf/x64/OVMF_VARS.fd")),
+            (Path("/usr/share/qemu/edk2-x86_64-code.fd"), Path("/usr/share/qemu/edk2-i386-vars.fd")),
+            (Path("/usr/share/qemu/OVMF.fd"), None),
+        ])
+    else:
+        candidates.extend([
+            (
+                Path(r"C:\Program Files\qemu\share\edk2-x86_64-code.fd"),
+                Path(r"C:\Program Files\qemu\share\edk2-i386-vars.fd"),
+            ),
+            (
+                Path(r"C:\Program Files (x86)\qemu\share\edk2-x86_64-code.fd"),
+                Path(r"C:\Program Files (x86)\qemu\share\edk2-i386-vars.fd"),
+            ),
+        ])
+    for code, vars_p in candidates:
+        if code.is_file():
+            valid_vars = vars_p if (vars_p is not None and vars_p.is_file()) else None
+            return code, valid_vars
+    return None, None
+
+
+def is_kvm_available() -> bool:
+    if sys.platform.startswith("linux"):
+        try:
+            with open("/dev/kvm", "r+b", buffering=0):
+                return True
+        except OSError:
+            return False
+    return False
+
+
+def probe_x86_capabilities(data_dir: Path) -> Dict[str, object]:
+    qemu_bin = find_x86_tool("qemu-system-x86_64", data_dir)
+    qemu_img = find_x86_tool("qemu-img", data_dir)
+    swtpm = find_x86_tool("swtpm", data_dir)
+    ovmf_code, ovmf_vars = find_ovmf_pair(qemu_bin, data_dir)
+    kvm_ok = is_kvm_available()
+
+    if sys.platform.startswith("linux"):
+        accel = "kvm" if kvm_ok else "tcg"
+    elif os.name == "nt":
+        accel = "whpx" if Path(r"C:\Windows\System32\WinHvPlatform.dll").is_file() else "tcg"
+    elif sys.platform == "darwin":
+        accel = "hvf"
+    else:
+        accel = "tcg"
+
+    return {
+        "available": qemu_bin is not None,
+        "qemu_x86_64": str(qemu_bin) if qemu_bin else None,
+        "qemu_img": str(qemu_img) if qemu_img else None,
+        "swtpm": str(swtpm) if swtpm else None,
+        "ovmf_code": str(ovmf_code) if ovmf_code else None,
+        "ovmf_vars": str(ovmf_vars) if ovmf_vars else None,
+        "kvm_available": kvm_ok,
+        "recommended_accel": accel,
+    }
+
+
+def detect_disk_format(path: Path) -> str:
+    try:
+        with path.open("rb") as fh:
+            magic = fh.read(8)
+        if len(magic) >= 4 and magic[:4] == b"QFI\xfb":
+            return "qcow2"
+        if len(magic) >= 8 and magic[:8] == b"vhdxfile":
+            return "vhdx"
+        if len(magic) >= 4 and magic[:4] == b"KDMV":
+            return "vmdk"
+    except OSError:
+        pass
+    ext = path.suffix.lower()
+    if ext == ".qcow2":
+        return "qcow2"
+    if ext == ".vhdx":
+        return "vhdx"
+    if ext == ".vmdk":
+        return "vmdk"
+    return "raw"
+
+
+def _alloc_free_tcp_port(start: int = 0, end: int = 0) -> int:
+    if start > 0 and end >= start:
+        for port in range(start, end + 1):
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                s.bind(("127.0.0.1", port))
+                return port
+            except OSError:
+                continue
+            finally:
+                s.close()
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+    finally:
+        s.close()
+
+
+def default_os_profiles(data_dir: Path) -> Dict[str, Dict[str, object]]:
+    profiles_root = data_dir / "profiles"
+    return {
+        "alpine": {
+            "id": "alpine",
+            "name": "Alpine Linux (RV64)",
+            "engine": "wasm-rv64",
+            "guest_os": "linux",
+            "preset": "alpine-rv64",
+            "ram_mb": 256,
+            "cpus": 1,
+            "disk_gb": 16,
+            "disk_path": str(data_dir / "disk.isodisk"),
+            "iso_path": "",
+            "drivers_iso_path": "",
+            "firmware": "opensbi",
+            "disk_bus": "virtio",
+            "nic_model": "virtio",
+            "tpm_enabled": False,
+            "net_enabled": False,
+            "accel": "wasm",
+            "boot_order": "auto",
+        },
+        "ubuntu": {
+            "id": "ubuntu",
+            "name": "Ubuntu (x86_64)",
+            "engine": "qemu-x86_64",
+            "guest_os": "linux",
+            "preset": "ubuntu",
+            "ram_mb": 2048,
+            "cpus": 2,
+            "disk_gb": 32,
+            "disk_path": str(profiles_root / "ubuntu" / "disk.qcow2"),
+            "iso_path": "",
+            "drivers_iso_path": "",
+            "firmware": "uefi",
+            "disk_bus": "virtio",
+            "nic_model": "virtio",
+            "tpm_enabled": False,
+            "net_enabled": True,
+            "accel": "auto",
+            "boot_order": "auto",
+        },
+        "windows": {
+            "id": "windows",
+            "name": "Windows (x86_64)",
+            "engine": "qemu-x86_64",
+            "guest_os": "windows",
+            "preset": "win11",
+            "ram_mb": 4096,
+            "cpus": 4,
+            "disk_gb": 64,
+            "disk_path": str(profiles_root / "windows" / "disk.qcow2"),
+            "iso_path": "",
+            "drivers_iso_path": "",
+            "firmware": "uefi",
+            "disk_bus": "sata",
+            "nic_model": "e1000e",
+            "tpm_enabled": True,
+            "net_enabled": True,
+            "accel": "auto",
+            "boot_order": "auto",
+        },
+    }
+
+
+def scan_local_media(data_dir: Path) -> List[Dict[str, object]]:
+    """Discover local .iso and x86 disk images in common user/project directories."""
+    allowed_exts = {".iso", ".qcow2", ".img", ".raw", ".vmdk", ".vhdx"}
+    search_roots = [
+        data_dir / "isos",
+        data_dir / "profiles",
+        Path.home() / "Downloads",
+        Path.home() / "ISOs",
+        Path.home() / "isos",
+    ]
+    for root in _repo_root_candidates():
+        search_roots.append(root / "images")
+        search_roots.append(root / "vms")
+
+    results: List[Dict[str, object]] = []
+    seen: set = set()
+
+    def _visit(directory: Path, depth: int) -> None:
+        if depth > 2 or not directory.is_dir():
+            return
+        try:
+            entries = sorted(directory.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            return
+        for entry in entries:
+            try:
+                if entry.is_dir() and not entry.is_symlink():
+                    if depth < 2 and not entry.name.startswith("."):
+                        _visit(entry, depth + 1)
+                elif entry.is_file():
+                    ext = entry.suffix.lower()
+                    if ext not in allowed_exts:
+                        continue
+                    resolved = str(entry.resolve())
+                    if resolved in seen:
+                        continue
+                    seen.add(resolved)
+                    st = entry.stat()
+                    results.append({
+                        "name": entry.name,
+                        "path": resolved,
+                        "size": st.st_size,
+                        "kind": "iso" if ext == ".iso" else "disk",
+                    })
+                    if len(results) >= 120:
+                        return
+            except OSError:
+                continue
+
+    for base in search_roots:
+        _visit(base, 0)
+        if len(results) >= 120:
+            break
+
+    return results
+
+
+class QemuX86Manager:
+    """Manages an x86_64 QEMU guest (Ubuntu, Windows 10/11, ReactOS) with VNC + HMP + Serial + Internet."""
+
+    def __init__(self, data_dir: Path) -> None:
+        self.data_dir = data_dir
+        self.lock = threading.RLock()
+        self.proc: Optional[subprocess.Popen] = None
+        self.swtpm_proc: Optional[subprocess.Popen] = None
+        self.tpm_sock_path: Optional[Path] = None
+        self.active_profile_id: Optional[str] = None
+        self.active_profile: Optional[Dict[str, object]] = None
+        self.vnc_port: Optional[int] = None
+        self.monitor_port: Optional[int] = None
+        self.serial_port: Optional[int] = None
+        self.started_at: float = 0.0
+        self.paused: bool = False
+        self.net_enabled: bool = True
+        self.accel_used: str = "tcg"
+        self.last_error: str = ""
+        self._serial_sock: Optional[socket.socket] = None
+        self._log_buf = bytearray()
+        self._log_lock = threading.Lock()
+        self._stop_threads = threading.Event()
+        self._reader_threads: List[threading.Thread] = []
+
+    def _append_log(self, data: bytes) -> None:
+        if not data:
+            return
+        with self._log_lock:
+            self._log_buf.extend(data)
+            if len(self._log_buf) > 512 * 1024:
+                del self._log_buf[: len(self._log_buf) - 512 * 1024]
+
+    def append_log_line(self, text: str) -> None:
+        self._append_log((text + "\r\n").encode("utf-8", errors="replace"))
+
+    def read_console(self, offset: int = 0) -> Tuple[str, int]:
+        with self._log_lock:
+            total = len(self._log_buf)
+            if offset < 0 or offset > total:
+                offset = 0
+            chunk = bytes(self._log_buf[offset:total])
+            return chunk.decode("utf-8", errors="replace"), total
+
+    def write_console(self, data: bytes) -> bool:
+        with self.lock:
+            sock = self._serial_sock
+        if sock is None or not data:
+            return False
+        try:
+            sock.sendall(data)
+            return True
+        except OSError:
+            return False
+
+    def is_running(self) -> bool:
+        with self.lock:
+            if self.proc is None:
+                return False
+            if self.proc.poll() is not None:
+                rc = self.proc.returncode
+                self.proc = None
+                self._cleanup_helpers()
+                self.append_log_line(f"[IsoVM x86_64] QEMU prosessi päättyi (exit code {rc}).")
+                return False
+            return True
+
+    def status_dict(self) -> Dict[str, object]:
+        with self.lock:
+            running = self.is_running()
+            disk_bytes = 0
+            disk_path_str = ""
+            iso_path_str = ""
+            if self.active_profile:
+                disk_path_str = str(self.active_profile.get("disk_path") or "")
+                iso_path_str = str(self.active_profile.get("iso_path") or "")
+                if disk_path_str:
+                    dp = Path(disk_path_str)
+                    if dp.is_file():
+                        disk_bytes = dp.stat().st_size
+            return {
+                "running": running,
+                "profile_id": self.active_profile_id if running else None,
+                "paused": self.paused if running else False,
+                "net_enabled": self.net_enabled,
+                "vnc_ready": bool(running and self.vnc_port is not None),
+                "vnc_port": self.vnc_port if running else None,
+                "accel": self.accel_used if running else None,
+                "pid": self.proc.pid if (running and self.proc) else None,
+                "uptime_sec": round(time.time() - self.started_at, 1) if running else 0.0,
+                "disk_path": disk_path_str,
+                "disk_bytes": disk_bytes,
+                "iso_path": iso_path_str,
+                "last_error": self.last_error,
+            }
+
+    def ensure_disk(self, disk_path: Path, disk_gb: int, qemu_img: Optional[Path]) -> str:
+        disk_path.parent.mkdir(parents=True, exist_ok=True)
+        if disk_path.is_file() and disk_path.stat().st_size > 0:
+            return detect_disk_format(disk_path)
+
+        size_gb = max(1, int(disk_gb))
+        prefer_qcow2 = disk_path.suffix.lower() == ".qcow2" or disk_path.suffix == ""
+        if prefer_qcow2 and qemu_img is not None:
+            res = subprocess.run(
+                [str(qemu_img), "create", "-f", "qcow2", str(disk_path), f"{size_gb}G"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res.returncode == 0:
+                self.append_log_line(f"[IsoVM x86_64] Luotiin QCOW2-levy ({size_gb} GiB): {disk_path}")
+                return "qcow2"
+            self.append_log_line(
+                f"[IsoVM x86_64] qemu-img varoitus ({res.stderr.strip()}), luodaan sparse raw -levy."
+            )
+
+        with disk_path.open("wb") as fh:
+            fh.truncate(size_gb * 1024 * 1024 * 1024)
+        self.append_log_line(f"[IsoVM x86_64] Luotiin sparse raw -levy ({size_gb} GiB): {disk_path}")
+        return "raw"
+
+    def _start_swtpm(self, profile_dir: Path, swtpm_bin: Path) -> Optional[Path]:
+        if os.name == "nt":
+            return None
+        tpm_dir = profile_dir / "tpm"
+        tpm_dir.mkdir(parents=True, exist_ok=True)
+        sock_path = tpm_dir / "swtpm-sock"
+        try:
+            sock_path.unlink()
+        except OSError:
+            pass
+        proc = subprocess.Popen(
+            [
+                str(swtpm_bin),
+                "socket",
+                "--tpmstate",
+                f"dir={tpm_dir}",
+                "--ctrl",
+                f"type=unixio,path={sock_path}",
+                "--tpm2",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        deadline = time.monotonic() + 2.0
+        while not sock_path.exists():
+            if proc.poll() is not None:
+                err = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+                self.append_log_line(f"[IsoVM x86_64] swtpm käynnistys epäonnistui: {err.strip()}")
+                return None
+            if time.monotonic() >= deadline:
+                proc.terminate()
+                self.append_log_line("[IsoVM x86_64] swtpm aikakatkaisu — jatketaan ilman TPM 2.0:aa.")
+                return None
+            time.sleep(0.03)
+        self.swtpm_proc = proc
+        self.tpm_sock_path = sock_path
+        return sock_path
+
+    def _cleanup_helpers(self) -> None:
+        self._stop_threads.set()
+        if self._serial_sock is not None:
+            try:
+                self._serial_sock.close()
+            except OSError:
+                pass
+            self._serial_sock = None
+        if self.swtpm_proc is not None:
+            try:
+                self.swtpm_proc.terminate()
+                self.swtpm_proc.wait(timeout=2.0)
+            except Exception:
+                try:
+                    self.swtpm_proc.kill()
+                except Exception:
+                    pass
+            self.swtpm_proc = None
+        if self.tpm_sock_path is not None:
+            try:
+                self.tpm_sock_path.unlink()
+            except OSError:
+                pass
+            self.tpm_sock_path = None
+        self.vnc_port = None
+        self.monitor_port = None
+        self.serial_port = None
+        self.paused = False
+
+    def stop(self) -> None:
+        with self.lock:
+            proc = self.proc
+            self.proc = None
+            if proc is not None:
+                try:
+                    if proc.poll() is None:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=4.0)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait(timeout=2.0)
+                except Exception:
+                    pass
+            self._cleanup_helpers()
+            self.active_profile_id = None
+
+    def send_hmp(self, cmd: str, timeout: float = 4.0) -> Tuple[bool, str]:
+        with self.lock:
+            if not self.is_running() or self.monitor_port is None:
+                return False, "x86_64 VM ei ole käynnissä."
+            port = self.monitor_port
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=timeout) as s:
+                s.settimeout(0.4)
+                # Drain initial QEMU monitor banner
+                try:
+                    s.recv(4096)
+                except socket.timeout:
+                    pass
+                s.sendall((cmd.strip() + "\n").encode("utf-8"))
+                chunks: List[bytes] = []
+                deadline = time.monotonic() + timeout
+                while time.monotonic() < deadline:
+                    try:
+                        data = s.recv(4096)
+                        if not data:
+                            break
+                        chunks.append(data)
+                        if b"(qemu) " in data:
+                            break
+                    except socket.timeout:
+                        if chunks:
+                            break
+                out = b"".join(chunks).decode("utf-8", errors="replace")
+                return True, out.strip()
+        except OSError as exc:
+            return False, f"QEMU monitor -virhe: {exc}"
+
+    def start(self, profile: Dict[str, object]) -> Dict[str, object]:
+        with self.lock:
+            self.stop()
+            self.last_error = ""
+            with self._log_lock:
+                self._log_buf.clear()
+
+            caps = probe_x86_capabilities(self.data_dir)
+            qemu_bin_str = caps.get("qemu_x86_64")
+            if not qemu_bin_str:
+                msg = (
+                    "qemu-system-x86_64 ei löytynyt. Asenna se ilman sudoa tai pakettienhallinnalla:\n"
+                    "  Linux  : ./scripts/setup-x86.sh --install-apt  (tai --portable)\n"
+                    "  Windows: ./scripts/setup-x86.ps1  (tai: scoop install qemu)"
+                )
+                self.last_error = msg
+                raise RuntimeError(msg)
+
+            qemu_bin = Path(str(qemu_bin_str))
+            qemu_img = Path(str(caps["qemu_img"])) if caps.get("qemu_img") else None
+            swtpm_bin = Path(str(caps["swtpm"])) if caps.get("swtpm") else None
+            ovmf_code = Path(str(caps["ovmf_code"])) if caps.get("ovmf_code") else None
+            ovmf_vars_tpl = Path(str(caps["ovmf_vars"])) if caps.get("ovmf_vars") else None
+
+            profile_id = str(profile.get("id") or "x86")
+            profile_dir = self.data_dir / "profiles" / profile_id
+            profile_dir.mkdir(parents=True, exist_ok=True)
+
+            disk_path = Path(
+                str(profile.get("disk_path") or (profile_dir / "disk.qcow2"))
+            ).expanduser()
+            disk_gb = max(1, int(profile.get("disk_gb") or 32))
+            disk_fmt = self.ensure_disk(disk_path, disk_gb, qemu_img)
+
+            iso_raw = str(profile.get("iso_path") or "").strip()
+            iso_path = Path(iso_raw).expanduser() if iso_raw else None
+            if iso_path is not None and not iso_path.is_file():
+                msg = f"ISO-tiedostoa ei löytynyt: {iso_path}"
+                self.last_error = msg
+                raise FileNotFoundError(msg)
+
+            drv_raw = str(profile.get("drivers_iso_path") or "").strip()
+            drv_path = Path(drv_raw).expanduser() if drv_raw else None
+            if drv_path is not None and not drv_path.is_file():
+                msg = f"Ajuri-ISO-tiedostoa ei löytynyt: {drv_path}"
+                self.last_error = msg
+                raise FileNotFoundError(msg)
+
+            is_windows = str(profile.get("guest_os") or "linux").lower() == "windows"
+            ram_mb = max(256, int(profile.get("ram_mb") or (4096 if is_windows else 2048)))
+            cpus = max(1, min(32, int(profile.get("cpus") or 2)))
+            firmware = str(profile.get("firmware") or "uefi").lower()
+            disk_bus = str(profile.get("disk_bus") or ("sata" if is_windows else "virtio")).lower()
+            nic_model = str(profile.get("nic_model") or ("e1000e" if is_windows else "virtio")).lower()
+            tpm_req = bool(profile.get("tpm_enabled", False))
+            net_enabled = bool(profile.get("net_enabled", True))
+            boot_order = str(profile.get("boot_order") or "auto").lower()
+            accel_req = str(profile.get("accel") or "auto").lower()
+
+            rec_accel = str(caps.get("recommended_accel") or "tcg")
+            effective_accel = rec_accel if accel_req == "auto" else accel_req
+
+            vnc_port = _alloc_free_tcp_port(5910, 5999)
+            vnc_disp = vnc_port - 5900
+            mon_port = _alloc_free_tcp_port()
+            ser_port = _alloc_free_tcp_port()
+
+            args: List[str] = [str(qemu_bin)]
+
+            # 1. Accelerator with safe TCG fallback
+            if effective_accel == "kvm":
+                args += ["-accel", "kvm", "-accel", "tcg"]
+            elif effective_accel == "whpx":
+                args += ["-accel", "whpx,kernel-irqchip=off", "-accel", "tcg"]
+            elif effective_accel == "hvf":
+                args += ["-accel", "hvf", "-accel", "tcg"]
+            else:
+                effective_accel = "tcg"
+                args += ["-accel", "tcg"]
+
+            # 2. Machine, RAM, CPU, RTC
+            args += ["-machine", "q35", "-m", f"{ram_mb}M"]
+            if cpus > 1:
+                args += ["-smp", f"{cpus},sockets=1,cores={cpus},threads=1"]
+
+            if is_windows:
+                if effective_accel == "kvm":
+                    args += [
+                        "-cpu",
+                        "host,hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time,hv_vpindex,hv_synic,hv_stimer",
+                    ]
+                else:
+                    args += ["-cpu", "max,hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time"]
+                args += ["-rtc", "base=localtime,clock=host"]
+            else:
+                args += ["-cpu", "host" if effective_accel == "kvm" else "max"]
+                args += ["-rtc", "base=utc,clock=host"]
+
+            args += ["-boot", "menu=on"]
+
+            # 3. Firmware (UEFI OVMF or SeaBIOS)
+            if firmware == "uefi" and ovmf_code is not None:
+                if ovmf_vars_tpl is not None:
+                    vars_qcow2 = profile_dir / "OVMF_VARS.qcow2"
+                    vars_raw = profile_dir / "OVMF_VARS.fd"
+                    vars_fmt = "raw"
+                    vars_path = vars_raw
+                    if vars_qcow2.is_file():
+                        vars_fmt = "qcow2"
+                        vars_path = vars_qcow2
+                    elif qemu_img is not None and not vars_raw.is_file():
+                        conv = subprocess.run(
+                            [str(qemu_img), "convert", "-f", "raw", "-O", "qcow2", str(ovmf_vars_tpl), str(vars_qcow2)],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        if conv.returncode == 0 and vars_qcow2.is_file():
+                            vars_fmt = "qcow2"
+                            vars_path = vars_qcow2
+                    if vars_fmt == "raw" and not vars_raw.is_file():
+                        shutil.copyfile(ovmf_vars_tpl, vars_raw)
+                    args += [
+                        "-drive",
+                        f"if=pflash,format=raw,readonly=on,file={ovmf_code}",
+                        "-drive",
+                        f"if=pflash,format={vars_fmt},file={vars_path}",
+                    ]
+                else:
+                    args += ["-bios", str(ovmf_code)]
+            elif firmware == "uefi":
+                self.append_log_line(
+                    "[IsoVM x86_64] Varoitus: OVMF UEFI -firmwarea ei löytynyt, käytetään SeaBIOSia."
+                )
+
+            # 4. Boot priority indices
+            if iso_path is not None:
+                if boot_order == "disk":
+                    disk_boot_idx, cd_boot_idx = 1, 2
+                else:
+                    # "auto" or "cd": CD first (Windows ISO prompts "Press any key...", falls through to disk)
+                    cd_boot_idx, disk_boot_idx = 1, 2
+            else:
+                disk_boot_idx, cd_boot_idx = 1, 2
+
+            # 5. Primary virtual disk
+            args += ["-drive", f"id=disk0,if=none,format={disk_fmt},file={disk_path}"]
+            if disk_bus == "virtio":
+                args += ["-device", f"virtio-blk-pci,drive=disk0,bootindex={disk_boot_idx}"]
+            else:
+                args += ["-device", f"ide-hd,drive=disk0,bus=ide.0,bootindex={disk_boot_idx}"]
+
+            # 6. Installation ISO & optional drivers ISO
+            if iso_path is not None:
+                args += [
+                    "-drive",
+                    f"id=cd0,if=none,media=cdrom,readonly=on,file={iso_path}",
+                    "-device",
+                    f"ide-cd,drive=cd0,bus=ide.1,bootindex={cd_boot_idx}",
+                ]
+            if drv_path is not None:
+                args += [
+                    "-drive",
+                    f"id=cd1,if=none,media=cdrom,readonly=on,file={drv_path}",
+                    "-device",
+                    "ide-cd,drive=cd1,bus=ide.2",
+                ]
+
+            # 7. Networking — SLIRP user-mode NAT for real internet (0 admin rights)
+            # Always attach NIC so F7 Air-gap toggle works live via `set_link nic0 on|off`.
+            args += ["-netdev", "user,id=net0"]
+            if nic_model == "virtio":
+                args += ["-device", "virtio-net-pci,netdev=net0,id=nic0"]
+            else:
+                args += ["-device", "e1000e,netdev=net0,id=nic0"]
+
+            # 8. Graphics (VNC loopback) + USB tablet absolute pointer + USB keyboard
+            args += [
+                "-vga", "std",
+                "-device", "qemu-xhci",
+                "-device", "usb-tablet",
+                "-device", "usb-kbd",
+                "-vnc", f"127.0.0.1:{vnc_disp}",
+                "-monitor", f"tcp:127.0.0.1:{mon_port},server=on,wait=off",
+                "-serial", f"tcp:127.0.0.1:{ser_port},server=on,wait=off",
+            ]
+
+            # 9. Optional software TPM 2.0 (for Windows 11)
+            if tpm_req:
+                if swtpm_bin is not None and os.name != "nt":
+                    tpm_sock = self._start_swtpm(profile_dir, swtpm_bin)
+                    if tpm_sock is not None:
+                        args += [
+                            "-chardev", f"socket,id=chrtpm,path={tpm_sock}",
+                            "-tpmdev", "emulator,id=tpm0,chardev=chrtpm",
+                            "-device", "tpm-tis,tpmdev=tpm0",
+                        ]
+                else:
+                    self.append_log_line(
+                        "[IsoVM x86_64] Varoitus: swtpm (TPM 2.0) ei saatavilla, käynnistetään ilman TPM:ää."
+                    )
+
+            self.append_log_line(
+                f"[IsoVM x86_64] Käynnistetään {profile.get('name', profile_id)} "
+                f"({ram_mb} MiB RAM · {cpus} vCPU · {effective_accel.upper()} · "
+                f"Internet: {'Päällä (NAT)' if net_enabled else 'Air-gap'})"
+            )
+            if iso_path is not None:
+                self.append_log_line(f"[IsoVM x86_64] ISO: {iso_path}")
+            self.append_log_line(f"[IsoVM x86_64] Levy: {disk_path} ({disk_fmt}, {disk_gb} GiB)")
+
+            try:
+                proc = subprocess.Popen(
+                    args,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                )
+            except OSError as exc:
+                self._cleanup_helpers()
+                self.last_error = f"QEMU käynnistys epäonnistui: {exc}"
+                raise RuntimeError(self.last_error) from exc
+
+            self.proc = proc
+            self.active_profile_id = profile_id
+            self.active_profile = dict(profile)
+            self.active_profile["disk_path"] = str(disk_path)
+            self.vnc_port = vnc_port
+            self.monitor_port = mon_port
+            self.serial_port = ser_port
+            self.started_at = time.time()
+            self.paused = False
+            self.net_enabled = net_enabled
+            self.accel_used = effective_accel
+            self._stop_threads.clear()
+
+            # Wait briefly to detect immediate QEMU startup errors
+            deadline = time.monotonic() + 2.5
+            vnc_ready = False
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    err_text = ""
+                    if proc.stderr is not None:
+                        try:
+                            err_text = proc.stderr.read().decode("utf-8", errors="replace").strip()
+                        except Exception:
+                            pass
+                    self.proc = None
+                    self._cleanup_helpers()
+                    self.last_error = err_text or f"QEMU pysähtyi heti (exit {proc.returncode})"
+                    self.append_log_line(f"[IsoVM x86_64 virhe] {self.last_error}")
+                    raise RuntimeError(self.last_error)
+                try:
+                    with socket.create_connection(("127.0.0.1", vnc_port), timeout=0.15):
+                        vnc_ready = True
+                        break
+                except OSError:
+                    time.sleep(0.08)
+
+            # Background stderr reader
+            def _stderr_pump(p: subprocess.Popen) -> None:
+                if p.stderr is None:
+                    return
+                try:
+                    for raw_line in iter(p.stderr.readline, b""):
+                        if not raw_line:
+                            break
+                        self._append_log(b"[QEMU] " + raw_line.replace(b"\n", b"\r\n"))
+                except Exception:
+                    pass
+
+            # Background serial TCP reader
+            def _serial_pump(port: int) -> None:
+                sock: Optional[socket.socket] = None
+                for _ in range(30):
+                    if self._stop_threads.is_set():
+                        return
+                    try:
+                        sock = socket.create_connection(("127.0.0.1", port), timeout=0.5)
+                        sock.settimeout(0.5)
+                        break
+                    except OSError:
+                        time.sleep(0.1)
+                if sock is None:
+                    return
+                with self.lock:
+                    self._serial_sock = sock
+                try:
+                    while not self._stop_threads.is_set():
+                        try:
+                            chunk = sock.recv(4096)
+                            if not chunk:
+                                break
+                            self._append_log(chunk)
+                        except socket.timeout:
+                            continue
+                        except OSError:
+                            break
+                finally:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+
+            t_err = threading.Thread(target=_stderr_pump, args=(proc,), daemon=True)
+            t_ser = threading.Thread(target=_serial_pump, args=(ser_port,), daemon=True)
+            t_err.start()
+            t_ser.start()
+            self._reader_threads = [t_err, t_ser]
+
+            # If profile asked for air-gap initially, disable NIC link via HMP
+            if not net_enabled:
+                self.send_hmp("set_link nic0 off", timeout=2.0)
+
+            if vnc_ready:
+                self.append_log_line(f"[IsoVM x86_64] VNC-näyttö valmis (127.0.0.1:{vnc_port}).")
+            return self.status_dict()
+
+    def set_network_enabled(self, enabled: bool) -> Tuple[bool, str]:
+        with self.lock:
+            self.net_enabled = bool(enabled)
+            if not self.is_running():
+                return True, "updated"
+        ok, out = self.send_hmp(f"set_link nic0 {'on' if enabled else 'off'}")
+        if ok:
+            self.append_log_line(
+                f"[IsoVM x86_64] Verkko: {'Internet PÄÄLLÄ (NAT)' if enabled else 'Air-gap (ESTETTY)'}."
+            )
+        return ok, out
+
+    def set_paused(self, paused: bool) -> Tuple[bool, str]:
+        ok, out = self.send_hmp("stop" if paused else "cont")
+        if ok:
+            with self.lock:
+                self.paused = bool(paused)
+            self.append_log_line(f"[IsoVM x86_64] {'Tauolla.' if paused else 'Jatkettu.'}")
+        return ok, out
+
+    def reset(self) -> Tuple[bool, str]:
+        ok, out = self.send_hmp("system_reset")
+        if ok:
+            with self.lock:
+                self.paused = False
+            self.append_log_line("[IsoVM x86_64] Järjestelmä resetoitu (F8).")
+        return ok, out
+
+
+def _ws_send_frame(sock: socket.socket, opcode: int, payload: bytes) -> None:
+    n = len(payload)
+    header = bytearray([0x80 | (opcode & 0x0F)])
+    if n < 126:
+        header.append(n)
+    elif n < 65536:
+        header.append(126)
+        header.extend(struct.pack("!H", n))
+    else:
+        header.append(127)
+        header.extend(struct.pack("!Q", n))
+    sock.sendall(bytes(header) + payload)
+
+
+class _WsFrameParser:
+    """Incremental RFC 6455 client-to-server WebSocket frame parser."""
+
+    def __init__(self) -> None:
+        self.buf = bytearray()
+        self.frag_opcode: Optional[int] = None
+        self.frag_chunks: List[bytes] = []
+
+    def feed(self, data: bytes) -> List[Tuple[int, bytes]]:
+        self.buf.extend(data)
+        frames: List[Tuple[int, bytes]] = []
+        while True:
+            if len(self.buf) < 2:
+                break
+            b0 = self.buf[0]
+            b1 = self.buf[1]
+            fin = (b0 & 0x80) != 0
+            opcode = b0 & 0x0F
+            masked = (b1 & 0x80) != 0
+            length = b1 & 0x7F
+            idx = 2
+            if length == 126:
+                if len(self.buf) < 4:
+                    break
+                length = struct.unpack("!H", self.buf[2:4])[0]
+                idx = 4
+            elif length == 127:
+                if len(self.buf) < 10:
+                    break
+                length = struct.unpack("!Q", self.buf[2:10])[0]
+                idx = 10
+            mask_len = 4 if masked else 0
+            total = idx + mask_len + length
+            if len(self.buf) < total:
+                break
+            if masked:
+                mask = self.buf[idx : idx + 4]
+                raw = self.buf[idx + 4 : total]
+                payload = bytes(raw[i] ^ mask[i & 3] for i in range(length))
+            else:
+                payload = bytes(self.buf[idx:total])
+            del self.buf[:total]
+
+            # Control frames (Close=8, Ping=9, Pong=10) are never fragmented
+            if opcode >= 8:
+                frames.append((opcode, payload))
+            elif opcode != 0:
+                if fin:
+                    frames.append((opcode, payload))
+                else:
+                    self.frag_opcode = opcode
+                    self.frag_chunks = [payload]
+            else:
+                if self.frag_opcode is not None:
+                    self.frag_chunks.append(payload)
+                    if fin:
+                        frames.append((self.frag_opcode, b"".join(self.frag_chunks)))
+                        self.frag_opcode = None
+                        self.frag_chunks = []
+        return frames
+
+
+def proxy_websocket_to_vnc(client_sock: socket.socket, vnc_port: int) -> None:
+    """Bidirectional RFC 6455 binary WebSocket <-> local QEMU VNC TCP proxy."""
+    vnc_sock: Optional[socket.socket] = None
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        try:
+            vnc_sock = socket.create_connection(("127.0.0.1", vnc_port), timeout=0.5)
+            break
+        except OSError:
+            time.sleep(0.08)
+
+    if vnc_sock is None:
+        try:
+            _ws_send_frame(client_sock, 0x8, struct.pack("!H", 1011) + b"VNC unavailable")
+        except OSError:
+            pass
+        return
+
+    try:
+        client_sock.setblocking(False)
+        vnc_sock.setblocking(False)
+        try:
+            client_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            vnc_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+
+        parser = _WsFrameParser()
+        while True:
+            readable, _, errored = select.select(
+                [client_sock, vnc_sock], [], [client_sock, vnc_sock], 1.0
+            )
+            if errored:
+                break
+            if vnc_sock in readable:
+                try:
+                    data = vnc_sock.recv(65536)
+                except BlockingIOError:
+                    data = b""
+                except OSError:
+                    break
+                if not data:
+                    break
+                client_sock.setblocking(True)
+                try:
+                    _ws_send_frame(client_sock, 0x2, data)
+                finally:
+                    client_sock.setblocking(False)
+            if client_sock in readable:
+                try:
+                    ws_raw = client_sock.recv(65536)
+                except BlockingIOError:
+                    ws_raw = b""
+                except OSError:
+                    break
+                if not ws_raw:
+                    break
+                for opcode, payload in parser.feed(ws_raw):
+                    if opcode == 0x8:  # Close
+                        try:
+                            client_sock.setblocking(True)
+                            _ws_send_frame(client_sock, 0x8, b"")
+                        except OSError:
+                            pass
+                        return
+                    elif opcode == 0x9:  # Ping -> Pong
+                        client_sock.setblocking(True)
+                        try:
+                            _ws_send_frame(client_sock, 0xA, payload)
+                        finally:
+                            client_sock.setblocking(False)
+                    elif opcode in (0x1, 0x2) and payload:
+                        vnc_sock.setblocking(True)
+                        try:
+                            vnc_sock.sendall(payload)
+                        finally:
+                            vnc_sock.setblocking(False)
+    except OSError:
+        pass
+    finally:
+        try:
+            vnc_sock.close()
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------------------
 # Mode 1: Local Web Server (`--mode web`, 100% Python stdlib, 0 pip deps)
 # ---------------------------------------------------------------------------
 class LocalWebState:
@@ -501,10 +1552,65 @@ class LocalWebState:
         self.data_dir = data_dir
         self.disk_path = disk_path
         self.snapshots_dir = data_dir / "snapshots"
+        self.isos_dir = data_dir / "isos"
+        self.profiles_file = data_dir / "profiles.json"
         self.config_dict = config_dict
         self.lock = threading.Lock()
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.snapshots_dir.mkdir(parents=True, exist_ok=True)
+        self.isos_dir.mkdir(parents=True, exist_ok=True)
+        self.profiles: Dict[str, Dict[str, object]] = self._load_profiles()
+        self.x86 = QemuX86Manager(data_dir)
+
+    def _load_profiles(self) -> Dict[str, Dict[str, object]]:
+        defaults = default_os_profiles(self.data_dir)
+        defaults["alpine"]["disk_path"] = str(self.disk_path)
+        if self.profiles_file.is_file():
+            try:
+                saved = json.loads(self.profiles_file.read_text(encoding="utf-8"))
+                if isinstance(saved, dict):
+                    for pid, pdata in saved.items():
+                        if pid in defaults and isinstance(pdata, dict):
+                            merged = dict(defaults[pid])
+                            merged.update(pdata)
+                            merged["id"] = pid
+                            merged["engine"] = defaults[pid]["engine"]
+                            defaults[pid] = merged
+            except Exception:
+                pass
+        return defaults
+
+    def save_profiles(self) -> None:
+        raw = json.dumps(self.profiles, indent=2).encode("utf-8")
+        atomic_write_bytes(self.profiles_file, raw)
+
+    def profiles_with_runtime(self) -> Dict[str, Dict[str, object]]:
+        out: Dict[str, Dict[str, object]] = {}
+        for pid, prof in self.profiles.items():
+            p = dict(prof)
+            dp = Path(str(p.get("disk_path") or "")) if p.get("disk_path") else None
+            p["disk_exists"] = bool(dp and dp.is_file())
+            p["disk_bytes"] = dp.stat().st_size if (dp and dp.is_file()) else 0
+            ip = Path(str(p.get("iso_path") or "")) if p.get("iso_path") else None
+            p["iso_exists"] = bool(ip and ip.is_file())
+            out[pid] = p
+        return out
+
+    def update_profile(self, pid: str, updates: Dict[str, object]) -> Dict[str, object]:
+        if pid not in self.profiles:
+            raise KeyError(f"Unknown OS profile: {pid}")
+        allowed = {
+            "name", "preset", "ram_mb", "cpus", "disk_gb", "disk_path",
+            "iso_path", "drivers_iso_path", "firmware", "disk_bus",
+            "nic_model", "tpm_enabled", "net_enabled", "accel", "boot_order",
+            "cpu_mode",
+        }
+        prof = self.profiles[pid]
+        for k, v in updates.items():
+            if k in allowed:
+                prof[k] = v
+        self.save_profiles()
+        return self.profiles_with_runtime()[pid]
 
     def list_snapshots(self) -> List[str]:
         if not self.snapshots_dir.is_dir():
@@ -559,6 +1665,45 @@ def make_web_handler(state: LocalWebState):
             with path.open("rb") as fh:
                 shutil.copyfileobj(fh, self.wfile, length=1024 * 1024)
 
+        def _read_json_body(self, max_bytes: int = 256 * 1024) -> Dict[str, object]:
+            raw_len = self.headers.get("Content-Length")
+            if not raw_len:
+                return {}
+            length = int(raw_len)
+            if length < 0 or length > max_bytes:
+                raise ValueError("JSON body too large")
+            if length == 0:
+                return {}
+            raw = self.rfile.read(length)
+            data = json.loads(raw.decode("utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("Expected JSON object")
+            return data
+
+        def _handle_vnc_websocket(self) -> None:
+            ws_key = self.headers.get("Sec-WebSocket-Key")
+            if not ws_key:
+                self._send_json(400, {"ok": False, "error": "missing Sec-WebSocket-Key"})
+                return
+            status = state.x86.status_dict()
+            vnc_port = status.get("vnc_port")
+            if not status.get("running") or not isinstance(vnc_port, int):
+                self._send_json(409, {"ok": False, "error": "x86_64 VM is not running"})
+                return
+            accept = base64.b64encode(
+                hashlib.sha1((ws_key.strip() + WS_GUID).encode("ascii")).digest()
+            ).decode("ascii")
+            resp = (
+                "HTTP/1.1 101 Switching Protocols\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Accept: {accept}\r\n"
+                "\r\n"
+            ).encode("ascii")
+            self.connection.sendall(resp)
+            self.close_connection = True
+            proxy_websocket_to_vnc(self.connection, vnc_port)
+
         def do_GET(self) -> None:
             if not self._is_loopback():
                 self._send_json(403, {"ok": False, "error": "loopback only"})
@@ -566,6 +1711,11 @@ def make_web_handler(state: LocalWebState):
 
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
+            qs = urllib.parse.parse_qs(parsed.query)
+
+            if path == "/api/x86/vnc" and self.headers.get("Upgrade", "").lower() == "websocket":
+                self._handle_vnc_websocket()
+                return
 
             if path in ("/", "/index.html", "/isovm.html"):
                 self._send_bytes(200, "text/html; charset=utf-8", state.html_bytes)
@@ -576,6 +1726,7 @@ def make_web_handler(state: LocalWebState):
                     disk_exists = state.disk_path.is_file()
                     disk_size = state.disk_path.stat().st_size if disk_exists else 0
                     snaps = state.list_snapshots()
+                    profiles = state.profiles_with_runtime()
                 self._send_json(
                     200,
                     {
@@ -586,8 +1737,42 @@ def make_web_handler(state: LocalWebState):
                         "disk_path": str(state.disk_path),
                         "snapshots": snaps,
                         "config": state.config_dict,
+                        "x86_caps": probe_x86_capabilities(state.data_dir),
+                        "profiles": profiles,
+                        "active_x86": state.x86.status_dict(),
                     },
                 )
+                return
+
+            if path == "/api/profiles":
+                with state.lock:
+                    profiles = state.profiles_with_runtime()
+                self._send_json(200, {"ok": True, "profiles": profiles})
+                return
+
+            if path == "/api/x86/status":
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "x86_caps": probe_x86_capabilities(state.data_dir),
+                        "active_x86": state.x86.status_dict(),
+                    },
+                )
+                return
+
+            if path == "/api/x86/scan-media":
+                media = scan_local_media(state.data_dir)
+                self._send_json(200, {"ok": True, "media": media})
+                return
+
+            if path == "/api/x86/console":
+                try:
+                    offset = int(qs.get("offset", ["0"])[0])
+                except ValueError:
+                    offset = 0
+                text, next_offset = state.x86.read_console(offset)
+                self._send_json(200, {"ok": True, "text": text, "offset": next_offset})
                 return
 
             if path == "/api/disk":
@@ -627,7 +1812,219 @@ def make_web_handler(state: LocalWebState):
 
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
+            qs = urllib.parse.parse_qs(parsed.query)
 
+            # Streaming media upload endpoint (supports large ISO/disk files up to 16 GiB)
+            if path == "/api/x86/upload-media":
+                raw_len = self.headers.get("Content-Length")
+                if raw_len is None:
+                    self._send_json(411, {"ok": False, "error": "Content-Length required"})
+                    return
+                try:
+                    content_length = int(raw_len)
+                except ValueError:
+                    self._send_json(400, {"ok": False, "error": "invalid Content-Length"})
+                    return
+                if content_length <= 0 or content_length > MAX_MEDIA_UPLOAD_BYTES:
+                    self._send_json(413, {"ok": False, "error": "invalid media size"})
+                    return
+
+                pid = (qs.get("profile", [""])[0] or "").strip()
+                kind = (qs.get("kind", ["iso"])[0] or "iso").strip()
+                raw_name = qs.get("name", ["media.iso"])[0]
+                safe_name = sanitize_snapshot_name(raw_name)
+                if not safe_name:
+                    safe_name = f"{pid or 'guest'}-{kind}.iso"
+                if kind not in ("iso", "drivers_iso", "disk"):
+                    self._send_json(400, {"ok": False, "error": "invalid media kind"})
+                    return
+
+                if kind == "disk" and pid in state.profiles:
+                    target = Path(str(state.profiles[pid]["disk_path"])).expanduser()
+                else:
+                    target_opt = resolve_inside(state.isos_dir, safe_name)
+                    if target_opt is None:
+                        self._send_json(400, {"ok": False, "error": "invalid media filename"})
+                        return
+                    target = target_opt
+
+                try:
+                    written = atomic_write_stream(target, self.rfile, content_length)
+                    updated_profile = None
+                    if pid in state.profiles:
+                        field = "iso_path" if kind == "iso" else ("drivers_iso_path" if kind == "drivers_iso" else "disk_path")
+                        with state.lock:
+                            updated_profile = state.update_profile(pid, {field: str(target)})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                    return
+
+                print(f"[IsoVM] Uploaded {kind} -> {target} ({format_bytes(written)})", flush=True)
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "path": str(target),
+                        "bytes": written,
+                        "profile": updated_profile,
+                    },
+                )
+                return
+
+            # JSON / control endpoints for multi-OS profiles and x86_64 QEMU
+            if path.startswith("/api/profiles/"):
+                pid = path[len("/api/profiles/") :].strip()
+                if not SAFE_PROFILE_ID_RE.match(pid):
+                    self._send_json(400, {"ok": False, "error": "invalid profile id"})
+                    return
+                try:
+                    body = self._read_json_body()
+                    with state.lock:
+                        prof = state.update_profile(pid, body)
+                except KeyError as exc:
+                    self._send_json(404, {"ok": False, "error": str(exc)})
+                    return
+                except Exception as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                self._send_json(200, {"ok": True, "profile": prof})
+                return
+
+            if path == "/api/x86/start":
+                try:
+                    body = self._read_json_body()
+                    pid = str(body.get("profile") or "ubuntu").strip()
+                    with state.lock:
+                        if pid not in state.profiles:
+                            self._send_json(404, {"ok": False, "error": f"Unknown profile: {pid}"})
+                            return
+                        overrides = {k: v for k, v in body.items() if k != "profile"}
+                        if overrides:
+                            state.update_profile(pid, overrides)
+                        prof = dict(state.profiles[pid])
+                    if prof.get("engine") != "qemu-x86_64":
+                        self._send_json(400, {"ok": False, "error": f"Profile '{pid}' does not use QEMU x86_64"})
+                        return
+                    st = state.x86.start(prof)
+                    with state.lock:
+                        profiles = state.profiles_with_runtime()
+                    self._send_json(200, {"ok": True, "active_x86": st, "profiles": profiles})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                return
+
+            if path == "/api/x86/stop":
+                try:
+                    body = self._read_json_body()
+                except Exception:
+                    body = {}
+                if body.get("acpi"):
+                    ok, out = state.x86.send_hmp("system_powerdown")
+                    self._send_json(200 if ok else 500, {"ok": ok, "output": out, "active_x86": state.x86.status_dict()})
+                    return
+                state.x86.stop()
+                self._send_json(200, {"ok": True, "active_x86": state.x86.status_dict()})
+                return
+
+            if path == "/api/x86/reset":
+                ok, out = state.x86.reset()
+                self._send_json(200 if ok else 500, {"ok": ok, "output": out, "active_x86": state.x86.status_dict()})
+                return
+
+            if path == "/api/x86/pause":
+                try:
+                    body = self._read_json_body()
+                    paused = bool(body.get("paused", True))
+                except Exception as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                ok, out = state.x86.set_paused(paused)
+                self._send_json(200 if ok else 500, {"ok": ok, "output": out, "active_x86": state.x86.status_dict()})
+                return
+
+            if path == "/api/x86/net":
+                try:
+                    body = self._read_json_body()
+                    enabled = bool(body.get("enabled", True))
+                    pid = body.get("profile")
+                except Exception as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                ok, out = state.x86.set_network_enabled(enabled)
+                if isinstance(pid, str) and pid in state.profiles:
+                    with state.lock:
+                        state.update_profile(pid, {"net_enabled": enabled})
+                self._send_json(200 if ok else 500, {"ok": ok, "output": out, "active_x86": state.x86.status_dict()})
+                return
+
+            if path == "/api/x86/sendkey":
+                try:
+                    body = self._read_json_body()
+                    keys = str(body.get("keys") or "ctrl-alt-delete").strip().lower()
+                except Exception as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                if not SAFE_SENDKEY_RE.match(keys):
+                    self._send_json(400, {"ok": False, "error": "invalid key combination"})
+                    return
+                ok, out = state.x86.send_hmp(f"sendkey {keys}")
+                self._send_json(200 if ok else 500, {"ok": ok, "output": out})
+                return
+
+            if path == "/api/x86/snapshot/save":
+                ok, out = state.x86.send_hmp("savevm snap_latest", timeout=20.0)
+                if ok and ("Error" in out or "does not support snapshots" in out):
+                    self._send_json(500, {"ok": False, "error": out})
+                    return
+                self._send_json(200 if ok else 500, {"ok": ok, "output": out})
+                return
+
+            if path == "/api/x86/snapshot/load":
+                ok, out = state.x86.send_hmp("loadvm snap_latest", timeout=20.0)
+                if ok and ("Error" in out or "Could not find" in out or "does not support snapshots" in out):
+                    self._send_json(500, {"ok": False, "error": out})
+                    return
+                self._send_json(200 if ok else 500, {"ok": ok, "output": out})
+                return
+
+            if path == "/api/x86/disk/reset":
+                try:
+                    body = self._read_json_body()
+                    pid = str(body.get("profile") or "").strip()
+                    with state.lock:
+                        if pid not in state.profiles:
+                            self._send_json(404, {"ok": False, "error": f"Unknown profile: {pid}"})
+                            return
+                        prof = dict(state.profiles[pid])
+                    if state.x86.active_profile_id == pid:
+                        state.x86.stop()
+                    dp = Path(str(prof["disk_path"])).expanduser()
+                    if dp.is_file():
+                        dp.unlink()
+                    # Also remove per-profile OVMF_VARS so UEFI NVRAM resets cleanly
+                    for vname in ("OVMF_VARS.fd", "OVMF_VARS.qcow2"):
+                        vars_p = state.data_dir / "profiles" / pid / vname
+                        if vars_p.is_file():
+                            vars_p.unlink()
+                    with state.lock:
+                        profiles = state.profiles_with_runtime()
+                    self._send_json(200, {"ok": True, "profiles": profiles})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                return
+
+            if path == "/api/x86/console":
+                try:
+                    body = self._read_json_body()
+                    txt = str(body.get("text") or "")
+                except Exception as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                ok = state.x86.write_console(txt.encode("utf-8"))
+                self._send_json(200, {"ok": ok})
+                return
+
+            # Legacy binary endpoints (/api/disk and /api/snapshots/*)
             raw_len = self.headers.get("Content-Length")
             if raw_len is None:
                 self._send_json(411, {"ok": False, "error": "Content-Length required"})
@@ -714,11 +2111,21 @@ def run_web_mode(args: argparse.Namespace, bundle: PayloadBundle) -> int:
     actual_port = server.server_address[1]
     url = f"http://127.0.0.1:{actual_port}/"
 
+    x86_caps = probe_x86_capabilities(data_dir)
     print("============================================================")
-    print("  IsoVM (Hypermachine) — WebAssembly Local Runner (0 .exe)")
+    print("  IsoVM (Hypermachine) — Multi-OS Web Runner (0 .exe)")
     print("============================================================")
     print(f"  URL (Selain / Browser) : {url}")
     print(f"  Payload source         : {bundle.source_desc}")
+    print(f"  OS-profiilit           : Alpine (RV64 Wasm), Ubuntu (x86_64), Windows (x86_64)")
+    if x86_caps["available"]:
+        print(
+            f"  QEMU x86_64            : {x86_caps['qemu_x86_64']} "
+            f"(accel: {x86_caps['recommended_accel']}, OVMF: {'OK' if x86_caps['ovmf_code'] else 'BIOS'}, "
+            f"TPM2: {'OK' if x86_caps['swtpm'] else '--'})"
+        )
+    else:
+        print("  QEMU x86_64            : ei löytynyt (aja ./scripts/setup-x86.sh --portable Ubuntua/Windowsia varten)")
     print(f"  Data dir / Tallennus   : {data_dir}")
     print(f"  Virtual disk (.isodisk): {disk_path}")
     print(f"  Snapshots (.isosnap)   : {state.snapshots_dir}")
@@ -738,8 +2145,9 @@ def run_web_mode(args: argparse.Namespace, bundle: PayloadBundle) -> int:
     try:
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\n[IsoVM] Suljetaan paikallinen palvelin / Shutting down server...")
+        print("\n[IsoVM] Suljetaan paikallinen palvelin ja käynnissä olevat VM:t...")
     finally:
+        state.x86.stop()
         server.server_close()
     return 0
 
@@ -1616,8 +3024,19 @@ def cmd_info(args: argparse.Namespace) -> int:
     print(f"Python       : {sys.version.split()[0]} ({sys.platform})")
     print(f"Runner script: {Path(__file__).resolve()}")
     print("")
+    x86_caps = probe_x86_capabilities(data_dir)
     print("Engines:")
     print("  [OK]   web      : Always available (Python stdlib HTTP server + browser Wasm, 0 pip deps)")
+    print(
+        f"  [{'OK' if x86_caps['available'] else '--'}]   qemu-x86 : "
+        f"{x86_caps['qemu_x86_64'] or 'not found (Ubuntu/Windows x86_64 requires QEMU; run setup-x86.sh)'}"
+    )
+    if x86_caps["available"]:
+        print(
+            f"         x86 opts : accel={x86_caps['recommended_accel']}, "
+            f"ovmf={'OK' if x86_caps['ovmf_code'] else 'BIOS'}, "
+            f"swtpm={'OK' if x86_caps['swtpm'] else 'missing'}"
+        )
     print(f"  [{'OK' if wt_ok else '--'}]   wasmtime : {wt_msg}")
     print(f"  [{'OK' if tk_ok else '--'}]   tkinter  : {tk_msg}")
     print("")

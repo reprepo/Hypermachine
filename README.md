@@ -40,9 +40,13 @@ Jos haluat ajaa IsoVM:n **kokonaan ilman `.exe`-tiedostoja** (ei SmartScreen-var
 - Sisältää koko WebAssembly-virtuaalikoneen, OpenSBI-firmwaren, Alpine RISC-V Linux -ytimen ja `initramfs`:n yhdessä tiedostossa — toimii **100 % offline** ilman palvelinta.
 - Tukee pysyvää `.isodisk`-levytallennusta ja `.isosnap`-live-snapshoteja suoraan selaimessa.
 
-### Vaihtoehto 2 — Python-käynnistin (`portable/isovm.py` tai `dist/isovm-standalone.py`)
+### Vaihtoehto 2 — Python-käynnistin + Moni-OS-selain (Alpine / Ubuntu / Windows + Internet)
 - Toimii **Windows 11:ssä ja Linuxissa pelkällä Python 3.8+ -standardikirjastolla (0 `pip`-pakettia!)**.
 - **`dist/isovm-standalone.py`** sisältää kaikki tiedostot valmiiksi sisällään, kun taas **`portable/isovm.py`** lukee automaattisesti viereisen `isovm.html`-tiedoston (tai irralliset `--wasm` / `--images-dir` -tiedostot).
+- **Käyttöjärjestelmän vaihto suoraan selaimesta (Alpine ↔ Ubuntu ↔ Windows):**
+  - Yläpalkin OS-valitsimella voit vaihtaa lennossa **Alpine Linuxin (RV64 Wasm)**, **Ubuntun (x86_64)** ja **Windows 11 / 10 / ReactOS:n (x86_64)** välillä.
+  - Jokaisella käyttöjärjestelmällä on oma erillinen virtuaalilevynsä (`QCOW2` / `.isodisk`), omat laitteistoasetuksensa (RAM, vCPU, UEFI/BIOS, TPM 2.0) ja mahdollisuus valita oma `.iso`-asennusmedia suoraan koneelta tai lataamalla.
+  - **Internet-yhteys päällä oletuksena (0 Admin-oikeutta):** Ubuntu ja Windows käyttävät QEMU user-mode NAT -verkkoa suoraan selaimen 2D-näyttöön (sisäänrakennettu WebSocket-VNC-silta), ja internetin voi kytkeä päälle/pois lennossa (`F7` Air-gap).
 
 ```bash
 # Oletustila (0 pip-pakettia): käynnistää 127.0.0.1-palvelimen, avaa selaimen
