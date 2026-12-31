@@ -1,0 +1,13 @@
+[package]
+name = "vm-backend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rv64-core = { path = "../rv64-core" }
+vm-devices = { path = "../vm-devices" }
+vm-storage = { path = "../vm-storage" }
+vm-net = { path = "../vm-net" }
+serde.workspace = true
+thiserror.workspace = true

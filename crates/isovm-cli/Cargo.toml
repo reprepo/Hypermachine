@@ -1,0 +1,19 @@
+[package]
+name = "isovm-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "isovm"
+path = "src/main.rs"
+
+[dependencies]
+vm-backend = { path = "../vm-backend" }
+vm-storage = { path = "../vm-storage" }
+vm-sandbox = { path = "../vm-sandbox" }
+vm-ui = { path = "../vm-ui" }
+clap.workspace = true
+serde.workspace = true
+toml.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,13 @@
+[package]
+name = "vm-devices"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rv64-core = { path = "../rv64-core" }
+vm-storage = { path = "../vm-storage" }
+vm-net = { path = "../vm-net" }
+serde.workspace = true
+thiserror.workspace = true
+getrandom.workspace = true

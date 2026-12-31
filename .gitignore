@@ -1,0 +1,28 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Virtual machine disks, snapshots, and runtime data
+*.isodisk
+*.isosnap
+*.delta
+*.img
+*.qcow2
+*.raw
+vms/
+
+# Downloaded or built guest firmware, kernels, initramfs, and test binaries
+images/
+test-assets/
+*.bin
+*.dtb
+*.cpio
+*.cpio.gz
+
+# Editor & OS files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
