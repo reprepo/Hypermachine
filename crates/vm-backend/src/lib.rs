@@ -7,7 +7,11 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
-pub use qemu_backend::{build_qemu_args, QemuConfig, QemuTcgBackend};
+pub use qemu_backend::{
+    build_qemu_args, build_qemu_args_with_tpm, create_x86_disk, detect_disk_format,
+    probe_x86_host, resolve_accel, resolve_qemu_binary, DiskBus, FirmwareMode, GuestOs, NicModel,
+    QemuAccel, QemuConfig, QemuDisplay, QemuTcgBackend, WindowsProfile, X86HostCapabilities,
+};
 pub use rv64_backend::{MachineStateSnapshot, Rv64Backend};
 pub use rv64_core::CpuMode;
 pub use vm_net::NetConfig;

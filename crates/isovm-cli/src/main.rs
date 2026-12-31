@@ -9,7 +9,11 @@ use std::time::{Duration, Instant};
 
 use clap::{Args, Parser, Subcommand};
 use config::{parse_ram_mb, VmConfigFile};
-use vm_backend::{CpuMode, NetConfig, QemuConfig, QemuTcgBackend, Rv64Backend, Rv64Config, VmBackend};
+use vm_backend::{
+    create_x86_disk, probe_x86_host, resolve_accel, CpuMode, DiskBus, FirmwareMode, GuestOs,
+    NetConfig, NicModel, QemuAccel, QemuConfig, QemuTcgBackend, Rv64Backend, Rv64Config,
+    VmBackend, WindowsProfile,
+};
 use vm_sandbox::SandboxConfig;
 use vm_storage::{CowDisk, RawDisk, ISODISK_MAGIC};
 use vm_ui::{
@@ -25,14 +29,14 @@ const BTN_MIDDLE: u16 = 0x112;
 #[command(
     name = "isovm",
     version,
-    about = "IsoVM — Portable, zero-admin user-space 64-bit RISC-V virtual machine"
+    about = "IsoVM — Portable, zero-admin user-space RISC-V & x86_64 virtual machine"
 )]
 struct Cli {
     /// Path to vm.toml configuration file
     #[arg(short, long, global = true)]
     config: Option<PathBuf>,
 
-    /// Override guest RAM size (e.g. 256M, 512M, 1G, 4GiB; range 64 MiB – 8 GiB)
+    /// Override guest RAM size (e.g. 256M, 512M, 1G, 4GiB, 16G; range 64 MiB – 32 GiB)
     #[arg(long, global = true)]
     ram: Option<String>,
 
@@ -53,6 +57,11 @@ enum Commands {
         #[arg(long, default_value_t = 16)]
         disk_size_gb: u64,
     },
+    /// Check x86_64 host support or initialize Windows 10/11/Legacy VM profiles
+    Windows {
+        #[command(subcommand)]
+        action: WindowsCommands,
+    },
     /// Create, branch (CoW delta), or inspect virtual disk images (.isodisk / raw)
     Disk {
         #[command(subcommand)]
@@ -68,6 +77,48 @@ enum Commands {
     /// Internal sandboxed VM worker subprocess (invoked automatically in 2-process mode)
     #[command(hide = true)]
     Worker(WorkerArgs),
+}
+
+#[derive(Debug, Subcommand)]
+enum WindowsCommands {
+    /// Probe host for qemu-system-x86_64, qemu-img, KVM/WHPX/HVF, OVMF UEFI, and swtpm
+    Check,
+    /// Initialize a new portable Windows 10/11/Legacy x86_64 VM directory
+    Init {
+        /// Target VM directory (e.g. vms/win11)
+        #[arg(default_value = "vms/win11")]
+        dir: PathBuf,
+        /// Windows hardware profile: win11, win10, or legacy
+        #[arg(long, default_value = "win11")]
+        profile: String,
+        /// Optional Windows installation ISO path
+        #[arg(long)]
+        iso: Option<PathBuf>,
+        /// Optional VirtIO Windows drivers ISO path (e.g. virtio-win.iso)
+        #[arg(long)]
+        drivers_iso: Option<PathBuf>,
+        /// Override number of virtual CPUs
+        #[arg(long)]
+        cpus: Option<u32>,
+        /// Override virtual disk size in GiB (0 skips creating disk)
+        #[arg(long)]
+        disk_gb: Option<u64>,
+        /// Override primary disk controller bus: sata, virtio, or ide
+        #[arg(long)]
+        disk_bus: Option<String>,
+        /// Override virtual NIC model: e1000e or virtio
+        #[arg(long)]
+        nic: Option<String>,
+        /// Enable user-mode NAT networking by default
+        #[arg(long)]
+        net: bool,
+        /// Configure VNC display address (e.g. 127.0.0.1:0)
+        #[arg(long)]
+        vnc: Option<String>,
+        /// Disable software TPM 2.0 even on the win11 profile
+        #[arg(long)]
+        no_tpm: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -148,6 +199,36 @@ struct RunArgs {
     /// Override 2D framebuffer window height in pixels
     #[arg(long)]
     height: Option<u32>,
+    /// Primary installation ISO attached as a virtual CD-ROM
+    #[arg(long)]
+    iso: Option<PathBuf>,
+    /// Secondary drivers ISO attached as a second CD-ROM (e.g. virtio-win.iso)
+    #[arg(long)]
+    drivers_iso: Option<PathBuf>,
+    /// Number of virtual CPUs (for QEMU backend)
+    #[arg(long)]
+    cpus: Option<u32>,
+    /// CPU accelerator for QEMU backend: auto, kvm, whpx, hvf, or tcg
+    #[arg(long)]
+    accel: Option<String>,
+    /// Force UEFI (OVMF) firmware mode for x86_64 guests
+    #[arg(long)]
+    uefi: bool,
+    /// Force SeaBIOS (legacy BIOS) firmware mode for x86_64 guests
+    #[arg(long)]
+    bios: bool,
+    /// Enable software TPM 2.0 (swtpm) for Windows 11
+    #[arg(long)]
+    tpm: bool,
+    /// Disable software TPM 2.0
+    #[arg(long)]
+    no_tpm: bool,
+    /// Expose QEMU display over VNC (e.g. 127.0.0.1:0)
+    #[arg(long)]
+    vnc: Option<String>,
+    /// Primary disk controller bus: sata, virtio, or ide
+    #[arg(long)]
+    disk_bus: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -215,6 +296,19 @@ struct ResolvedRun {
     sandbox_two_process: bool,
     qemu_binary: Option<PathBuf>,
     qemu_arch: String,
+    guest_os: GuestOs,
+    cpus: u32,
+    accel: QemuAccel,
+    firmware_mode: FirmwareMode,
+    ovmf_code_path: Option<PathBuf>,
+    ovmf_vars_path: Option<PathBuf>,
+    iso_path: Option<PathBuf>,
+    drivers_iso_path: Option<PathBuf>,
+    disk_bus: DiskBus,
+    nic_model: NicModel,
+    tpm_enabled: bool,
+    tpm_state_dir: Option<PathBuf>,
+    vnc: Option<String>,
 }
 
 impl ResolvedRun {
@@ -337,11 +431,116 @@ fn resolve_run(
         .qemu_binary
         .as_deref()
         .map(|s| resolve_config_path(base_dir, s));
-    let qemu_arch = cfg
+
+    let guest_os = GuestOs::parse(&cfg.vm.os).ok_or_else(|| {
+        format!(
+            "invalid vm.os '{}' (expected 'linux' or 'windows')",
+            cfg.vm.os
+        )
+    })?;
+
+    let qemu_arch = cfg.vm.qemu_arch.clone().unwrap_or_else(|| {
+        if guest_os == GuestOs::Windows {
+            "x86_64".to_string()
+        } else {
+            "riscv64".to_string()
+        }
+    });
+
+    let cpus = args.cpus.unwrap_or(cfg.vm.cpus);
+    if cpus == 0 {
+        return Err("cpus must be at least 1".to_string());
+    }
+
+    let accel_str = args.accel.as_deref().unwrap_or(&cfg.vm.accel);
+    let accel = QemuAccel::parse(accel_str).ok_or_else(|| {
+        format!("invalid accel '{accel_str}' (expected 'auto', 'kvm', 'whpx', 'hvf', or 'tcg')")
+    })?;
+
+    if args.uefi && args.bios {
+        return Err("cannot specify both --uefi and --bios".to_string());
+    }
+    let firmware_mode = if args.uefi {
+        FirmwareMode::Uefi
+    } else if args.bios {
+        FirmwareMode::Bios
+    } else {
+        FirmwareMode::parse(&cfg.vm.firmware_mode).ok_or_else(|| {
+            format!(
+                "invalid firmware_mode '{}' (expected 'auto', 'uefi', or 'bios')",
+                cfg.vm.firmware_mode
+            )
+        })?
+    };
+
+    let ovmf_code_path = cfg
         .vm
-        .qemu_arch
-        .clone()
-        .unwrap_or_else(|| "riscv64".to_string());
+        .ovmf_code
+        .as_deref()
+        .map(|s| resolve_config_path(base_dir, s));
+    let ovmf_vars_path = cfg
+        .vm
+        .ovmf_vars
+        .as_deref()
+        .map(|s| resolve_config_path(base_dir, s));
+
+    let iso_path = args.iso.clone().or_else(|| {
+        cfg.vm
+            .iso
+            .as_deref()
+            .map(|s| resolve_config_path(base_dir, s))
+    });
+    let drivers_iso_path = args.drivers_iso.clone().or_else(|| {
+        cfg.vm
+            .drivers_iso
+            .as_deref()
+            .map(|s| resolve_config_path(base_dir, s))
+    });
+
+    let default_bus = if guest_os == GuestOs::Windows {
+        DiskBus::Sata
+    } else {
+        DiskBus::Virtio
+    };
+    let disk_bus = match args.disk_bus.as_deref().or(cfg.vm.disk_bus.as_deref()) {
+        Some(s) => DiskBus::parse(s).ok_or_else(|| {
+            format!("invalid disk_bus '{s}' (expected 'sata', 'virtio', or 'ide')")
+        })?,
+        None => default_bus,
+    };
+
+    let default_nic = if guest_os == GuestOs::Windows {
+        NicModel::E1000e
+    } else {
+        NicModel::Virtio
+    };
+    let nic_model = match cfg.vm.nic_model.as_deref() {
+        Some(s) => NicModel::parse(s)
+            .ok_or_else(|| format!("invalid nic_model '{s}' (expected 'e1000e' or 'virtio')"))?,
+        None => default_nic,
+    };
+
+    if args.tpm && args.no_tpm {
+        return Err("cannot specify both --tpm and --no-tpm".to_string());
+    }
+    let tpm_enabled = if args.no_tpm {
+        false
+    } else if args.tpm {
+        true
+    } else {
+        cfg.vm.tpm
+    };
+    let tpm_state_dir = if tpm_enabled {
+        Some(
+            base_dir
+                .map(|d| d.join("tpm"))
+                .unwrap_or_else(|| PathBuf::from("tpm")),
+        )
+    } else {
+        None
+    };
+
+    let vnc = args.vnc.clone().or_else(|| cfg.display.vnc.clone());
 
     Ok(ResolvedRun {
         name: cfg.vm.name.clone(),
@@ -368,7 +567,66 @@ fn resolve_run(
         sandbox_two_process: cfg.sandbox.two_process,
         qemu_binary,
         qemu_arch,
+        guest_os,
+        cpus,
+        accel,
+        firmware_mode,
+        ovmf_code_path,
+        ovmf_vars_path,
+        iso_path,
+        drivers_iso_path,
+        disk_bus,
+        nic_model,
+        tpm_enabled,
+        tpm_state_dir,
+        vnc,
     })
+}
+
+fn is_qemu_backend(backend: &str) -> bool {
+    backend.eq_ignore_ascii_case("qemu-tcg") || backend.eq_ignore_ascii_case("qemu")
+}
+
+fn build_qemu_config(run: &ResolvedRun) -> QemuConfig {
+    let mut ovmf_code_path = run.ovmf_code_path.clone();
+    let ovmf_vars_path = run.ovmf_vars_path.clone();
+
+    let wants_uefi = run.qemu_arch.eq_ignore_ascii_case("x86_64")
+        && (run.firmware_mode == FirmwareMode::Uefi
+            || (run.firmware_mode == FirmwareMode::Auto && run.guest_os == GuestOs::Windows));
+
+    if wants_uefi && ovmf_code_path.is_none() {
+        let caps = probe_x86_host();
+        ovmf_code_path = caps.ovmf_code;
+    }
+
+    QemuConfig {
+        qemu_binary: run.qemu_binary.clone(),
+        arch: run.qemu_arch.clone(),
+        ram_bytes: run.ram_bytes,
+        firmware_path: run.firmware_path.clone(),
+        kernel_path: run.kernel_path.clone(),
+        initrd_path: run.initrd_path.clone(),
+        disk_path: run.disk_path.clone(),
+        bootargs: run.bootargs.clone(),
+        net_enabled: run.net_enabled,
+        headless: run.headless,
+        extra_args: Vec::new(),
+        guest_os: run.guest_os,
+        cpus: run.cpus,
+        accel: run.accel,
+        firmware_mode: run.firmware_mode,
+        ovmf_code_path,
+        ovmf_vars_path,
+        iso_path: run.iso_path.clone(),
+        drivers_iso_path: run.drivers_iso_path.clone(),
+        disk_bus: run.disk_bus,
+        nic_model: run.nic_model,
+        tpm_enabled: run.tpm_enabled,
+        tpm_state_dir: run.tpm_state_dir.clone(),
+        vnc: run.vnc.clone(),
+        block_lan: run.block_lan,
+    }
 }
 
 fn build_worker_cli_args(run: &ResolvedRun) -> Vec<String> {
@@ -441,7 +699,7 @@ fn apply_sandbox_if_enabled(run: &ResolvedRun) {
 
     // Plan B (qemu-tcg) must spawn an external qemu-system-* child process, which
     // self-sandbox child-process/execve restrictions would block.
-    if run.backend.eq_ignore_ascii_case("qemu-tcg") || run.backend.eq_ignore_ascii_case("qemu") {
+    if is_qemu_backend(&run.backend) {
         eprintln!(
             "[sandbox] skipping self-sandbox for external qemu-tcg backend (requires child process exec)"
         );
@@ -493,19 +751,7 @@ fn build_backend(run: &ResolvedRun) -> Result<Box<dyn VmBackend>, String> {
             Box::new(be)
         }
         "qemu-tcg" | "qemu" => {
-            let qemu_cfg = QemuConfig {
-                qemu_binary: run.qemu_binary.clone(),
-                arch: run.qemu_arch.clone(),
-                ram_bytes: run.ram_bytes,
-                firmware_path: run.firmware_path.clone(),
-                kernel_path: run.kernel_path.clone(),
-                initrd_path: run.initrd_path.clone(),
-                disk_path: run.disk_path.clone(),
-                bootargs: run.bootargs.clone(),
-                net_enabled: run.net_enabled,
-                headless: run.headless,
-                extra_args: Vec::new(),
-            };
+            let qemu_cfg = build_qemu_config(run);
             let be = QemuTcgBackend::spawn(qemu_cfg).map_err(|e| e.to_string())?;
             Box::new(be)
         }
@@ -993,8 +1239,336 @@ fn handle_snapshot_command(action: SnapshotCommands) -> Result<(), String> {
     }
 }
 
+fn handle_windows_command(
+    action: WindowsCommands,
+    ram_override: Option<&str>,
+) -> Result<(), String> {
+    match action {
+        WindowsCommands::Check => {
+            let caps = probe_x86_host();
+            println!("IsoVM x86_64 / Windows Host Check");
+            println!(
+                "  qemu-system-x86_64: {}",
+                caps.qemu_x86_64
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "(not found)".to_string())
+            );
+            println!(
+                "  qemu-img:           {}",
+                caps.qemu_img
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "(not found — will use sparse raw disks)".to_string())
+            );
+            let accel_summary = if caps.kvm_available {
+                format!("available (recommended: {})", caps.recommended_accel)
+            } else if caps.recommended_accel != "tcg" {
+                format!("available (recommended: {})", caps.recommended_accel)
+            } else {
+                format!("fallback TCG (recommended: {})", caps.recommended_accel)
+            };
+            println!("  KVM/Hardware Accel: {accel_summary}");
+            println!(
+                "  OVMF UEFI Code:     {}",
+                caps.ovmf_code
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "(not found — SeaBIOS fallback)".to_string())
+            );
+            println!(
+                "  OVMF UEFI Vars:     {}",
+                caps.ovmf_vars_template
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "(not found)".to_string())
+            );
+            println!(
+                "  swtpm (TPM 2.0):    {}",
+                caps.swtpm
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "(not found — needed for Windows 11 TPM)".to_string())
+            );
+            if caps.qemu_x86_64.is_none() {
+                println!();
+                if cfg!(windows) {
+                    println!(
+                        "Setup hint: run scripts/setup-x86.ps1 to install portable QEMU x86_64 + OVMF."
+                    );
+                } else {
+                    println!(
+                        "Setup hint: run scripts/setup-x86.sh to install qemu-system-x86_64, OVMF, and swtpm."
+                    );
+                }
+            }
+            Ok(())
+        }
+        WindowsCommands::Init {
+            dir,
+            profile,
+            iso,
+            drivers_iso,
+            cpus,
+            disk_gb,
+            disk_bus,
+            nic,
+            net,
+            vnc,
+            no_tpm,
+        } => {
+            let win_profile = WindowsProfile::parse(&profile).ok_or_else(|| {
+                format!(
+                    "invalid Windows profile '{profile}' (expected 'win11', 'win10', or 'legacy')"
+                )
+            })?;
+            let (
+                default_ram_mb,
+                default_cpus,
+                default_fw_mode,
+                default_disk_bus,
+                default_nic,
+                default_tpm,
+                default_disk_gb,
+            ) = win_profile.defaults();
+
+            let ram_mb = match ram_override {
+                Some(ram_str) => parse_ram_mb(ram_str).map_err(|e| e.to_string())?,
+                None => default_ram_mb,
+            };
+            let cpus = cpus.unwrap_or(default_cpus);
+            if cpus == 0 {
+                return Err("--cpus must be at least 1".to_string());
+            }
+            let disk_gb = disk_gb.unwrap_or(default_disk_gb);
+            let disk_bus = match disk_bus {
+                Some(s) => DiskBus::parse(&s).ok_or_else(|| {
+                    format!("invalid --disk-bus '{s}' (expected 'sata', 'virtio', or 'ide')")
+                })?,
+                None => default_disk_bus,
+            };
+            let nic_model = match nic {
+                Some(s) => NicModel::parse(&s).ok_or_else(|| {
+                    format!("invalid --nic '{s}' (expected 'e1000e' or 'virtio')")
+                })?,
+                None => default_nic,
+            };
+            let tpm_enabled = if no_tpm { false } else { default_tpm };
+
+            let caps = probe_x86_host();
+
+            std::fs::create_dir_all(dir.join("snapshots")).map_err(|e| {
+                format!(
+                    "failed to create directory {}: {e}",
+                    dir.join("snapshots").display()
+                )
+            })?;
+            if tpm_enabled {
+                std::fs::create_dir_all(dir.join("tpm")).map_err(|e| {
+                    format!(
+                        "failed to create TPM directory {}: {e}",
+                        dir.join("tpm").display()
+                    )
+                })?;
+            }
+
+            let disk_filename = if disk_gb > 0 {
+                let prefer_qcow2 = caps.qemu_img.is_some();
+                let filename = if prefer_qcow2 {
+                    "disk.qcow2"
+                } else {
+                    "disk.img"
+                };
+                let disk_path = dir.join(filename);
+                let fmt = create_x86_disk(&disk_path, disk_gb, prefer_qcow2)
+                    .map_err(|e| format!("failed to create disk {}: {e}", disk_path.display()))?;
+                println!(
+                    "Created sparse {} disk {} ({} GiB virtual)",
+                    fmt,
+                    disk_path.display(),
+                    disk_gb
+                );
+                Some(filename.to_string())
+            } else {
+                None
+            };
+
+            let mut ovmf_code: Option<String> = None;
+            let mut ovmf_vars: Option<String> = None;
+            if default_fw_mode == FirmwareMode::Uefi {
+                if let Some(code_path) = &caps.ovmf_code {
+                    ovmf_code = Some(code_path.to_string_lossy().into_owned());
+                }
+                if let Some(vars_tpl) = &caps.ovmf_vars_template {
+                    let vars_dest = dir.join("ovmf_vars.fd");
+                    std::fs::copy(vars_tpl, &vars_dest).map_err(|e| {
+                        format!(
+                            "failed to copy OVMF vars {} -> {}: {e}",
+                            vars_tpl.display(),
+                            vars_dest.display()
+                        )
+                    })?;
+                    ovmf_vars = Some("ovmf_vars.fd".to_string());
+                    println!("Copied per-VM UEFI NVRAM to {}", vars_dest.display());
+                }
+            }
+
+            let vm_name = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| win_profile.as_str().to_string());
+
+            let mut vm_cfg = VmConfigFile::default();
+            vm_cfg.vm.name = vm_name;
+            vm_cfg.vm.ram_mb = ram_mb;
+            vm_cfg.vm.backend = "qemu-tcg".to_string();
+            vm_cfg.vm.qemu_arch = Some("x86_64".to_string());
+            vm_cfg.vm.os = "windows".to_string();
+            vm_cfg.vm.cpus = cpus;
+            vm_cfg.vm.accel = "auto".to_string();
+            vm_cfg.vm.firmware_mode = default_fw_mode.as_str().to_string();
+            vm_cfg.vm.ovmf_code = ovmf_code;
+            vm_cfg.vm.ovmf_vars = ovmf_vars;
+            vm_cfg.vm.disk = disk_filename;
+            vm_cfg.vm.iso = iso.as_ref().map(|p| p.to_string_lossy().into_owned());
+            vm_cfg.vm.drivers_iso = drivers_iso
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned());
+            vm_cfg.vm.disk_bus = Some(disk_bus.as_str().to_string());
+            vm_cfg.vm.nic_model = Some(nic_model.as_str().to_string());
+            vm_cfg.vm.tpm = tpm_enabled;
+            vm_cfg.network.enabled = net;
+            vm_cfg.display.headless = false;
+            vm_cfg.display.vnc = vnc;
+
+            vm_cfg.validate().map_err(|e| e.to_string())?;
+
+            let toml_path = dir.join("vm.toml");
+            let content = toml::to_string_pretty(&vm_cfg)
+                .map_err(|e| format!("failed to serialize vm.toml: {e}"))?;
+            std::fs::write(&toml_path, content)
+                .map_err(|e| format!("failed to write {}: {e}", toml_path.display()))?;
+
+            println!(
+                "Initialized Windows ({}) VM profile at {}",
+                win_profile.as_str(),
+                toml_path.display()
+            );
+            println!(
+                "  RAM: {} MiB | CPUs: {} | Firmware: {} | Disk bus: {} | NIC: {} | TPM 2.0: {}",
+                ram_mb,
+                cpus,
+                default_fw_mode.as_str(),
+                disk_bus.as_str(),
+                nic_model.as_str(),
+                if tpm_enabled { "on" } else { "off" }
+            );
+            if tpm_enabled && caps.swtpm.is_none() {
+                println!(
+                    "  Warning: swtpm not found on host; install swtpm or launch with --no-tpm"
+                );
+            }
+            if default_fw_mode == FirmwareMode::Uefi && caps.ovmf_code.is_none() {
+                println!(
+                    "  Warning: OVMF UEFI firmware not found; QEMU will fall back to SeaBIOS unless OVMF is installed"
+                );
+            }
+            println!();
+            println!("Launch with:");
+            if iso.is_some() {
+                println!("  isovm run --config {}", toml_path.display());
+            } else {
+                println!(
+                    "  isovm run --config {} --iso /path/to/Windows.iso",
+                    toml_path.display()
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
 fn run_vm(run: ResolvedRun) -> Result<(), String> {
+    // When running QEMU in native display or VNC mode, spawn QEMU directly without opening
+    // IsoVM's winit window on top of QEMU's own display.
+    if is_qemu_backend(&run.backend) && (!run.headless || run.vnc.is_some()) {
+        let qemu_cfg = build_qemu_config(&run);
+        let machine = if qemu_cfg.arch.eq_ignore_ascii_case("x86_64") {
+            "q35 (x86_64)"
+        } else {
+            "virt (riscv64)"
+        };
+        let resolved_accel = resolve_accel(qemu_cfg.accel, &qemu_cfg.arch);
+        let fw_desc = match qemu_cfg.firmware_mode {
+            FirmwareMode::Bios => "SeaBIOS (BIOS)",
+            FirmwareMode::Uefi => {
+                if qemu_cfg.ovmf_code_path.is_some() {
+                    "UEFI (OVMF)"
+                } else {
+                    "UEFI requested (OVMF not found — SeaBIOS fallback)"
+                }
+            }
+            FirmwareMode::Auto => {
+                if qemu_cfg.ovmf_code_path.is_some() {
+                    "auto -> UEFI (OVMF)"
+                } else {
+                    "auto -> SeaBIOS"
+                }
+            }
+        };
+
+        eprintln!(
+            "[isovm] Starting QEMU VM '{}' — machine: {}, OS: {}, RAM: {} MiB, CPUs: {}, accel: {} ({}), firmware: {}, TPM: {}",
+            run.name,
+            machine,
+            qemu_cfg.guest_os.as_str(),
+            run.ram_mb,
+            qemu_cfg.cpus,
+            qemu_cfg.accel.as_str(),
+            resolved_accel.as_str(),
+            fw_desc,
+            if qemu_cfg.tpm_enabled { "on" } else { "off" }
+        );
+        if let Some(iso) = &qemu_cfg.iso_path {
+            eprintln!("[isovm]   ISO:         {}", iso.display());
+        }
+        if let Some(drivers) = &qemu_cfg.drivers_iso_path {
+            eprintln!("[isovm]   Drivers ISO: {}", drivers.display());
+        }
+        if let Some(disk) = &qemu_cfg.disk_path {
+            eprintln!(
+                "[isovm]   Disk:        {} (bus: {})",
+                disk.display(),
+                qemu_cfg.disk_bus.as_str()
+            );
+        }
+
+        let vnc_addr = qemu_cfg.vnc.clone();
+        let mut be = QemuTcgBackend::spawn(qemu_cfg).map_err(|e| e.to_string())?;
+        if let Some(snap_path) = &run.restore_snapshot {
+            be.load_snapshot(snap_path)
+                .map_err(|e| format!("failed to restore snapshot {}: {e}", snap_path.display()))?;
+        }
+
+        if let Some(addr) = vnc_addr {
+            eprintln!("[isovm] VNC listening on {addr} — press Ctrl+C to stop");
+        } else {
+            eprintln!("[isovm] Native QEMU window opened — close window or press Ctrl+C to stop");
+        }
+
+        let exit_code = be
+            .wait()
+            .map_err(|e| format!("QEMU execution error: {e}"))?;
+        if exit_code != 0 {
+            return Err(format!("QEMU exited with status code {exit_code}"));
+        }
+        return Ok(());
+    }
+
     // 2-process sandboxed headless launch: Launcher spawns isolated `isovm worker ...`.
+    // Skipped for qemu-tcg since QEMU is already a separate subprocess and seccomp blocks execve.
     let use_two_process = run.sandbox_enabled
         && run.sandbox_two_process
         && !run.no_sandbox
@@ -1068,6 +1642,19 @@ fn run_worker(args: WorkerArgs) -> Result<(), String> {
         sandbox_two_process: false,
         qemu_binary: args.qemu_binary,
         qemu_arch: args.qemu_arch.unwrap_or_else(|| "riscv64".to_string()),
+        guest_os: GuestOs::Linux,
+        cpus: 1,
+        accel: QemuAccel::Auto,
+        firmware_mode: FirmwareMode::Auto,
+        ovmf_code_path: None,
+        ovmf_vars_path: None,
+        iso_path: None,
+        drivers_iso_path: None,
+        disk_bus: DiskBus::Virtio,
+        nic_model: NicModel::Virtio,
+        tpm_enabled: false,
+        tpm_state_dir: None,
+        vnc: None,
     };
 
     // Immediately enforce self-sandbox before loading guest images or executing guest code.
@@ -1100,15 +1687,33 @@ fn main() {
         Commands::Info => {
             let sb = cfg.sandbox_config();
             let ram_bytes = cfg.ram_bytes();
+            let is_x86 = cfg
+                .vm
+                .qemu_arch
+                .as_deref()
+                .map_or(false, |a| a.eq_ignore_ascii_case("x86_64"));
+            let is_windows = cfg.vm.os.eq_ignore_ascii_case("windows");
+
             println!("IsoVM v{}", env!("CARGO_PKG_VERSION"));
             println!("  VM Name:          {}", cfg.vm.name);
             println!("  Backend:          {}", cfg.vm.backend);
+            if let Some(arch) = &cfg.vm.qemu_arch {
+                println!("  Arch:             {arch}");
+            }
+            println!("  OS:               {}", cfg.vm.os);
+            println!("  CPUs:             {}", cfg.vm.cpus);
+            if is_qemu_backend(&cfg.vm.backend) || is_x86 || is_windows {
+                println!("  Accel:            {}", cfg.vm.accel);
+                println!("  Firmware Mode:    {}", cfg.vm.firmware_mode);
+            }
             println!("  CPU Mode:         {}", cfg.vm.cpu_mode);
             println!("  Guest RAM:        {} MiB ({} bytes)", cfg.vm.ram_mb, ram_bytes);
-            println!(
-                "  FDT Memory Node:  /memory@80000000 (0x80000000..0x{:x})",
-                0x8000_0000u64.saturating_add(ram_bytes)
-            );
+            if !is_x86 {
+                println!(
+                    "  FDT Memory Node:  /memory@80000000 (0x80000000..0x{:x})",
+                    0x8000_0000u64.saturating_add(ram_bytes)
+                );
+            }
             println!(
                 "  Sandbox:          enabled={}, two_process={}, allow_jit={}, limit={} MiB ({} bytes)",
                 cfg.sandbox.enabled,
@@ -1118,26 +1723,42 @@ fn main() {
                 sb.memory_limit_bytes()
             );
             println!(
-                "  Network:          {} (block_lan={})",
+                "  Network:          {} (block_lan={}{})",
                 if cfg.network.enabled {
                     "enabled"
                 } else {
                     "offline"
                 },
-                cfg.network.block_lan
+                cfg.network.block_lan,
+                cfg.vm
+                    .nic_model
+                    .as_deref()
+                    .map(|m| format!(", nic={m}"))
+                    .unwrap_or_default()
             );
             println!(
                 "  Display:          {} ({}x{})",
-                if cfg.display.headless {
-                    "headless"
+                if let Some(vnc) = &cfg.display.vnc {
+                    format!("vnc ({vnc})")
+                } else if cfg.display.headless {
+                    "headless".to_string()
                 } else {
-                    "window"
+                    "window".to_string()
                 },
                 cfg.display.width,
                 cfg.display.height
             );
+            if let Some(vnc) = &cfg.display.vnc {
+                println!("  VNC:              {vnc}");
+            }
             if let Some(fw) = &cfg.vm.firmware {
                 println!("  Firmware:         {fw}");
+            }
+            if let Some(code) = &cfg.vm.ovmf_code {
+                println!("  OVMF Code:        {code}");
+            }
+            if let Some(vars) = &cfg.vm.ovmf_vars {
+                println!("  OVMF Vars:        {vars}");
             }
             if let Some(k) = &cfg.vm.kernel {
                 println!("  Kernel:           {k}");
@@ -1146,7 +1767,23 @@ fn main() {
                 println!("  Initrd:           {i}");
             }
             if let Some(d) = &cfg.vm.disk {
-                println!("  Disk:             {d}");
+                if let Some(bus) = &cfg.vm.disk_bus {
+                    println!("  Disk:             {d} (bus={bus})");
+                } else {
+                    println!("  Disk:             {d}");
+                }
+            }
+            if let Some(iso) = &cfg.vm.iso {
+                println!("  ISO:              {iso}");
+            }
+            if let Some(drivers_iso) = &cfg.vm.drivers_iso {
+                println!("  Drivers ISO:      {drivers_iso}");
+            }
+            if cfg.vm.tpm || is_windows {
+                println!(
+                    "  TPM 2.0:          {}",
+                    if cfg.vm.tpm { "enabled" } else { "disabled" }
+                );
             }
             if let Some(b) = &cfg.vm.bootargs {
                 println!("  Bootargs:         {b}");
@@ -1190,6 +1827,7 @@ fn main() {
                 }
             }
         }
+        Commands::Windows { action } => handle_windows_command(action, cli.ram.as_deref()),
         Commands::Disk { action } => handle_disk_command(action),
         Commands::Snapshot { action } => handle_snapshot_command(action),
         Commands::Run(args) => match resolve_run(&cfg, cli.config.as_deref(), &args) {
@@ -1202,5 +1840,222 @@ fn main() {
     if let Err(e) = result {
         eprintln!("error: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_cli_parse_windows_check_and_init() {
+        let cli = Cli::try_parse_from(["isovm", "windows", "check"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Windows {
+                action: WindowsCommands::Check
+            }
+        ));
+
+        let cli = Cli::try_parse_from([
+            "isovm",
+            "--ram",
+            "8G",
+            "windows",
+            "init",
+            "vms/win11",
+            "--profile",
+            "win11",
+            "--iso",
+            "/isos/win11.iso",
+            "--drivers-iso",
+            "/isos/virtio-win.iso",
+            "--cpus",
+            "6",
+            "--disk-gb",
+            "80",
+            "--disk-bus",
+            "virtio",
+            "--nic",
+            "virtio",
+            "--net",
+            "--vnc",
+            "127.0.0.1:0",
+            "--no-tpm",
+        ])
+        .unwrap();
+        assert_eq!(cli.ram.as_deref(), Some("8G"));
+        match cli.command {
+            Commands::Windows {
+                action:
+                    WindowsCommands::Init {
+                        dir,
+                        profile,
+                        iso,
+                        drivers_iso,
+                        cpus,
+                        disk_gb,
+                        disk_bus,
+                        nic,
+                        net,
+                        vnc,
+                        no_tpm,
+                    },
+            } => {
+                assert_eq!(dir, PathBuf::from("vms/win11"));
+                assert_eq!(profile, "win11");
+                assert_eq!(iso, Some(PathBuf::from("/isos/win11.iso")));
+                assert_eq!(drivers_iso, Some(PathBuf::from("/isos/virtio-win.iso")));
+                assert_eq!(cpus, Some(6));
+                assert_eq!(disk_gb, Some(80));
+                assert_eq!(disk_bus.as_deref(), Some("virtio"));
+                assert_eq!(nic.as_deref(), Some("virtio"));
+                assert!(net);
+                assert_eq!(vnc.as_deref(), Some("127.0.0.1:0"));
+                assert!(no_tpm);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_resolve_run_and_build_qemu_config_windows() {
+        let toml_str = r#"
+[vm]
+name = "win11-test"
+ram_mb = 4096
+backend = "qemu-tcg"
+qemu_arch = "x86_64"
+os = "windows"
+cpus = 4
+accel = "auto"
+firmware_mode = "uefi"
+ovmf_code = "/fake/OVMF_CODE.fd"
+ovmf_vars = "ovmf_vars.fd"
+disk = "disk.qcow2"
+iso = "/isos/win11.iso"
+drivers_iso = "/isos/virtio.iso"
+disk_bus = "sata"
+nic_model = "e1000e"
+tpm = true
+
+[network]
+enabled = true
+block_lan = true
+
+[display]
+headless = false
+"#;
+        let cfg: VmConfigFile = toml::from_str(toml_str).unwrap();
+        let cli = Cli::try_parse_from([
+            "isovm",
+            "run",
+            "--cpus",
+            "6",
+            "--accel",
+            "tcg",
+            "--vnc",
+            "127.0.0.1:2",
+            "--disk-bus",
+            "virtio",
+            "--no-tpm",
+        ])
+        .unwrap();
+        let Commands::Run(args) = cli.command else {
+            unreachable!();
+        };
+
+        let run = resolve_run(&cfg, Some(Path::new("vms/win11/vm.toml")), &args).unwrap();
+        assert_eq!(run.guest_os, GuestOs::Windows);
+        assert_eq!(run.cpus, 6);
+        assert_eq!(run.accel, QemuAccel::Tcg);
+        assert_eq!(run.firmware_mode, FirmwareMode::Uefi);
+        assert_eq!(run.disk_bus, DiskBus::Virtio);
+        assert_eq!(run.nic_model, NicModel::E1000e);
+        assert!(!run.tpm_enabled);
+        assert!(run.tpm_state_dir.is_none());
+        assert_eq!(run.vnc.as_deref(), Some("127.0.0.1:2"));
+
+        let qcfg = build_qemu_config(&run);
+        assert_eq!(qcfg.arch, "x86_64");
+        assert_eq!(qcfg.guest_os, GuestOs::Windows);
+        assert_eq!(qcfg.cpus, 6);
+        assert_eq!(qcfg.accel, QemuAccel::Tcg);
+        assert_eq!(qcfg.firmware_mode, FirmwareMode::Uefi);
+        assert_eq!(qcfg.ovmf_code_path, Some(PathBuf::from("/fake/OVMF_CODE.fd")));
+        assert_eq!(
+            qcfg.ovmf_vars_path,
+            Some(PathBuf::from("vms/win11/ovmf_vars.fd"))
+        );
+        assert_eq!(qcfg.iso_path, Some(PathBuf::from("/isos/win11.iso")));
+        assert_eq!(
+            qcfg.drivers_iso_path,
+            Some(PathBuf::from("/isos/virtio.iso"))
+        );
+        assert_eq!(qcfg.disk_bus, DiskBus::Virtio);
+        assert_eq!(qcfg.nic_model, NicModel::E1000e);
+        assert!(!qcfg.tpm_enabled);
+        assert_eq!(qcfg.vnc.as_deref(), Some("127.0.0.1:2"));
+        assert!(qcfg.block_lan);
+    }
+
+    #[test]
+    fn test_conflicting_run_flags_rejected() {
+        let cfg = VmConfigFile::default();
+
+        let cli = Cli::try_parse_from(["isovm", "run", "--uefi", "--bios"]).unwrap();
+        let Commands::Run(args) = cli.command else {
+            unreachable!();
+        };
+        assert!(resolve_run(&cfg, None, &args).is_err());
+
+        let cli = Cli::try_parse_from(["isovm", "run", "--tpm", "--no-tpm"]).unwrap();
+        let Commands::Run(args) = cli.command else {
+            unreachable!();
+        };
+        assert!(resolve_run(&cfg, None, &args).is_err());
+    }
+
+    #[test]
+    fn test_windows_init_generates_valid_profile() {
+        let dir = std::env::temp_dir().join(format!(
+            "isovm-win-init-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let action = WindowsCommands::Init {
+            dir: dir.clone(),
+            profile: "win11".to_string(),
+            iso: Some(PathBuf::from("/isos/Win11.iso")),
+            drivers_iso: None,
+            cpus: None,
+            disk_gb: Some(0),
+            disk_bus: None,
+            nic: None,
+            net: true,
+            vnc: Some("127.0.0.1:0".to_string()),
+            no_tpm: false,
+        };
+        handle_windows_command(action, Some("8G")).unwrap();
+
+        assert!(dir.join("snapshots").is_dir());
+        assert!(dir.join("tpm").is_dir());
+        let toml_path = dir.join("vm.toml");
+        let loaded = VmConfigFile::load_or_default(Some(&toml_path)).unwrap();
+        assert_eq!(loaded.vm.ram_mb, 8192);
+        assert_eq!(loaded.vm.backend, "qemu-tcg");
+        assert_eq!(loaded.vm.qemu_arch.as_deref(), Some("x86_64"));
+        assert_eq!(loaded.vm.os, "windows");
+        assert_eq!(loaded.vm.cpus, 4);
+        assert_eq!(loaded.vm.firmware_mode, "uefi");
+        assert_eq!(loaded.vm.disk_bus.as_deref(), Some("sata"));
+        assert_eq!(loaded.vm.nic_model.as_deref(), Some("e1000e"));
+        assert!(loaded.vm.tpm);
+        assert_eq!(loaded.vm.iso.as_deref(), Some("/isos/Win11.iso"));
+        assert!(loaded.network.enabled);
+        assert_eq!(loaded.display.vnc.as_deref(), Some("127.0.0.1:0"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

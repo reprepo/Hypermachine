@@ -66,6 +66,61 @@ isovm snapshot inspect vms/default/snapshots/live.isosnap
 
 ---
 
+## Windows 10 / 11 ja x86_64 -käyttöjärjestelmien ajaminen (Plan B)
+
+IsoVM tukee myös aitojen **x86_64-käyttöjärjestelmien** (Windows 11, Windows 10, ReactOS, x86_64 Linux) ajamista Plan B (`qemu-x86_64`) -taustamoottorilla. Se käyttää automaattisesti laitteistokiihdytystä (**KVM** Linuxissa, **WHPX** Windowsissa) ja putoaa saumattomasti **QEMU TCG** -emulointiin ilman admin-oikeuksia, jos kiihdytystä ei ole käytettävissä.
+
+### 1. Ympäristön valmistelu (Linux & Windows)
+
+- **Linux:**
+  ```bash
+  # Tarkista QEMU, KVM, OVMF UEFI ja swtpm (TPM 2.0)
+  ./scripts/setup-x86.sh
+
+  # Asenna tarvittavat paketit (apt / dnf / pacman) TAI 0-sudo portable-asennus:
+  ./scripts/setup-x86.sh --install-apt
+  ./scripts/setup-x86.sh --portable
+
+  # Valinnainen: lataa ilmainen avoimen lähdekoodin ReactOS LiveCD pikakokeiluun
+  ./scripts/setup-x86.sh --fetch-reactos
+  ```
+- **Windows 10/11 (PowerShell — 0 Admin-oikeutta):**
+  ```powershell
+  irm https://raw.githubusercontent.com/reprepo/Hypermachine/main/scripts/setup-x86.ps1 | iex
+  ```
+  (Tarkistaa `qemu-system-x86_64.exe`:n ja WHPX-tilan sekä ohjeistaa `scoop install qemu` / `%LOCALAPPDATA%\IsoVM\qemu\` -asennuksen ilman admin-oikeuksia.)
+
+### 2. Windows 11, Windows 10 ja ReactOS -komennot
+
+```bash
+# Tarkista QEMU, KVM/WHPX, OVMF UEFI ja TPM 2.0 (swtpm)
+isovm windows check
+
+# Alusta Windows 11 -virtuaalikone (UEFI + TPM 2.0, 4 GiB RAM, 4 vCPU, 64 GiB levy)
+isovm windows init vms/win11 --profile win11 --iso ~/Downloads/Win11.iso --ram 4G --cpus 4 --disk-gb 64
+
+# Alusta Windows 10 -virtuaalikone
+isovm windows init vms/win10 --profile win10 --iso ~/Downloads/Win10.iso --ram 2G --cpus 2
+
+# Alusta ilmainen ReactOS LiveCD (ei lisenssiä, pikakokeilu)
+isovm windows init vms/reactos --profile legacy --iso images/reactos-live.iso
+
+# Käynnistä natiivissa ikkunassa (USB-tablet-hiiri, automaattinen KVM/WHPX-kiihdytys ja TCG-fallback)
+isovm run --config vms/win11/vm.toml
+
+# Käynnistä VNC-tilassa portissa 5900 (yhdistä VNC-ohjelmalla osoitteeseen 127.0.0.1:5900)
+isovm run --config vms/win11/vm.toml --vnc 127.0.0.1:0
+```
+
+> **Suorituskykyvinkki — VirtIO-ajurit Windowsille (`--drivers-iso virtio-win.iso`):**
+> Nopeampaa levy- ja verkkosuorituskykyä varten lataa virallinen [virtio-win.iso](https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso) (tai suorita `./scripts/setup-x86.sh --fetch-virtio`) ja liitä se alustuksessa valitsimella `--drivers-iso virtio-win.iso`:
+> ```bash
+> isovm windows init vms/win11 --profile win11 --iso ~/Downloads/Win11.iso --drivers-iso virtio-win.iso --ram 4G --cpus 4 --disk-gb 64
+> ```
+> Viralliset Windows-asennusmediat saa Microsoftin sivuilta ([Windows 11 ISO](https://www.microsoft.com/software-download/windows11), [Windows 10 ISO](https://www.microsoft.com/software-download/windows10ISO)).
+
+---
+
 ## Kääntäminen lähdekoodista & Windows-ristiinkäännös
 
 ```bash

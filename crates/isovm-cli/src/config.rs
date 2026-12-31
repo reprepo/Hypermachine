@@ -4,7 +4,7 @@ use thiserror::Error;
 use vm_sandbox::SandboxConfig;
 
 pub const MIN_RAM_MB: u64 = 64;
-pub const MAX_RAM_MB: u64 = 8192;
+pub const MAX_RAM_MB: u64 = 32768;
 pub const DEFAULT_RAM_MB: u64 = 512;
 
 #[derive(Debug, Error)]
@@ -66,6 +66,28 @@ pub struct VmSection {
     pub qemu_binary: Option<String>,
     #[serde(default)]
     pub qemu_arch: Option<String>,
+    #[serde(default = "default_os")]
+    pub os: String,
+    #[serde(default = "default_cpus")]
+    pub cpus: u32,
+    #[serde(default = "default_accel")]
+    pub accel: String,
+    #[serde(default = "default_firmware_mode")]
+    pub firmware_mode: String,
+    #[serde(default)]
+    pub ovmf_code: Option<String>,
+    #[serde(default)]
+    pub ovmf_vars: Option<String>,
+    #[serde(default)]
+    pub iso: Option<String>,
+    #[serde(default)]
+    pub drivers_iso: Option<String>,
+    #[serde(default)]
+    pub disk_bus: Option<String>,
+    #[serde(default)]
+    pub nic_model: Option<String>,
+    #[serde(default)]
+    pub tpm: bool,
 }
 
 impl Default for VmSection {
@@ -82,6 +104,17 @@ impl Default for VmSection {
             bootargs: None,
             qemu_binary: None,
             qemu_arch: None,
+            os: default_os(),
+            cpus: default_cpus(),
+            accel: default_accel(),
+            firmware_mode: default_firmware_mode(),
+            ovmf_code: None,
+            ovmf_vars: None,
+            iso: None,
+            drivers_iso: None,
+            disk_bus: None,
+            nic_model: None,
+            tpm: false,
         }
     }
 }
@@ -111,6 +144,8 @@ pub struct DisplaySection {
     pub width: u32,
     #[serde(default = "default_height")]
     pub height: u32,
+    #[serde(default)]
+    pub vnc: Option<String>,
 }
 
 impl Default for DisplaySection {
@@ -119,6 +154,7 @@ impl Default for DisplaySection {
             headless: false,
             width: default_width(),
             height: default_height(),
+            vnc: None,
         }
     }
 }
@@ -151,6 +187,18 @@ fn default_cpu_mode() -> String {
 }
 fn default_backend() -> String {
     "rv64".to_string()
+}
+fn default_os() -> String {
+    "linux".to_string()
+}
+fn default_cpus() -> u32 {
+    1
+}
+fn default_accel() -> String {
+    "auto".to_string()
+}
+fn default_firmware_mode() -> String {
+    "auto".to_string()
 }
 fn default_true() -> bool {
     true
@@ -258,8 +306,10 @@ mod tests {
         assert_eq!(parse_ram_mb("4GiB").unwrap(), 4096);
         assert_eq!(parse_ram_mb("64").unwrap(), 64);
         assert_eq!(parse_ram_mb("8G").unwrap(), 8192);
+        assert_eq!(parse_ram_mb("16G").unwrap(), 16384);
+        assert_eq!(parse_ram_mb("32G").unwrap(), 32768);
         assert!(parse_ram_mb("32M").is_err());
-        assert!(parse_ram_mb("16G").is_err());
+        assert!(parse_ram_mb("64G").is_err());
         assert!(parse_ram_mb("abc").is_err());
     }
 
@@ -283,8 +333,78 @@ height = 600
         let cfg: VmConfigFile = toml::from_str(toml_str).unwrap();
         cfg.validate().unwrap();
         assert_eq!(cfg.ram_bytes(), 1024 * 1024 * 1024);
+        assert_eq!(cfg.vm.os, "linux");
+        assert_eq!(cfg.vm.cpus, 1);
+        assert_eq!(cfg.vm.accel, "auto");
+        assert_eq!(cfg.vm.firmware_mode, "auto");
+        assert!(!cfg.vm.tpm);
+        assert!(cfg.display.vnc.is_none());
         let sb = cfg.sandbox_config();
         assert_eq!(sb.memory_limit_bytes(), (1024 + 128) * 1024 * 1024);
         assert!(!sb.allow_jit);
+    }
+
+    #[test]
+    fn test_windows11_toml_profile() {
+        let toml_str = r#"
+[vm]
+name = "win11-workstation"
+ram_mb = 8192
+backend = "qemu-tcg"
+qemu_arch = "x86_64"
+os = "windows"
+cpus = 4
+accel = "auto"
+firmware_mode = "uefi"
+ovmf_code = "/usr/share/OVMF/OVMF_CODE_4M.fd"
+ovmf_vars = "ovmf_vars.fd"
+disk = "disk.qcow2"
+iso = "/isos/Win11_24H2_English_x64.iso"
+drivers_iso = "/isos/virtio-win.iso"
+disk_bus = "sata"
+nic_model = "e1000e"
+tpm = true
+
+[network]
+enabled = true
+block_lan = true
+
+[display]
+headless = false
+width = 1280
+height = 800
+vnc = "127.0.0.1:0"
+"#;
+        let cfg: VmConfigFile = toml::from_str(toml_str).unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.vm.name, "win11-workstation");
+        assert_eq!(cfg.vm.ram_mb, 8192);
+        assert_eq!(cfg.vm.backend, "qemu-tcg");
+        assert_eq!(cfg.vm.qemu_arch.as_deref(), Some("x86_64"));
+        assert_eq!(cfg.vm.os, "windows");
+        assert_eq!(cfg.vm.cpus, 4);
+        assert_eq!(cfg.vm.accel, "auto");
+        assert_eq!(cfg.vm.firmware_mode, "uefi");
+        assert_eq!(
+            cfg.vm.ovmf_code.as_deref(),
+            Some("/usr/share/OVMF/OVMF_CODE_4M.fd")
+        );
+        assert_eq!(cfg.vm.ovmf_vars.as_deref(), Some("ovmf_vars.fd"));
+        assert_eq!(cfg.vm.disk.as_deref(), Some("disk.qcow2"));
+        assert_eq!(
+            cfg.vm.iso.as_deref(),
+            Some("/isos/Win11_24H2_English_x64.iso")
+        );
+        assert_eq!(
+            cfg.vm.drivers_iso.as_deref(),
+            Some("/isos/virtio-win.iso")
+        );
+        assert_eq!(cfg.vm.disk_bus.as_deref(), Some("sata"));
+        assert_eq!(cfg.vm.nic_model.as_deref(), Some("e1000e"));
+        assert!(cfg.vm.tpm);
+        assert!(cfg.network.enabled);
+        assert!(cfg.network.block_lan);
+        assert!(!cfg.display.headless);
+        assert_eq!(cfg.display.vnc.as_deref(), Some("127.0.0.1:0"));
     }
 }
