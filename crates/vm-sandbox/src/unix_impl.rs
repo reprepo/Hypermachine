@@ -1,12 +1,13 @@
 //! Zero-admin Unix / Linux sandboxing:
-//! `setrlimit`, `PR_SET_NO_NEW_PRIVS`, and Linux x86_64 `seccomp-bpf` syscall filtering.
+//! `setrlimit`, `PR_SET_DUMPABLE`, `PR_SET_PDEATHSIG`, `PR_SET_NO_NEW_PRIVS`,
+//! inherited FD sanitization, and Linux x86_64 `seccomp-bpf` syscall filtering.
 
 use std::io::ErrorKind;
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Child, Command};
 
-use crate::{SandboxConfig, SandboxError, SandboxStatus};
+use crate::{ChildProcessSandbox, SandboxConfig, SandboxError, SandboxStatus};
 
 /// Minimum virtual address space ceiling (512 MiB) so Rust's allocator and thread stacks work.
 const MIN_UNIX_RLIMIT_AS_BYTES: u64 = 512 * 1024 * 1024;
@@ -30,7 +31,13 @@ impl UnixChild {
             .wait()
             .map_err(|e| SandboxError::WaitFailed(e.to_string()))?;
         self.waited = true;
-        Ok(status.code().unwrap_or(-1))
+        if let Some(code) = status.code() {
+            Ok(code)
+        } else if let Some(sig) = status.signal() {
+            Ok(128 + sig)
+        } else {
+            Ok(-1)
+        }
     }
 
     pub(crate) fn kill(&mut self) -> Result<(), SandboxError> {
@@ -54,12 +61,9 @@ impl Drop for UnixChild {
     }
 }
 
-/// Cap a POSIX resource limit without ever attempting to raise its hard limit.
+/// Cap a POSIX resource limit without ever attempting to raise its hard limit or overflowing `rlim_t`.
 /// Safe to invoke inside `CommandExt::pre_exec` (only calls `getrlimit`/`setrlimit`).
-unsafe fn set_rlimit_capped(
-    resource: libc::c_int,
-    desired: u64,
-) -> Result<(), std::io::Error> {
+unsafe fn set_rlimit_capped(resource: libc::c_int, desired: u64) -> Result<(), std::io::Error> {
     let mut cur = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
@@ -68,7 +72,7 @@ unsafe fn set_rlimit_capped(
         return Err(std::io::Error::last_os_error());
     }
 
-    let desired_rlim = desired as libc::rlim_t;
+    let desired_rlim = desired.min(libc::rlim_t::MAX as u64) as libc::rlim_t;
     let capped = if cur.rlim_max == libc::RLIM_INFINITY {
         desired_rlim
     } else {
@@ -85,6 +89,159 @@ unsafe fn set_rlimit_capped(
     Ok(())
 }
 
+/// Best-effort `RLIMIT_MEMLOCK=0` helper (async-signal-safe).
+unsafe fn set_rlimit_memlock_zero() {
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
+    {
+        let _ = set_rlimit_capped(libc::RLIMIT_MEMLOCK as libc::c_int, 0);
+    }
+}
+
+/// Parse an ASCII decimal file descriptor name from a NUL-terminated `d_name` slice.
+#[cfg(target_os = "linux")]
+fn parse_fd_name(bytes: &[u8]) -> Option<libc::c_int> {
+    let mut val: u32 = 0;
+    let mut saw_digit = false;
+    for &b in bytes {
+        if b == 0 {
+            break;
+        }
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        saw_digit = true;
+        val = val.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
+    }
+    if !saw_digit {
+        return None;
+    }
+    libc::c_int::try_from(val).ok()
+}
+
+/// Mark an open non-CLOEXEC FD as `FD_CLOEXEC` (falling back to `close`) so inherited FDs >= 3
+/// are closed atomically on `execve` while preserving Rust's internal `FD_CLOEXEC` error pipe.
+unsafe fn close_or_cloexec_fd(fd: libc::c_int) {
+    let flags = libc::fcntl(fd, libc::F_GETFD);
+    if flags >= 0 && (flags & libc::FD_CLOEXEC) == 0 {
+        if libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) != 0 {
+            let _ = libc::close(fd);
+        }
+    }
+}
+
+/// Ensure all inherited file descriptors `>= min_fd` are closed across `execve`, keeping
+/// stdin/stdout/stderr (0, 1, 2) and Rust's internal `FD_CLOEXEC` exec-error pipe intact.
+///
+/// Async-signal-safe (zero heap allocations); safe to call inside `CommandExt::pre_exec`.
+unsafe fn close_fds_from(min_fd: libc::c_int) {
+    #[cfg(target_os = "linux")]
+    {
+        // Linux 5.11+: `close_range(min_fd, u32::MAX, CLOSE_RANGE_CLOEXEC)` marks every FD >= min_fd
+        // as FD_CLOEXEC in one syscall without breaking Rust's internal CLOEXEC exec-error pipe.
+        const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
+        let rc = libc::syscall(
+            libc::SYS_close_range,
+            min_fd as libc::c_uint,
+            u32::MAX,
+            CLOSE_RANGE_CLOEXEC,
+        );
+        if rc == 0 {
+            return;
+        }
+
+        // Fallback 1 (older Linux): scan `/proc/self/fd` using raw `getdents64` on a stack buffer.
+        let dir_fd = libc::open(
+            b"/proc/self/fd\0".as_ptr().cast::<libc::c_char>(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        );
+        if dir_fd >= 0 {
+            let mut buf = [0u8; 4096];
+            loop {
+                let nread = libc::syscall(
+                    libc::SYS_getdents64,
+                    dir_fd,
+                    buf.as_mut_ptr(),
+                    buf.len(),
+                );
+                if nread <= 0 {
+                    break;
+                }
+                let total = nread as usize;
+                let mut pos = 0usize;
+                // struct linux_dirent64: d_ino(8) + d_off(8) + d_reclen(2) + d_type(1) + d_name(...)
+                while pos + 19 < total {
+                    let reclen = u16::from_ne_bytes([buf[pos + 16], buf[pos + 17]]) as usize;
+                    if reclen < 20 || pos + reclen > total {
+                        break;
+                    }
+                    let name_slice = &buf[pos + 19..pos + reclen];
+                    if let Some(fd) = parse_fd_name(name_slice) {
+                        if fd >= min_fd && fd != dir_fd {
+                            close_or_cloexec_fd(fd);
+                        }
+                    }
+                    pos += reclen;
+                }
+            }
+            let _ = libc::close(dir_fd);
+            return;
+        }
+    }
+
+    // Fallback 2 (non-Linux Unix or /proc unavailable): bounded scan up to RLIMIT_NOFILE.
+    let mut max_fd: i64 = 4096;
+    let mut rl = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    if libc::getrlimit(libc::RLIMIT_NOFILE as _, &mut rl) == 0 && rl.rlim_cur != libc::RLIM_INFINITY
+    {
+        max_fd = (rl.rlim_cur as i64).clamp(i64::from(min_fd), 65536);
+    }
+    for fd in min_fd..(max_fd as libc::c_int) {
+        close_or_cloexec_fd(fd);
+    }
+}
+
+/// Set `PR_SET_PDEATHSIG(SIGKILL)` and immediately verify parent PID to close the fork/prctl race.
+#[cfg(target_os = "linux")]
+unsafe fn enforce_pdeathsig_or_exit(parent_pid: libc::pid_t) {
+    let _ = libc::prctl(
+        libc::PR_SET_PDEATHSIG,
+        libc::SIGKILL as libc::c_ulong,
+        0 as libc::c_ulong,
+        0 as libc::c_ulong,
+        0 as libc::c_ulong,
+    );
+    if libc::getppid() != parent_pid {
+        libc::_exit(128 + libc::SIGKILL);
+    }
+}
+
+/// Disable ptrace attachment and core dumps from peer host processes (`PR_SET_DUMPABLE(0)`).
+#[cfg(target_os = "linux")]
+unsafe fn set_non_dumpable() -> Result<(), std::io::Error> {
+    if libc::prctl(
+        libc::PR_SET_DUMPABLE,
+        0 as libc::c_ulong,
+        0 as libc::c_ulong,
+        0 as libc::c_ulong,
+        0 as libc::c_ulong,
+    ) != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn apply_rlimits(config: &SandboxConfig, notes: &mut Vec<String>) -> bool {
     let mut applied_any = false;
     let mem_limit = config.memory_limit_bytes().max(MIN_UNIX_RLIMIT_AS_BYTES);
@@ -95,6 +252,9 @@ fn apply_rlimits(config: &SandboxConfig, notes: &mut Vec<String>) -> bool {
         } else {
             notes.push("RLIMIT_CORE could not be lowered".to_string());
         }
+
+        // Best-effort RLIMIT_MEMLOCK=0 (ignore if unsupported/disallowed).
+        set_rlimit_memlock_zero();
 
         if set_rlimit_capped(libc::RLIMIT_NOFILE as libc::c_int, SANDBOX_MAX_NOFILE).is_ok() {
             applied_any = true;
@@ -158,36 +318,79 @@ pub(crate) mod seccomp {
 
     pub(crate) const BPF_LD_W_ABS: u16 = 0x20; // BPF_LD | BPF_W | BPF_ABS
     pub(crate) const BPF_JMP_JEQ_K: u16 = 0x15; // BPF_JMP | BPF_JEQ | BPF_K
+    pub(crate) const BPF_JMP_JGE_K: u16 = 0x35; // BPF_JMP | BPF_JGE | BPF_K
     pub(crate) const BPF_RET_K: u16 = 0x06; // BPF_RET | BPF_K
 
     pub(crate) const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
+    pub(crate) const X32_SYSCALL_BIT: u32 = 0x4000_0000;
     pub(crate) const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
     pub(crate) const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
 
+    const SECCOMP_SET_MODE_FILTER: libc::c_ulong = 1;
+    const SECCOMP_FILTER_FLAG_TSYNC: libc::c_ulong = 1;
+
     /// Linux x86_64 syscall numbers denied by the sandbox filter.
+    /// Note: `clone` (56) is intentionally kept allowed so Rust threads continue to function.
     pub(crate) const BLOCKED_X86_64_SYSCALLS: &[u32] = &[
+        // Execution & process creation escapes
         59,  // execve
         322, // execveat
+        57,  // fork
+        58,  // vfork
+        435, // clone3
+        // Cross-process inspection & memory access
         101, // ptrace
+        310, // process_vm_readv
+        311, // process_vm_writev
+        // High-risk kernel attack surface
+        425, // io_uring_setup
+        321, // bpf
+        323, // userfaultfd
+        298, // perf_event_open
+        // Namespaces & execution domain manipulation
+        272, // unshare
+        308, // setns
+        135, // personality
+        // Filesystem, mount, swap, and root changes
         165, // mount
-        246, // kexec_load
-        169, // reboot
-        167, // swapon
+        166, // umount2
+        155, // pivot_root
         161, // chroot
+        167, // swapon
+        168, // swapoff
+        // Kernel image & module loading / reboot
+        246, // kexec_load
+        320, // kexec_file_load
+        175, // init_module
+        313, // finit_module
+        176, // delete_module
+        169, // reboot
+        // Credential changes
         105, // setuid
+        113, // setreuid
+        117, // setresuid
         106, // setgid
+        114, // setregid
+        119, // setresgid
     ];
 
     pub(crate) fn deny_eperm_action() -> u32 {
         SECCOMP_RET_ERRNO | (libc::EPERM as u32 & 0x0000_ffff)
     }
 
-    /// Build a seccomp-bpf program that validates `AUDIT_ARCH_X86_64`, denies the blocked
-    /// syscalls with `EPERM`, and allows all remaining syscalls required by Rust std/sockets.
+    /// Build a seccomp-bpf program that:
+    /// 1. Validates `arch == AUDIT_ARCH_X86_64` (denies i386 / compat ABIs).
+    /// 2. Rejects x32 ABI syscalls (`nr >= 0x4000_0000`).
+    /// 3. Denies all listed dangerous x86_64 syscalls with `EPERM`.
+    /// 4. Allows remaining syscalls required by Rust std/threads/sockets.
     pub(crate) fn build_x86_64_filter() -> Vec<SockFilter> {
         let deny = deny_eperm_action();
         let count = BLOCKED_X86_64_SYSCALLS.len();
-        let mut prog = Vec::with_capacity(count + 6);
+        assert!(
+            count <= usize::from(u8::MAX),
+            "BLOCKED_X86_64_SYSCALLS exceeds single-byte BPF jump offset"
+        );
+        let mut prog = Vec::with_capacity(count + 8);
 
         // 0: Load `seccomp_data.arch` (offset 4)
         prog.push(SockFilter {
@@ -217,7 +420,22 @@ pub(crate) mod seccomp {
             jf: 0,
             k: 0,
         });
-        // 4..4+count: Jump to deny instruction at index `4 + count + 1` if syscall matches.
+        // 4: Reject x32 ABI syscalls (`nr >= __X32_SYSCALL_BIT`): fall through to deny (jt = 0),
+        //    otherwise jump over deny (jf = 1) into the x86_64 syscall denylist.
+        prog.push(SockFilter {
+            code: BPF_JMP_JGE_K,
+            jt: 0,
+            jf: 1,
+            k: X32_SYSCALL_BIT,
+        });
+        // 5: Deny x32 ABI syscall
+        prog.push(SockFilter {
+            code: BPF_RET_K,
+            jt: 0,
+            jf: 0,
+            k: deny,
+        });
+        // 6..6+count: Jump to deny instruction at index `6 + count + 1` if syscall matches.
         for (i, &nr) in BLOCKED_X86_64_SYSCALLS.iter().enumerate() {
             let jt = (count - i) as u8;
             prog.push(SockFilter {
@@ -227,14 +445,14 @@ pub(crate) mod seccomp {
                 k: nr,
             });
         }
-        // 4+count: Default allow
+        // 6+count: Default allow
         prog.push(SockFilter {
             code: BPF_RET_K,
             jt: 0,
             jf: 0,
             k: SECCOMP_RET_ALLOW,
         });
-        // 4+count+1: Deny with EPERM
+        // 6+count+1: Deny with EPERM
         prog.push(SockFilter {
             code: BPF_RET_K,
             jt: 0,
@@ -251,7 +469,40 @@ pub(crate) mod seccomp {
             len: filter.len() as u16,
             filter: filter.as_ptr(),
         };
+
+        // Prefer `seccomp(SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, &prog)` so all
+        // existing threads receive the filter atomically; fall back to `prctl(PR_SET_SECCOMP)`
+        // if the kernel returns ENOSYS or EINVAL.
         let rc = unsafe {
+            libc::syscall(
+                libc::SYS_seccomp,
+                SECCOMP_SET_MODE_FILTER,
+                SECCOMP_FILTER_FLAG_TSYNC,
+                &prog as *const SockFprog,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        if rc > 0 {
+            return Err(crate::SandboxError::PlatformError {
+                operation: "seccomp(SECCOMP_FILTER_FLAG_TSYNC)",
+                code: rc as i64,
+                message: format!("failed to synchronize seccomp filter with thread {rc}"),
+            });
+        }
+
+        let err = std::io::Error::last_os_error();
+        let raw = err.raw_os_error().unwrap_or(-1);
+        if raw != libc::ENOSYS && raw != libc::EINVAL {
+            return Err(crate::SandboxError::PlatformError {
+                operation: "seccomp(SECCOMP_SET_MODE_FILTER)",
+                code: i64::from(raw),
+                message: err.to_string(),
+            });
+        }
+
+        let prctl_rc = unsafe {
             libc::prctl(
                 libc::PR_SET_SECCOMP,
                 libc::SECCOMP_MODE_FILTER as libc::c_ulong,
@@ -260,38 +511,55 @@ pub(crate) mod seccomp {
                 0 as libc::c_ulong,
             )
         };
-        if rc != 0 {
-            let err = std::io::Error::last_os_error();
+        if prctl_rc != 0 {
+            let prctl_err = std::io::Error::last_os_error();
             return Err(crate::SandboxError::PlatformError {
                 operation: "prctl(PR_SET_SECCOMP)",
-                code: i64::from(err.raw_os_error().unwrap_or(-1)),
-                message: err.to_string(),
+                code: i64::from(prctl_err.raw_os_error().unwrap_or(-1)),
+                message: prctl_err.to_string(),
             });
         }
         Ok(())
     }
 }
 
-pub(crate) fn apply_self_sandbox(config: &SandboxConfig) -> Result<SandboxStatus, SandboxError> {
+pub(crate) fn apply_self_sandbox(
+    config: &SandboxConfig,
+    strict: bool,
+) -> Result<SandboxStatus, SandboxError> {
     let mut notes = Vec::new();
     let rlimit_applied = apply_rlimits(config, &mut notes);
+
+    #[cfg(target_os = "linux")]
+    if let Err(err) = unsafe { set_non_dumpable() } {
+        notes.push(format!("PR_SET_DUMPABLE(0) failed: {err}"));
+    }
 
     #[cfg(target_os = "linux")]
     let no_new_privs_applied = match apply_no_new_privs() {
         Ok(()) => true,
         Err(err) => {
+            if strict {
+                return Err(err);
+            }
             notes.push(format!("PR_SET_NO_NEW_PRIVS failed: {err}"));
             false
         }
     };
     #[cfg(not(target_os = "linux"))]
-    let no_new_privs_applied = false;
+    let no_new_privs_applied = {
+        let _ = strict;
+        false
+    };
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let seccomp_applied = if no_new_privs_applied {
         match seccomp::install_x86_64_filter() {
             Ok(()) => true,
             Err(err) => {
+                if strict {
+                    return Err(err);
+                }
                 notes.push(format!("seccomp-bpf filter skipped: {err}"));
                 false
             }
@@ -323,35 +591,119 @@ pub(crate) fn apply_self_sandbox(config: &SandboxConfig) -> Result<SandboxStatus
     })
 }
 
-pub(crate) fn spawn_sandboxed_worker(
-    exe: &Path,
-    args: &[String],
-    config: &SandboxConfig,
-) -> Result<UnixChild, SandboxError> {
-    let mem_limit = config.memory_limit_bytes().max(MIN_UNIX_RLIMIT_AS_BYTES);
-    let mut cmd = Command::new(exe);
-    cmd.args(args);
+pub(crate) fn configure_external_command(cmd: &mut Command, cfg: &ChildProcessSandbox) {
+    #[cfg(target_os = "linux")]
+    let parent_pid = unsafe { libc::getpid() };
+
+    let memory_limit = cfg.memory_limit_bytes;
+    let close_extra_fds = cfg.close_extra_fds;
+    let kill_on_parent_exit = cfg.kill_on_parent_exit;
+    let no_new_privs = cfg.no_new_privs;
+    let disable_core_dumps = cfg.disable_core_dumps;
 
     // SAFETY: The `pre_exec` closure only invokes async-signal-safe syscalls
-    // (`getrlimit`, `setrlimit`, and on Linux `prctl`). Note: seccomp-bpf denying `execve`
-    // must NOT be installed before `execve`; the worker installs it via `apply_self_sandbox`.
+    // (`prctl`, `getppid`, `_exit`, `close_range`/`open`/`getdents64`/`fcntl`/`close`,
+    // `getrlimit`, `setrlimit`) with zero heap allocations.
     unsafe {
         cmd.pre_exec(move || {
-            let _ = set_rlimit_capped(libc::RLIMIT_CORE as libc::c_int, 0);
-            let _ = set_rlimit_capped(libc::RLIMIT_NOFILE as libc::c_int, SANDBOX_MAX_NOFILE);
-            if set_rlimit_capped(libc::RLIMIT_AS as libc::c_int, mem_limit).is_err() {
-                let _ = set_rlimit_capped(libc::RLIMIT_DATA as libc::c_int, mem_limit);
-            }
             #[cfg(target_os = "linux")]
-            {
-                let _ = libc::prctl(
+            if kill_on_parent_exit {
+                enforce_pdeathsig_or_exit(parent_pid);
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = kill_on_parent_exit;
+
+            if close_extra_fds {
+                close_fds_from(3);
+            }
+
+            if disable_core_dumps {
+                let _ = set_rlimit_capped(libc::RLIMIT_CORE as libc::c_int, 0);
+                #[cfg(target_os = "linux")]
+                let _ = set_non_dumpable();
+            }
+
+            if let Some(limit) = memory_limit {
+                if set_rlimit_capped(libc::RLIMIT_AS as libc::c_int, limit).is_err() {
+                    let _ = set_rlimit_capped(libc::RLIMIT_DATA as libc::c_int, limit);
+                }
+            }
+
+            #[cfg(target_os = "linux")]
+            if no_new_privs {
+                let rc = libc::prctl(
                     libc::PR_SET_NO_NEW_PRIVS,
                     1 as libc::c_ulong,
                     0 as libc::c_ulong,
                     0 as libc::c_ulong,
                     0 as libc::c_ulong,
                 );
+                if rc != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
             }
+            #[cfg(not(target_os = "linux"))]
+            let _ = no_new_privs;
+
+            Ok(())
+        });
+    }
+}
+
+pub(crate) fn spawn_sandboxed_worker(
+    exe: &Path,
+    args: &[String],
+    config: &SandboxConfig,
+    strict: bool,
+) -> Result<UnixChild, SandboxError> {
+    let mem_limit = config.memory_limit_bytes().max(MIN_UNIX_RLIMIT_AS_BYTES);
+    #[cfg(target_os = "linux")]
+    let parent_pid = unsafe { libc::getpid() };
+
+    let mut cmd = Command::new(exe);
+    cmd.args(args);
+    cmd.env_clear();
+    for (k, v) in crate::sanitized_env_allowlist(false, &[]) {
+        cmd.env(k, v);
+    }
+
+    // SAFETY: The `pre_exec` closure only invokes async-signal-safe syscalls
+    // (`prctl`, `getppid`, `_exit`, `close_range`/`open`/`getdents64`/`fcntl`/`close`,
+    // `getrlimit`, `setrlimit`). Note: seccomp-bpf denying `execve` must NOT be installed
+    // before `execve`; the worker installs it via `apply_self_sandbox`.
+    unsafe {
+        cmd.pre_exec(move || {
+            #[cfg(target_os = "linux")]
+            enforce_pdeathsig_or_exit(parent_pid);
+
+            close_fds_from(3);
+
+            let _ = set_rlimit_capped(libc::RLIMIT_CORE as libc::c_int, 0);
+            #[cfg(target_os = "linux")]
+            let _ = set_non_dumpable();
+
+            set_rlimit_memlock_zero();
+            let _ = set_rlimit_capped(libc::RLIMIT_NOFILE as libc::c_int, SANDBOX_MAX_NOFILE);
+            if set_rlimit_capped(libc::RLIMIT_AS as libc::c_int, mem_limit).is_err() {
+                let _ = set_rlimit_capped(libc::RLIMIT_DATA as libc::c_int, mem_limit);
+            }
+
+            #[cfg(target_os = "linux")]
+            {
+                let rc = libc::prctl(
+                    libc::PR_SET_NO_NEW_PRIVS,
+                    1 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                    0 as libc::c_ulong,
+                );
+                if rc != 0 && strict {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = strict;
+
             Ok(())
         });
     }

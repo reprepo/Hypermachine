@@ -3,7 +3,9 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpStream, UdpSocket};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,17 +18,53 @@ use smoltcp::wire::{
 
 use crate::dhcp::{handle_dhcp_request, DHCP_CLIENT_PORT, DHCP_SERVER_PORT};
 use crate::filter::EgressFilter;
-use crate::{NetConfig, NetStats, DNS_IP, GATEWAY_IP, GATEWAY_MAC, GUEST_IP};
+use crate::{
+    NetConfig, NetStats, DNS_IP, GATEWAY_IP, GATEWAY_MAC, GUEST_IP, MAX_RX_QUEUE_FRAMES,
+};
 
 const MAX_UDP_FLOWS: usize = 128;
 const MAX_TCP_FLOWS: usize = 128;
+const MAX_TCP_TX_BUF_BYTES: usize = 256 * 1024;
+const MAX_PENDING_CONNECTS: usize = 32;
 const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const DNS_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
-const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_MSS: u16 = 1460;
 const HOST_RECV_WINDOW: u16 = 32_768;
 const BROADCAST_MAC: [u8; 6] = [0xff; 6];
+
+struct PendingConnectGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for PendingConnectGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_pending_connect(counter: &Arc<AtomicUsize>) -> Option<PendingConnectGuard> {
+    let mut current = counter.load(Ordering::Acquire);
+    loop {
+        if current >= MAX_PENDING_CONNECTS {
+            return None;
+        }
+        match counter.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                return Some(PendingConnectGuard {
+                    counter: Arc::clone(counter),
+                });
+            }
+            Err(observed) => current = observed,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct UdpFlowKey {
@@ -37,6 +75,7 @@ struct UdpFlowKey {
 
 struct UdpFlow {
     socket: UdpSocket,
+    target_addr: SocketAddr,
     guest_ip: Ipv4Addr,
     guest_mac: [u8; 6],
     virtual_remote_ip: Ipv4Addr,
@@ -69,6 +108,7 @@ enum TcpState {
 
 struct TcpFlow {
     state: TcpState,
+    target_addr: SocketAddr,
     guest_ip: Ipv4Addr,
     guest_mac: [u8; 6],
     guest_next_seq: u32,
@@ -86,9 +126,11 @@ pub struct UserNet {
     rx_queue: VecDeque<Vec<u8>>,
     udp_flows: HashMap<UdpFlowKey, UdpFlow>,
     tcp_flows: HashMap<TcpFlowKey, TcpFlow>,
+    pending_connects: Arc<AtomicUsize>,
     isn_counter: u32,
     tx_frames: u64,
     rx_frames: u64,
+    rx_dropped_frames: u64,
     blocked_connections: u64,
 }
 
@@ -100,9 +142,11 @@ impl UserNet {
             rx_queue: VecDeque::new(),
             udp_flows: HashMap::new(),
             tcp_flows: HashMap::new(),
+            pending_connects: Arc::new(AtomicUsize::new(0)),
             isn_counter: 0x1020_3040,
             tx_frames: 0,
             rx_frames: 0,
+            rx_dropped_frames: 0,
             blocked_connections: 0,
         }
     }
@@ -111,9 +155,7 @@ impl UserNet {
     pub fn set_enabled(&mut self, enabled: bool) {
         self.config.enabled = enabled;
         if !enabled {
-            self.udp_flows.clear();
-            self.tcp_flows.clear();
-            self.rx_queue.clear();
+            self.reset();
         }
     }
 
@@ -123,8 +165,24 @@ impl UserNet {
     }
 
     /// Dynamically toggle the localhost/LAN egress firewall.
+    ///
+    /// Enabling immediately prunes any active TCP or UDP flows whose target IP is blocked.
     pub fn set_block_lan(&mut self, block: bool) {
         self.config.block_lan = block;
+        if block {
+            self.udp_flows
+                .retain(|_, flow| EgressFilter::is_allowed(flow.target_addr.ip(), true));
+            self.tcp_flows
+                .retain(|_, flow| EgressFilter::is_allowed(flow.target_addr.ip(), true));
+        }
+    }
+
+    /// Clear all transient NAT state (active TCP/UDP flows, pending connect receivers,
+    /// and queued RX frames) while keeping [`NetConfig`] intact.
+    pub fn reset(&mut self) {
+        self.udp_flows.clear();
+        self.tcp_flows.clear();
+        self.rx_queue.clear();
     }
 
     /// Return current traffic and connection statistics.
@@ -132,10 +190,19 @@ impl UserNet {
         NetStats {
             tx_frames: self.tx_frames,
             rx_frames: self.rx_frames,
+            rx_dropped_frames: self.rx_dropped_frames,
             blocked_connections: self.blocked_connections,
             active_tcp_flows: self.tcp_flows.len(),
             active_udp_flows: self.udp_flows.len(),
         }
+    }
+
+    fn push_rx_frame(&mut self, frame: Vec<u8>) {
+        if self.rx_queue.len() >= MAX_RX_QUEUE_FRAMES {
+            self.rx_dropped_frames = self.rx_dropped_frames.saturating_add(1);
+            return;
+        }
+        self.rx_queue.push_back(frame);
     }
 
     /// Pop the next Ethernet frame ready to be delivered to guest `virtio-net`.
@@ -229,7 +296,7 @@ impl UserNet {
         let mut out_arp = ArpPacket::new_unchecked(eth_frame.payload_mut());
         reply.emit(&mut out_arp);
 
-        self.rx_queue.push_back(out);
+        self.push_rx_frame(out);
     }
 
     fn handle_ipv4(&mut self, guest_mac: [u8; 6], payload: &[u8]) {
@@ -302,7 +369,7 @@ impl UserNet {
         let mut out_icmp = Icmpv4Packet::new_unchecked(out_ip.payload_mut());
         reply.emit(&mut out_icmp, &caps);
 
-        self.rx_queue.push_back(out);
+        self.push_rx_frame(out);
     }
 
     fn handle_udp(&mut self, guest_mac: [u8; 6], ip_repr: &Ipv4Repr, payload: &[u8]) {
@@ -330,7 +397,7 @@ impl UserNet {
                     DHCP_CLIENT_PORT,
                     &reply.payload,
                 );
-                self.rx_queue.push_back(frame);
+                self.push_rx_frame(frame);
             }
             return;
         }
@@ -344,6 +411,10 @@ impl UserNet {
             let Some(upstream) = self.config.upstream_dns else {
                 return;
             };
+            if !EgressFilter::is_allowed(upstream.ip(), self.config.block_lan) {
+                self.blocked_connections += 1;
+                return;
+            }
             (upstream, true)
         } else {
             // 3. General UDP NAT subject to egress firewall
@@ -378,6 +449,7 @@ impl UserNet {
                 key,
                 UdpFlow {
                     socket,
+                    target_addr,
                     guest_ip,
                     guest_mac,
                     virtual_remote_ip: dst_ip,
@@ -392,7 +464,7 @@ impl UserNet {
             flow.guest_ip = guest_ip;
             flow.guest_mac = guest_mac;
             flow.last_activity = Instant::now();
-            let _ = flow.socket.send_to(udp_payload, target_addr);
+            let _ = flow.socket.send_to(udp_payload, flow.target_addr);
         }
     }
 
@@ -416,33 +488,89 @@ impl UserNet {
         let guest_port = tcp_repr.src_port;
         let remote_port = tcp_repr.dst_port;
         let guest_seq = tcp_repr.seq_number.0 as u32;
+        let virtual_dns_ip = Ipv4Addr::from(DNS_IP);
 
-        // Enforce egress firewall on all TCP traffic.
-        if EgressFilter::is_ipv4_blocked(remote_ip, self.config.block_lan) {
-            if tcp_repr.control != TcpControl::Rst {
-                self.blocked_connections += 1;
-                let rst_ack = if tcp_repr.control == TcpControl::Syn {
-                    guest_seq.wrapping_add(1)
-                } else {
-                    guest_seq.wrapping_add(tcp_repr.payload.len() as u32)
-                };
-                let rst_seq = tcp_repr.ack_number.map(|a| a.0 as u32).unwrap_or(0);
-                self.enqueue_tcp_segment(
-                    guest_mac,
-                    remote_ip,
-                    guest_ip,
-                    remote_port,
-                    guest_port,
-                    TcpControl::Rst,
-                    rst_seq,
-                    Some(rst_ack),
-                    0,
-                    None,
-                    &[],
-                );
+        // Resolve virtual TCP DNS (10.0.2.3:53 -> upstream_dns) before general egress checks,
+        // and enforce the egress firewall on the resolved target address.
+        let target_addr = if remote_ip == virtual_dns_ip && remote_port == 53 {
+            let Some(upstream) = self.config.upstream_dns else {
+                if tcp_repr.control != TcpControl::Rst {
+                    let rst_ack = if tcp_repr.control == TcpControl::Syn {
+                        guest_seq.wrapping_add(1)
+                    } else {
+                        guest_seq.wrapping_add(tcp_repr.payload.len() as u32)
+                    };
+                    let rst_seq = tcp_repr.ack_number.map(|a| a.0 as u32).unwrap_or(0);
+                    self.enqueue_tcp_segment(
+                        guest_mac,
+                        remote_ip,
+                        guest_ip,
+                        remote_port,
+                        guest_port,
+                        TcpControl::Rst,
+                        rst_seq,
+                        Some(rst_ack),
+                        0,
+                        None,
+                        &[],
+                    );
+                }
+                return;
+            };
+            if !EgressFilter::is_allowed(upstream.ip(), self.config.block_lan) {
+                if tcp_repr.control != TcpControl::Rst {
+                    self.blocked_connections += 1;
+                    let rst_ack = if tcp_repr.control == TcpControl::Syn {
+                        guest_seq.wrapping_add(1)
+                    } else {
+                        guest_seq.wrapping_add(tcp_repr.payload.len() as u32)
+                    };
+                    let rst_seq = tcp_repr.ack_number.map(|a| a.0 as u32).unwrap_or(0);
+                    self.enqueue_tcp_segment(
+                        guest_mac,
+                        remote_ip,
+                        guest_ip,
+                        remote_port,
+                        guest_port,
+                        TcpControl::Rst,
+                        rst_seq,
+                        Some(rst_ack),
+                        0,
+                        None,
+                        &[],
+                    );
+                }
+                return;
             }
-            return;
-        }
+            upstream
+        } else {
+            if EgressFilter::is_ipv4_blocked(remote_ip, self.config.block_lan) {
+                if tcp_repr.control != TcpControl::Rst {
+                    self.blocked_connections += 1;
+                    let rst_ack = if tcp_repr.control == TcpControl::Syn {
+                        guest_seq.wrapping_add(1)
+                    } else {
+                        guest_seq.wrapping_add(tcp_repr.payload.len() as u32)
+                    };
+                    let rst_seq = tcp_repr.ack_number.map(|a| a.0 as u32).unwrap_or(0);
+                    self.enqueue_tcp_segment(
+                        guest_mac,
+                        remote_ip,
+                        guest_ip,
+                        remote_port,
+                        guest_port,
+                        TcpControl::Rst,
+                        rst_seq,
+                        Some(rst_ack),
+                        0,
+                        None,
+                        &[],
+                    );
+                }
+                return;
+            }
+            SocketAddr::V4(SocketAddrV4::new(remote_ip, remote_port))
+        };
 
         let key = TcpFlowKey {
             guest_port,
@@ -465,6 +593,7 @@ impl UserNet {
                     let syn_seq = existing.host_next_seq.wrapping_sub(1);
                     let ack_num = existing.guest_next_seq;
                     let mss = existing.mss;
+                    let adv_win = existing.advertised_window();
                     self.enqueue_tcp_segment(
                         guest_mac,
                         remote_ip,
@@ -474,7 +603,7 @@ impl UserNet {
                         TcpControl::Syn,
                         syn_seq,
                         Some(ack_num),
-                        HOST_RECV_WINDOW,
+                        adv_win,
                         Some(mss),
                         &[],
                     );
@@ -482,28 +611,45 @@ impl UserNet {
                 return;
             }
 
+            // Cap concurrent background connect threads to prevent host thread-bombing.
+            let Some(guard) = try_acquire_pending_connect(&self.pending_connects) else {
+                return;
+            };
+
             if self.tcp_flows.len() >= MAX_TCP_FLOWS {
                 self.evict_oldest_tcp_flow();
             }
 
             let host_isn = self.next_isn();
-            let mss = tcp_repr.max_seg_size.unwrap_or(DEFAULT_MSS).clamp(536, DEFAULT_MSS);
-            let target = SocketAddr::V4(SocketAddrV4::new(remote_ip, remote_port));
+            let mss = tcp_repr
+                .max_seg_size
+                .unwrap_or(DEFAULT_MSS)
+                .clamp(536, DEFAULT_MSS);
             let (tx, rx) = mpsc::channel();
 
-            thread::spawn(move || {
-                let res = TcpStream::connect_timeout(&target, TCP_CONNECT_TIMEOUT).and_then(|s| {
-                    s.set_nonblocking(true)?;
-                    let _ = s.set_nodelay(true);
-                    Ok(s)
+            let spawn_res = thread::Builder::new()
+                .name("vm-net-connect".to_string())
+                .spawn(move || {
+                    let _guard = guard;
+                    let res =
+                        TcpStream::connect_timeout(&target_addr, TCP_CONNECT_TIMEOUT).and_then(
+                            |s| {
+                                s.set_nonblocking(true)?;
+                                let _ = s.set_nodelay(true);
+                                Ok(s)
+                            },
+                        );
+                    let _ = tx.send(res);
                 });
-                let _ = tx.send(res);
-            });
+            if spawn_res.is_err() {
+                return;
+            }
 
             self.tcp_flows.insert(
                 key,
                 TcpFlow {
                     state: TcpState::Connecting(rx),
+                    target_addr,
                     guest_ip,
                     guest_mac,
                     guest_next_seq: guest_seq.wrapping_add(1),
@@ -524,6 +670,7 @@ impl UserNet {
         let mut remove_flow = false;
         let mut ack_seq_out = 0u32;
         let mut ack_num_out = 0u32;
+        let mut adv_win_out = HOST_RECV_WINDOW;
 
         if let Some(flow) = self.tcp_flows.get_mut(&key) {
             flow.last_activity = Instant::now();
@@ -548,7 +695,7 @@ impl UserNet {
                 }
             }
 
-            // Process in-order / partially-overlapping payload
+            // Process in-order / partially-overlapping payload (bounded by MAX_TCP_TX_BUF_BYTES)
             if !tcp_repr.payload.is_empty()
                 && matches!(
                     flow.state,
@@ -560,8 +707,13 @@ impl UserNet {
                     let skip = (-rel) as usize;
                     if skip < tcp_repr.payload.len() {
                         let new_data = &tcp_repr.payload[skip..];
-                        flow.tx_buf.extend(new_data);
-                        flow.guest_next_seq = flow.guest_next_seq.wrapping_add(new_data.len() as u32);
+                        let avail = MAX_TCP_TX_BUF_BYTES.saturating_sub(flow.tx_buf.len());
+                        let accept = new_data.len().min(avail);
+                        if accept > 0 {
+                            flow.tx_buf.extend(&new_data[..accept]);
+                            flow.guest_next_seq =
+                                flow.guest_next_seq.wrapping_add(accept as u32);
+                        }
                     }
                     send_ack = true;
                 } else {
@@ -615,6 +767,7 @@ impl UserNet {
 
             ack_seq_out = flow.host_next_seq;
             ack_num_out = flow.guest_next_seq;
+            adv_win_out = flow.advertised_window();
         } else if tcp_repr.control != TcpControl::Rst {
             // Unknown flow -> reply with RST per RFC 793
             let rst_seq = tcp_repr.ack_number.map(|a| a.0 as u32).unwrap_or(0);
@@ -665,7 +818,7 @@ impl UserNet {
                 TcpControl::None,
                 ack_seq_out,
                 Some(ack_num_out),
-                HOST_RECV_WINDOW,
+                adv_win_out,
                 None,
                 &[],
             );
@@ -682,7 +835,11 @@ impl UserNet {
             // Drain up to 8 datagrams per flow per poll to prevent starvation.
             for _ in 0..8 {
                 match flow.socket.recv_from(&mut buf) {
-                    Ok((n, _from)) => {
+                    Ok((n, from)) => {
+                        if from != flow.target_addr {
+                            // Ignore spoofed packets from other host/LAN sources.
+                            continue;
+                        }
                         flow.last_activity = now;
                         let frame = build_udp_frame(
                             GATEWAY_MAC,
@@ -711,7 +868,7 @@ impl UserNet {
         }
 
         for frame in pending_frames {
-            self.rx_queue.push_back(frame);
+            self.push_rx_frame(frame);
         }
         for key in expired {
             self.udp_flows.remove(&key);
@@ -808,6 +965,7 @@ impl UserNet {
                         break;
                     }
 
+                    let adv_win = flow.advertised_window();
                     let Some(stream) = flow.stream_mut() else {
                         break;
                     };
@@ -827,7 +985,7 @@ impl UserNet {
                                 control: TcpControl::Fin,
                                 seq: fin_seq,
                                 ack: Some(flow.guest_next_seq),
-                                window: HOST_RECV_WINDOW,
+                                window: adv_win,
                                 mss: None,
                                 payload: Vec::new(),
                             });
@@ -858,7 +1016,7 @@ impl UserNet {
                                 control: TcpControl::Psh,
                                 seq: seg_seq,
                                 ack: Some(flow.guest_next_seq),
-                                window: HOST_RECV_WINDOW,
+                                window: adv_win,
                                 mss: None,
                                 payload: read_buf[..n].to_vec(),
                             });
@@ -974,7 +1132,7 @@ impl UserNet {
             &caps,
         );
 
-        self.rx_queue.push_back(out);
+        self.push_rx_frame(out);
     }
 
     fn evict_oldest_udp_flow(&mut self) {
@@ -1013,6 +1171,11 @@ struct OutboundTcp {
 }
 
 impl TcpFlow {
+    fn advertised_window(&self) -> u16 {
+        let avail = MAX_TCP_TX_BUF_BYTES.saturating_sub(self.tx_buf.len());
+        avail.min(HOST_RECV_WINDOW as usize) as u16
+    }
+
     fn stream_mut(&mut self) -> Option<&mut TcpStream> {
         match &mut self.state {
             TcpState::SynReceived(s)

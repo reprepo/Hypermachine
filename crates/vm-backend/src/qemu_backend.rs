@@ -298,7 +298,11 @@ pub fn resolve_accel(requested: QemuAccel, arch: &str) -> QemuAccel {
 
     #[cfg(target_os = "macos")]
     {
-        QemuAccel::Hvf
+        if cfg!(target_arch = "x86_64") {
+            QemuAccel::Hvf
+        } else {
+            QemuAccel::Tcg
+        }
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
@@ -381,8 +385,166 @@ fn find_executable(base_name: &str) -> Option<PathBuf> {
     None
 }
 
-fn find_ovmf_pair(qemu_bin: Option<&Path>) -> (Option<PathBuf>, Option<PathBuf>) {
+/// Escapes commas in values interpolated into comma-separated QEMU option strings.
+pub fn escape_qemu_value(s: &str) -> String {
+    s.replace(',', ",,")
+}
+
+/// Validates a QEMU `-vnc` listen address.
+///
+/// Unless `allow_remote` is `true`, only loopback bindings (`127.0.0.1:<d>`, `localhost:<d>`,
+/// `[::1]:<d>`) and Unix domain sockets (`unix:<path>`) are accepted.
+pub fn validate_vnc_addr(addr: &str, allow_remote: bool) -> Result<(), BackendError> {
+    let trimmed = addr.trim();
+    if trimmed.is_empty() {
+        return Err(BackendError::Config(
+            "VNC listen address must not be empty".to_string(),
+        ));
+    }
+    if allow_remote {
+        return Ok(());
+    }
+
+    // QEMU accepts optional comma-separated flags after the endpoint (e.g. "127.0.0.1:0,password=on").
+    let endpoint = trimmed.split(',').next().unwrap_or("").trim();
+    let is_loopback = endpoint
+        .strip_prefix("127.0.0.1:")
+        .is_some_and(|rest| !rest.is_empty())
+        || endpoint
+            .strip_prefix("[::1]:")
+            .is_some_and(|rest| !rest.is_empty())
+        || (endpoint
+            .get(..10)
+            .is_some_and(|p| p.eq_ignore_ascii_case("localhost:"))
+            && endpoint.len() > 10)
+        || endpoint
+            .strip_prefix("unix:")
+            .is_some_and(|rest| !rest.is_empty());
+
+    if is_loopback {
+        Ok(())
+    } else {
+        Err(BackendError::Config(format!(
+            "refusing non-loopback VNC listen address '{addr}': bind to 127.0.0.1:<display>, \
+             localhost:<display>, [::1]:<display>, or unix:<path>, or explicitly set vnc_allow_remote"
+        )))
+    }
+}
+
+fn is_secboot_ovmf_path(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    lower.contains("secboot") || lower.contains(".ms.") || lower.contains("secure-code")
+}
+
+/// Searches standard and portable directories for an OVMF UEFI `(CODE, VARS)` firmware pair.
+///
+/// When `secure_boot` is `true`, Secure Boot-capable OVMF pairs (`*secboot*`, `*.ms.*`,
+/// `edk2-x86_64-secure-code.fd`) are prioritized before falling back to standard OVMF builds.
+pub fn find_ovmf_pair_for_profile(
+    qemu_bin: Option<&Path>,
+    secure_boot: bool,
+) -> (Option<PathBuf>, Option<PathBuf>) {
     let mut candidates: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+
+    if secure_boot {
+        if let Some(bin) = qemu_bin {
+            if let Some(qemu_dir) = bin.parent() {
+                candidates.push((
+                    qemu_dir.join("share").join("edk2-x86_64-secure-code.fd"),
+                    Some(qemu_dir.join("share").join("edk2-i386-vars.fd")),
+                ));
+                candidates.push((
+                    qemu_dir
+                        .join("share")
+                        .join("qemu")
+                        .join("edk2-x86_64-secure-code.fd"),
+                    Some(qemu_dir.join("share").join("qemu").join("edk2-i386-vars.fd")),
+                ));
+                candidates.push((
+                    qemu_dir.join("OVMF_CODE_4M.secboot.fd"),
+                    Some(qemu_dir.join("OVMF_VARS_4M.ms.fd")),
+                ));
+                candidates.push((
+                    qemu_dir.join("OVMF_CODE_4M.ms.fd"),
+                    Some(qemu_dir.join("OVMF_VARS_4M.ms.fd")),
+                ));
+                candidates.push((
+                    qemu_dir.join("OVMF_CODE.secboot.fd"),
+                    Some(qemu_dir.join("OVMF_VARS.secboot.fd")),
+                ));
+            }
+        }
+
+        for dir in portable_qemu_dirs() {
+            candidates.push((
+                dir.join("share").join("edk2-x86_64-secure-code.fd"),
+                Some(dir.join("share").join("edk2-i386-vars.fd")),
+            ));
+            candidates.push((
+                dir.join("OVMF_CODE_4M.secboot.fd"),
+                Some(dir.join("OVMF_VARS_4M.ms.fd")),
+            ));
+            candidates.push((
+                dir.join("OVMF_CODE_4M.ms.fd"),
+                Some(dir.join("OVMF_VARS_4M.ms.fd")),
+            ));
+            candidates.push((
+                dir.join("OVMF_CODE.secboot.fd"),
+                Some(dir.join("OVMF_VARS.secboot.fd")),
+            ));
+        }
+
+        #[cfg(unix)]
+        {
+            candidates.push((
+                PathBuf::from("/usr/share/OVMF/OVMF_CODE_4M.secboot.fd"),
+                Some(PathBuf::from("/usr/share/OVMF/OVMF_VARS_4M.ms.fd")),
+            ));
+            candidates.push((
+                PathBuf::from("/usr/share/OVMF/OVMF_CODE_4M.ms.fd"),
+                Some(PathBuf::from("/usr/share/OVMF/OVMF_VARS_4M.ms.fd")),
+            ));
+            candidates.push((
+                PathBuf::from("/usr/share/OVMF/OVMF_CODE.secboot.fd"),
+                Some(PathBuf::from("/usr/share/OVMF/OVMF_VARS.ms.fd")),
+            ));
+            candidates.push((
+                PathBuf::from("/usr/share/edk2/ovmf/OVMF_CODE.secboot.fd"),
+                Some(PathBuf::from("/usr/share/edk2/ovmf/OVMF_VARS.secboot.fd")),
+            ));
+            candidates.push((
+                PathBuf::from("/usr/share/edk2-ovmf/x64/OVMF_CODE.secboot.4m.fd"),
+                Some(PathBuf::from("/usr/share/edk2-ovmf/x64/OVMF_VARS.4m.fd")),
+            ));
+            candidates.push((
+                PathBuf::from("/usr/share/edk2-ovmf/x64/OVMF_CODE.secboot.fd"),
+                Some(PathBuf::from("/usr/share/edk2-ovmf/x64/OVMF_VARS.fd")),
+            ));
+            candidates.push((
+                PathBuf::from("/usr/share/qemu/edk2-x86_64-secure-code.fd"),
+                Some(PathBuf::from("/usr/share/qemu/edk2-i386-vars.fd")),
+            ));
+        }
+
+        #[cfg(windows)]
+        {
+            candidates.push((
+                PathBuf::from(r"C:\Program Files\qemu\share\edk2-x86_64-secure-code.fd"),
+                Some(PathBuf::from(
+                    r"C:\Program Files\qemu\share\edk2-i386-vars.fd",
+                )),
+            ));
+            candidates.push((
+                PathBuf::from(r"C:\Program Files (x86)\qemu\share\edk2-x86_64-secure-code.fd"),
+                Some(PathBuf::from(
+                    r"C:\Program Files (x86)\qemu\share\edk2-i386-vars.fd",
+                )),
+            ));
+        }
+    }
 
     // 1. Firmware bundled alongside the discovered QEMU binary.
     if let Some(bin) = qemu_bin {
@@ -475,6 +637,89 @@ fn find_ovmf_pair(qemu_bin: Option<&Path>) -> (Option<PathBuf>, Option<PathBuf>)
     (None, None)
 }
 
+fn find_ovmf_pair(qemu_bin: Option<&Path>) -> (Option<PathBuf>, Option<PathBuf>) {
+    find_ovmf_pair_for_profile(qemu_bin, false)
+}
+
+fn find_matching_ovmf_vars_template(code_path: &Path, qemu_bin: Option<&Path>) -> Option<PathBuf> {
+    if let (Some(parent), Some(file_name)) = (
+        code_path.parent(),
+        code_path.file_name().and_then(|n| n.to_str()),
+    ) {
+        let lower = file_name.to_ascii_lowercase();
+        let mut sibling_names: Vec<String> = Vec::new();
+        if lower.contains("ovmf_code_4m.secboot") || lower.contains("ovmf_code_4m.ms") {
+            sibling_names.push("OVMF_VARS_4M.ms.fd".to_string());
+            sibling_names.push("OVMF_VARS_4M.fd".to_string());
+        } else if lower == "ovmf_code_4m.fd" {
+            sibling_names.push("OVMF_VARS_4M.fd".to_string());
+        } else if lower.contains("ovmf_code.secboot") {
+            sibling_names.push("OVMF_VARS.secboot.fd".to_string());
+            sibling_names.push("OVMF_VARS.ms.fd".to_string());
+            sibling_names.push("OVMF_VARS.fd".to_string());
+        } else if lower == "ovmf_code.4m.fd" {
+            sibling_names.push("OVMF_VARS.4m.fd".to_string());
+        } else if lower.contains("edk2-x86_64") {
+            sibling_names.push("edk2-i386-vars.fd".to_string());
+        }
+        if file_name.contains("CODE") {
+            sibling_names.push(file_name.replace("CODE", "VARS"));
+        }
+        for candidate_name in sibling_names {
+            let candidate = parent.join(candidate_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    find_ovmf_pair_for_profile(qemu_bin, is_secboot_ovmf_path(code_path)).1
+}
+
+/// Ensures an x86_64 UEFI [`QemuConfig`] has a persistent writable `OVMF_VARS.fd` copy
+/// alongside `disk_path` whenever an `OVMF_CODE` image is configured or discovered and
+/// `ovmf_vars_path` is not explicitly set.
+pub fn ensure_persistent_ovmf_vars(
+    config: &mut QemuConfig,
+    qemu_bin: Option<&Path>,
+) -> Result<(), BackendError> {
+    if !config.arch.eq_ignore_ascii_case("x86_64") || config.firmware_mode == FirmwareMode::Bios {
+        return Ok(());
+    }
+
+    let wants_uefi = config.firmware_mode == FirmwareMode::Uefi
+        || (config.firmware_mode == FirmwareMode::Auto
+            && (config.guest_os == GuestOs::Windows || config.ovmf_code_path.is_some()));
+    if !wants_uefi {
+        return Ok(());
+    }
+
+    let secure_boot = config.guest_os == GuestOs::Windows && config.tpm_enabled;
+    if config.ovmf_code_path.is_none() {
+        let (code, _vars) = find_ovmf_pair_for_profile(qemu_bin, secure_boot);
+        config.ovmf_code_path = code;
+    }
+
+    if config.ovmf_vars_path.is_none() {
+        if let (Some(code_path), Some(disk_path)) = (&config.ovmf_code_path, &config.disk_path) {
+            if let Some(vars_template) = find_matching_ovmf_vars_template(code_path, qemu_bin) {
+                let vm_dir = match disk_path.parent() {
+                    Some(p) if !p.as_os_str().is_empty() => p,
+                    _ => Path::new("."),
+                };
+                let dest_vars = vm_dir.join("OVMF_VARS.fd");
+                if !dest_vars.exists() {
+                    std::fs::create_dir_all(vm_dir)?;
+                    std::fs::copy(&vars_template, &dest_vars)?;
+                }
+                config.ovmf_vars_path = Some(dest_vars);
+            }
+        }
+    }
+
+    Ok(())
+}
+
 /// Probes the host environment for `qemu-system-x86_64`, `qemu-img`, `swtpm`, OVMF UEFI
 /// firmware, and hardware virtualization capabilities.
 pub fn probe_x86_host() -> X86HostCapabilities {
@@ -556,7 +801,18 @@ pub fn create_x86_disk(
 
     if prefer_qcow2 {
         if let Some(qemu_img) = find_executable("qemu-img") {
-            let output = Command::new(&qemu_img)
+            let mut cmd = Command::new(&qemu_img);
+            let img_sb = vm_sandbox::ChildProcessSandbox {
+                memory_limit_bytes: None,
+                allow_gui_env: false,
+                extra_allowed_env: Vec::new(),
+                close_extra_fds: true,
+                kill_on_parent_exit: true,
+                no_new_privs: true,
+                disable_core_dumps: true,
+            };
+            vm_sandbox::configure_external_command(&mut cmd, &img_sb);
+            let output = cmd
                 .args(["create", "-f", "qcow2"])
                 .arg(path)
                 .arg(format!("{size_gb}G"))
@@ -642,6 +898,13 @@ pub struct QemuConfig {
     pub vnc: Option<String>,
     /// Policy flag indicating whether LAN isolation is desired.
     pub block_lan: bool,
+    /// Enable QEMU Linux seccomp sandbox (`-sandbox on,...`). Defaults to `true`.
+    pub qemu_sandbox: bool,
+    /// Allow non-loopback VNC listen addresses (e.g. `0.0.0.0:0`). Defaults to `false`.
+    pub vnc_allow_remote: bool,
+    /// Optional local TCP socket port for an external filtered network bridge
+    /// (`-netdev socket,id=net0,connect=127.0.0.1:<port>`).
+    pub net_socket_port: Option<u16>,
 }
 
 impl Default for QemuConfig {
@@ -672,6 +935,9 @@ impl Default for QemuConfig {
             tpm_state_dir: None,
             vnc: None,
             block_lan: true,
+            qemu_sandbox: true,
+            vnc_allow_remote: false,
+            net_socket_port: None,
         }
     }
 }
@@ -737,6 +1003,16 @@ pub fn build_qemu_args(config: &QemuConfig) -> Vec<String> {
 /// Constructs the QEMU command-line arguments for a given [`QemuConfig`], optionally attaching
 /// an active `swtpm` TPM 2.0 control socket.
 pub fn build_qemu_args_with_tpm(config: &QemuConfig, tpm_sock: Option<&Path>) -> Vec<String> {
+    build_qemu_args_with_sockets(config, tpm_sock, None)
+}
+
+/// Constructs the QEMU command-line arguments for a given [`QemuConfig`], optionally attaching
+/// an active `swtpm` TPM 2.0 control socket and/or a private QMP Unix control socket.
+pub fn build_qemu_args_with_sockets(
+    config: &QemuConfig,
+    tpm_sock: Option<&Path>,
+    qmp_sock: Option<&Path>,
+) -> Vec<String> {
     let mut args = Vec::new();
     let arch = if config.arch.is_empty() {
         "riscv64"
@@ -745,6 +1021,17 @@ pub fn build_qemu_args_with_tpm(config: &QemuConfig, tpm_sock: Option<&Path>) ->
     };
     let is_x86_64 = arch.eq_ignore_ascii_case("x86_64");
     let is_windows = config.guest_os == GuestOs::Windows;
+
+    // 0. Hardening baseline: never load host config files or unexpected default devices.
+    args.push("-nodefaults".to_string());
+    args.push("-no-user-config".to_string());
+
+    if cfg!(target_os = "linux") && config.qemu_sandbox {
+        args.push("-sandbox".to_string());
+        args.push(
+            "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny".to_string(),
+        );
+    }
 
     // 1. Accelerator selection (with automatic TCG fallback chains where appropriate).
     let effective_accel = resolve_accel(config.accel, arch);
@@ -793,10 +1080,32 @@ pub fn build_qemu_args_with_tpm(config: &QemuConfig, tpm_sock: Option<&Path>) ->
         },
     }
 
-    // 2. Machine, RAM, SMP, and Windows CPU/RTC/boot flags.
+    // Determine whether Secure Boot OVMF requires Q35 SMM mode.
+    let uses_secboot_ovmf = config
+        .ovmf_code_path
+        .as_deref()
+        .is_some_and(is_secboot_ovmf_path);
+    let uefi_selected = is_x86_64
+        && match config.firmware_mode {
+            FirmwareMode::Uefi => true,
+            FirmwareMode::Auto => config.ovmf_code_path.is_some(),
+            FirmwareMode::Bios => false,
+        };
+    let needs_smm = is_x86_64 && is_windows && uefi_selected && uses_secboot_ovmf;
+
+    // 2. Machine, RAM, SMP, and CPU/RTC/boot flags.
     args.push("-machine".to_string());
     if is_x86_64 {
-        args.push("q35".to_string());
+        if is_windows
+            && config.disk_bus == DiskBus::Ide
+            && config.firmware_mode == FirmwareMode::Bios
+        {
+            args.push("pc".to_string());
+        } else if needs_smm {
+            args.push("q35,smm=on".to_string());
+        } else {
+            args.push("q35".to_string());
+        }
     } else {
         args.push("virt".to_string());
     }
@@ -813,38 +1122,51 @@ pub fn build_qemu_args_with_tpm(config: &QemuConfig, tpm_sock: Option<&Path>) ->
         ));
     }
 
-    if is_x86_64 && is_windows {
-        args.push("-cpu".to_string());
-        if effective_accel == QemuAccel::Kvm {
-            args.push(
-                "host,hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time,hv_vpindex,hv_synic,hv_stimer"
-                    .to_string(),
-            );
+    if is_x86_64 {
+        if is_windows {
+            args.push("-cpu".to_string());
+            if effective_accel == QemuAccel::Kvm {
+                args.push(
+                    "host,hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time,hv_vpindex,hv_synic,hv_stimer"
+                        .to_string(),
+                );
+            } else {
+                args.push("max,hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time".to_string());
+            }
+            args.push("-rtc".to_string());
+            args.push("base=localtime,clock=host".to_string());
+            args.push("-boot".to_string());
+            args.push("menu=on".to_string());
         } else {
-            args.push("max,hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time".to_string());
+            args.push("-cpu".to_string());
+            if matches!(effective_accel, QemuAccel::Kvm | QemuAccel::Hvf) {
+                args.push("host".to_string());
+            } else {
+                args.push("max".to_string());
+            }
         }
-        args.push("-rtc".to_string());
-        args.push("base=localtime,clock=host".to_string());
-        args.push("-boot".to_string());
-        args.push("menu=on".to_string());
     }
 
     // 3. Firmware (UEFI OVMF pflash CODE+VARS or BIOS).
     if is_x86_64 {
         match config.firmware_mode {
-            FirmwareMode::Uefi => {
+            FirmwareMode::Uefi | FirmwareMode::Auto => {
                 if let (Some(code), Some(vars)) =
                     (&config.ovmf_code_path, &config.ovmf_vars_path)
                 {
+                    if needs_smm {
+                        args.push("-global".to_string());
+                        args.push("driver=cfi.pflash01,property=secure,value=on".to_string());
+                    }
                     args.push("-drive".to_string());
                     args.push(format!(
                         "if=pflash,format=raw,readonly=on,file={}",
-                        code.to_string_lossy()
+                        escape_qemu_value(&code.to_string_lossy())
                     ));
                     args.push("-drive".to_string());
                     args.push(format!(
                         "if=pflash,format=raw,file={}",
-                        vars.to_string_lossy()
+                        escape_qemu_value(&vars.to_string_lossy())
                     ));
                 } else if let Some(fw) = config
                     .ovmf_code_path
@@ -857,29 +1179,6 @@ pub fn build_qemu_args_with_tpm(config: &QemuConfig, tpm_sock: Option<&Path>) ->
             }
             FirmwareMode::Bios => {
                 if let Some(fw) = &config.firmware_path {
-                    args.push("-bios".to_string());
-                    args.push(fw.to_string_lossy().into_owned());
-                }
-            }
-            FirmwareMode::Auto => {
-                if let (Some(code), Some(vars)) =
-                    (&config.ovmf_code_path, &config.ovmf_vars_path)
-                {
-                    args.push("-drive".to_string());
-                    args.push(format!(
-                        "if=pflash,format=raw,readonly=on,file={}",
-                        code.to_string_lossy()
-                    ));
-                    args.push("-drive".to_string());
-                    args.push(format!(
-                        "if=pflash,format=raw,file={}",
-                        vars.to_string_lossy()
-                    ));
-                } else if let Some(fw) = config
-                    .ovmf_code_path
-                    .as_ref()
-                    .or(config.firmware_path.as_ref())
-                {
                     args.push("-bios".to_string());
                     args.push(fw.to_string_lossy().into_owned());
                 }
@@ -909,7 +1208,7 @@ pub fn build_qemu_args_with_tpm(config: &QemuConfig, tpm_sock: Option<&Path>) ->
     // 5. Primary disk attachment with format auto-detection.
     if let Some(disk) = &config.disk_path {
         let fmt = detect_disk_format(disk);
-        let disk_str = disk.to_string_lossy();
+        let disk_str = escape_qemu_value(&disk.to_string_lossy());
         match config.disk_bus {
             DiskBus::Virtio => {
                 args.push("-drive".to_string());
@@ -930,22 +1229,23 @@ pub fn build_qemu_args_with_tpm(config: &QemuConfig, tpm_sock: Option<&Path>) ->
 
     // 6. Primary installation ISO and optional secondary drivers ISO CD-ROMs.
     if let Some(iso) = &config.iso_path {
-        let iso_str = iso.to_string_lossy();
+        let iso_raw = iso.to_string_lossy();
         if is_x86_64 && config.disk_bus != DiskBus::Ide {
+            let iso_escaped = escape_qemu_value(&iso_raw);
             args.push("-drive".to_string());
             args.push(format!(
-                "id=cd0,if=none,media=cdrom,readonly=on,file={iso_str}"
+                "id=cd0,if=none,media=cdrom,readonly=on,file={iso_escaped}"
             ));
             args.push("-device".to_string());
             args.push("ide-cd,drive=cd0,bus=ide.1".to_string());
         } else {
             args.push("-cdrom".to_string());
-            args.push(iso_str.into_owned());
+            args.push(iso_raw.into_owned());
         }
     }
 
     if let Some(drivers_iso) = &config.drivers_iso_path {
-        let drivers_str = drivers_iso.to_string_lossy();
+        let drivers_escaped = escape_qemu_value(&drivers_iso.to_string_lossy());
         if is_x86_64 {
             let bus = if config.disk_bus == DiskBus::Ide {
                 "ide.3"
@@ -954,20 +1254,26 @@ pub fn build_qemu_args_with_tpm(config: &QemuConfig, tpm_sock: Option<&Path>) ->
             };
             args.push("-drive".to_string());
             args.push(format!(
-                "id=cd1,if=none,media=cdrom,readonly=on,file={drivers_str}"
+                "id=cd1,if=none,media=cdrom,readonly=on,file={drivers_escaped}"
             ));
             args.push("-device".to_string());
             args.push(format!("ide-cd,drive=cd1,bus={bus}"));
         } else {
             args.push("-drive".to_string());
-            args.push(format!("file={drivers_str},media=cdrom,readonly=on"));
+            args.push(format!("file={drivers_escaped},media=cdrom,readonly=on"));
         }
     }
 
-    // 7. Networking.
+    // 7. Networking (fail-closed when block_lan is set and no socket bridge is attached).
     if config.net_enabled {
         args.push("-netdev".to_string());
-        args.push("user,id=net0".to_string());
+        if let Some(port) = config.net_socket_port {
+            args.push(format!("socket,id=net0,connect=127.0.0.1:{port}"));
+        } else if config.block_lan {
+            args.push("user,id=net0,restrict=on".to_string());
+        } else {
+            args.push("user,id=net0".to_string());
+        }
         args.push("-device".to_string());
         if is_x86_64 {
             match config.nic_model {
@@ -982,7 +1288,7 @@ pub fn build_qemu_args_with_tpm(config: &QemuConfig, tpm_sock: Option<&Path>) ->
         args.push("none".to_string());
     }
 
-    // 8. Display & USB tablet pointer input.
+    // 8. Display, serial console, & USB tablet pointer input (explicit under `-nodefaults`).
     if let Some(vnc_addr) = &config.vnc {
         args.push("-vnc".to_string());
         args.push(vnc_addr.clone());
@@ -996,6 +1302,8 @@ pub fn build_qemu_args_with_tpm(config: &QemuConfig, tpm_sock: Option<&Path>) ->
         }
     } else if config.headless {
         args.push("-nographic".to_string());
+        args.push("-serial".to_string());
+        args.push("stdio".to_string());
     } else if is_x86_64 {
         args.push("-vga".to_string());
         args.push("std".to_string());
@@ -1015,15 +1323,107 @@ pub fn build_qemu_args_with_tpm(config: &QemuConfig, tpm_sock: Option<&Path>) ->
     // 9. Optional software TPM 2.0 device.
     if let Some(sock) = tpm_sock {
         args.push("-chardev".to_string());
-        args.push(format!("socket,id=chrtpm,path={}", sock.to_string_lossy()));
+        args.push(format!(
+            "socket,id=chrtpm,path={}",
+            escape_qemu_value(&sock.to_string_lossy())
+        ));
         args.push("-tpmdev".to_string());
         args.push("emulator,id=tpm0,chardev=chrtpm".to_string());
         args.push("-device".to_string());
         args.push("tpm-tis,tpmdev=tpm0".to_string());
     }
 
+    // 10. Optional QMP control channel (Unix).
+    if let Some(qmp) = qmp_sock {
+        args.push("-qmp".to_string());
+        args.push(format!(
+            "unix:{},server=on,wait=off",
+            escape_qemu_value(&qmp.to_string_lossy())
+        ));
+    }
+
     args.extend(config.extra_args.iter().cloned());
     args
+}
+
+#[cfg(unix)]
+static RUNTIME_DIR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Executes a single QMP JSON command against a running QEMU Unix control socket.
+#[cfg(unix)]
+pub fn qmp_execute(sock_path: &Path, command_json: &str) -> Result<String, BackendError> {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixStream;
+
+    let mut stream = UnixStream::connect(sock_path).map_err(|e| {
+        BackendError::Execution(format!(
+            "failed to connect to QMP socket '{}': {e}",
+            sock_path.display()
+        ))
+    })?;
+    let timeout = Duration::from_millis(500);
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+
+    let reader_stream = stream.try_clone().map_err(|e| {
+        BackendError::Execution(format!("failed to clone QMP socket stream: {e}"))
+    })?;
+    let mut reader = BufReader::new(reader_stream);
+
+    // 1. Read the QMP greeting line (`{"QMP": ...}`).
+    let mut greeting = String::new();
+    let n = reader.read_line(&mut greeting).map_err(|e| {
+        BackendError::Execution(format!("failed to read QMP greeting: {e}"))
+    })?;
+    if n == 0 {
+        return Err(BackendError::Execution(
+            "QMP socket closed before greeting".to_string(),
+        ));
+    }
+
+    let mut send_and_read = |cmd: &str| -> Result<String, BackendError> {
+        stream
+            .write_all(cmd.as_bytes())
+            .and_then(|_| stream.write_all(b"\n"))
+            .and_then(|_| stream.flush())
+            .map_err(|e| BackendError::Execution(format!("failed to write QMP command: {e}")))?;
+
+        for _ in 0..32 {
+            let mut line = String::new();
+            let read_bytes = reader.read_line(&mut line).map_err(|e| {
+                BackendError::Execution(format!("failed to read QMP response: {e}"))
+            })?;
+            if read_bytes == 0 {
+                return Err(BackendError::Execution(
+                    "QMP socket closed before command response".to_string(),
+                ));
+            }
+            let trimmed = line.trim();
+            if trimmed.contains("\"return\"") || trimmed.contains("\"error\"") {
+                return Ok(trimmed.to_string());
+            }
+        }
+        Err(BackendError::Execution(
+            "QMP command exceeded maximum event lines before response".to_string(),
+        ))
+    };
+
+    // 2. Negotiate QMP capabilities.
+    let cap_reply = send_and_read(r#"{"execute":"qmp_capabilities"}"#)?;
+    if cap_reply.contains("\"error\"") {
+        return Err(BackendError::Execution(format!(
+            "QMP qmp_capabilities failed: {cap_reply}"
+        )));
+    }
+
+    // 3. Execute requested command.
+    let reply = send_and_read(command_json)?;
+    if reply.contains("\"error\"") {
+        return Err(BackendError::Execution(format!(
+            "QMP command failed: {reply}"
+        )));
+    }
+    Ok(reply)
 }
 
 /// Plan B [`VmBackend`] implementation delegating execution to a portable `qemu-system-*` process.
@@ -1035,6 +1435,10 @@ pub struct QemuTcgBackend {
     reader_thread: Option<JoinHandle<()>>,
     swtpm_child: Option<Child>,
     tpm_sock_path: Option<PathBuf>,
+    qmp_sock_path: Option<PathBuf>,
+    qmp_dir_path: Option<PathBuf>,
+    net_bridge: Option<vm_net::QemuNetBridge>,
+    sandbox_jobs: Vec<vm_sandbox::SandboxJobGuard>,
 }
 
 impl QemuTcgBackend {
@@ -1048,6 +1452,10 @@ impl QemuTcgBackend {
             reader_thread: None,
             swtpm_child: None,
             tpm_sock_path: None,
+            qmp_sock_path: None,
+            qmp_dir_path: None,
+            net_bridge: None,
+            sandbox_jobs: Vec::new(),
         };
         backend.spawn_process()?;
         Ok(backend)
@@ -1056,6 +1464,16 @@ impl QemuTcgBackend {
     /// Returns a reference to the active [`QemuConfig`].
     pub fn config(&self) -> &QemuConfig {
         &self.config
+    }
+
+    /// Returns the path to the active QMP Unix control socket, if any.
+    pub fn qmp_socket_path(&self) -> Option<&Path> {
+        self.qmp_sock_path.as_deref()
+    }
+
+    /// Returns the loopback TCP port of the active [`vm_net::QemuNetBridge`], if any.
+    pub fn net_bridge_port(&self) -> Option<u16> {
+        self.net_bridge.as_ref().map(|b| b.port())
     }
 
     /// Returns `true` when QEMU manages its own graphical window (or display) instead of
@@ -1074,6 +1492,9 @@ impl QemuTcgBackend {
                 self.child = None;
                 self.child_stdin = None;
                 self.terminate_swtpm();
+                self.cleanup_qmp_socket();
+                self.stop_net_bridge();
+                self.sandbox_jobs.clear();
                 false
             }
             Ok(None) => true,
@@ -1081,8 +1502,49 @@ impl QemuTcgBackend {
         }
     }
 
+    /// Requests a graceful ACPI powerdown over QMP (on Unix) and waits up to `timeout`
+    /// for the QEMU subprocess to exit cleanly.
+    ///
+    /// Returns `Ok(true)` if QEMU exited within `timeout` (or was not running), or `Ok(false)`
+    /// if the guest is still running after `timeout`.
+    pub fn graceful_powerdown(&mut self, timeout: Duration) -> Result<bool, BackendError> {
+        if self.child.is_none() {
+            return Ok(true);
+        }
+
+        #[cfg(unix)]
+        if let Some(sock) = self.qmp_sock_path.as_deref() {
+            let _ = qmp_execute(sock, r#"{"execute":"system_powerdown"}"#);
+        }
+
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if let Some(child) = self.child.as_mut() {
+                if let Ok(Some(_)) = child.try_wait() {
+                    self.child = None;
+                    self.child_stdin = None;
+                    if let Some(handle) = self.reader_thread.take() {
+                        let _ = handle.join();
+                    }
+                    self.terminate_swtpm();
+                    self.cleanup_qmp_socket();
+                    self.stop_net_bridge();
+                    self.sandbox_jobs.clear();
+                    return Ok(true);
+                }
+            } else {
+                return Ok(true);
+            }
+
+            if std::time::Instant::now() >= deadline {
+                return Ok(false);
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
     /// Blocks until the QEMU subprocess exits and returns its exit code, cleaning up any
-    /// companion `swtpm` daemon and serial reader thread.
+    /// companion `swtpm` daemon, QMP socket, network bridge, sandbox jobs, and serial reader thread.
     pub fn wait(&mut self) -> Result<i32, BackendError> {
         self.child_stdin = None;
         let Some(mut child) = self.child.take() else {
@@ -1095,7 +1557,41 @@ impl QemuTcgBackend {
             let _ = handle.join();
         }
         self.terminate_swtpm();
+        self.cleanup_qmp_socket();
+        self.stop_net_bridge();
+        self.sandbox_jobs.clear();
         Ok(status.code().unwrap_or(-1))
+    }
+
+    fn prepare_qmp_socket(&mut self) -> Result<Option<PathBuf>, BackendError> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let seq = RUNTIME_DIR_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir =
+                std::env::temp_dir().join(format!("isovm-qmp-{}-{}", std::process::id(), seq));
+            std::fs::create_dir_all(&dir)?;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+            let sock = dir.join("qmp.sock");
+            let _ = std::fs::remove_file(&sock);
+            self.qmp_dir_path = Some(dir);
+            self.qmp_sock_path = Some(sock.clone());
+            Ok(Some(sock))
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(None)
+        }
+    }
+
+    fn cleanup_qmp_socket(&mut self) {
+        if let Some(sock) = self.qmp_sock_path.take() {
+            let _ = std::fs::remove_file(sock);
+        }
+        if let Some(dir) = self.qmp_dir_path.take() {
+            let _ = std::fs::remove_dir(dir);
+        }
     }
 
     fn start_swtpm_if_needed(&mut self) -> Result<Option<PathBuf>, BackendError> {
@@ -1105,6 +1601,8 @@ impl QemuTcgBackend {
 
         #[cfg(unix)]
         {
+            use std::os::unix::fs::PermissionsExt;
+
             let swtpm_bin = find_executable("swtpm").ok_or_else(|| {
                 BackendError::Config(
                     "TPM 2.0 enabled for Windows 11 but 'swtpm' was not found; install swtpm or disable tpm"
@@ -1113,14 +1611,27 @@ impl QemuTcgBackend {
             })?;
 
             let tpm_dir = self.config.tpm_state_dir.clone().unwrap_or_else(|| {
-                std::env::temp_dir().join(format!("isovm-tpm-{}", std::process::id()))
+                let seq = RUNTIME_DIR_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                std::env::temp_dir().join(format!("isovm-tpm-{}-{}", std::process::id(), seq))
             });
             std::fs::create_dir_all(&tpm_dir)?;
+            std::fs::set_permissions(&tpm_dir, std::fs::Permissions::from_mode(0o700))?;
 
             let sock_path = tpm_dir.join("swtpm-sock");
             let _ = std::fs::remove_file(&sock_path);
 
-            let mut swtpm = Command::new(&swtpm_bin)
+            let mut swtpm_cmd = Command::new(&swtpm_bin);
+            let swtpm_sb = vm_sandbox::ChildProcessSandbox {
+                memory_limit_bytes: None,
+                allow_gui_env: false,
+                extra_allowed_env: Vec::new(),
+                close_extra_fds: true,
+                kill_on_parent_exit: true,
+                no_new_privs: self.config.qemu_sandbox,
+                disable_core_dumps: true,
+            };
+            vm_sandbox::configure_external_command(&mut swtpm_cmd, &swtpm_sb);
+            let mut swtpm = swtpm_cmd
                 .arg("socket")
                 .arg("--tpmstate")
                 .arg(format!("dir={}", tpm_dir.to_string_lossy()))
@@ -1138,9 +1649,22 @@ impl QemuTcgBackend {
                     ))
                 })?;
 
+            match vm_sandbox::attach_child_to_sandbox_job(&swtpm, None) {
+                Ok(Some(guard)) => self.sandbox_jobs.push(guard),
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = swtpm.kill();
+                    let _ = swtpm.wait();
+                    return Err(BackendError::Execution(format!(
+                        "failed to attach swtpm to sandbox job: {e}"
+                    )));
+                }
+            }
+
             let deadline = std::time::Instant::now() + Duration::from_secs(1);
             while !sock_path.exists() {
                 if let Ok(Some(status)) = swtpm.try_wait() {
+                    self.sandbox_jobs.clear();
                     return Err(BackendError::Execution(format!(
                         "swtpm exited prematurely with status {status}"
                     )));
@@ -1148,6 +1672,7 @@ impl QemuTcgBackend {
                 if std::time::Instant::now() >= deadline {
                     let _ = swtpm.kill();
                     let _ = swtpm.wait();
+                    self.sandbox_jobs.clear();
                     return Err(BackendError::Execution(format!(
                         "timed out waiting for swtpm socket '{}'",
                         sock_path.display()
@@ -1170,14 +1695,87 @@ impl QemuTcgBackend {
         }
     }
 
+    fn stop_net_bridge(&mut self) {
+        if let Some(bridge) = self.net_bridge.take() {
+            bridge.stop();
+        }
+    }
+
     fn spawn_process(&mut self) -> Result<(), BackendError> {
         self.terminate_process();
 
-        let tpm_sock = self.start_swtpm_if_needed()?;
-        let exe = resolve_qemu_binary(&self.config);
-        let args = build_qemu_args_with_tpm(&self.config, tpm_sock.as_deref());
+        if let Some(vnc_addr) = &self.config.vnc {
+            validate_vnc_addr(vnc_addr, self.config.vnc_allow_remote)?;
+        }
 
-        let mut child = match Command::new(&exe)
+        let exe = resolve_qemu_binary(&self.config);
+        ensure_persistent_ovmf_vars(&mut self.config, Some(&exe))?;
+
+        let mut effective_config = self.config.clone();
+        if effective_config.net_enabled
+            && effective_config.block_lan
+            && effective_config.net_socket_port.is_none()
+        {
+            let bridge = vm_net::QemuNetBridge::start(vm_net::NetConfig {
+                enabled: true,
+                block_lan: true,
+                ..vm_net::NetConfig::default()
+            })
+            .map_err(|e| {
+                BackendError::Execution(format!("failed to start QEMU network bridge: {e}"))
+            })?;
+            effective_config.net_socket_port = Some(bridge.port());
+            self.net_bridge = Some(bridge);
+        }
+
+        let tpm_sock = match self.start_swtpm_if_needed() {
+            Ok(s) => s,
+            Err(e) => {
+                self.stop_net_bridge();
+                self.sandbox_jobs.clear();
+                return Err(e);
+            }
+        };
+        let qmp_sock = match self.prepare_qmp_socket() {
+            Ok(s) => s,
+            Err(e) => {
+                self.terminate_swtpm();
+                self.stop_net_bridge();
+                self.sandbox_jobs.clear();
+                return Err(e);
+            }
+        };
+
+        let args = build_qemu_args_with_sockets(
+            &effective_config,
+            tpm_sock.as_deref(),
+            qmp_sock.as_deref(),
+        );
+
+        let is_native_gui = self.config.display_mode() == QemuDisplay::Native;
+        // On Linux, `memory_limit_bytes` sets virtual address space (`RLIMIT_AS`). QEMU TCG
+        // reserves ~1 GiB for its translation buffer plus guest RAM, VRAM, and thread stacks,
+        // and native GTK/SDL Mesa drivers map large GPU regions. On Windows, Job Object limits
+        // committed RAM rather than virtual reservations.
+        let qemu_rlimit_as = if is_native_gui {
+            None
+        } else {
+            Some(self.config.ram_bytes.saturating_add(2 * 1024 * 1024 * 1024))
+        };
+        let qemu_job_mem_limit = Some(self.config.ram_bytes.saturating_add(1024 * 1024 * 1024));
+        let qemu_sb = vm_sandbox::ChildProcessSandbox {
+            memory_limit_bytes: qemu_rlimit_as,
+            allow_gui_env: is_native_gui,
+            extra_allowed_env: Vec::new(),
+            close_extra_fds: true,
+            kill_on_parent_exit: true,
+            no_new_privs: self.config.qemu_sandbox,
+            disable_core_dumps: true,
+        };
+        let mut cmd = Command::new(&exe);
+        vm_sandbox::configure_external_command(&mut cmd, &qemu_sb);
+
+        let mut child = match cmd
             .args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1187,12 +1785,31 @@ impl QemuTcgBackend {
             Ok(c) => c,
             Err(e) => {
                 self.terminate_swtpm();
+                self.cleanup_qmp_socket();
+                self.stop_net_bridge();
+                self.sandbox_jobs.clear();
                 return Err(BackendError::Execution(format!(
                     "failed to spawn QEMU binary '{}': {e}",
                     exe.display()
                 )));
             }
         };
+
+        match vm_sandbox::attach_child_to_sandbox_job(&child, qemu_job_mem_limit) {
+            Ok(Some(guard)) => self.sandbox_jobs.push(guard),
+            Ok(None) => {}
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                self.terminate_swtpm();
+                self.cleanup_qmp_socket();
+                self.stop_net_bridge();
+                self.sandbox_jobs.clear();
+                return Err(BackendError::Execution(format!(
+                    "failed to attach QEMU to sandbox job: {e}"
+                )));
+            }
+        }
 
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
@@ -1233,13 +1850,38 @@ impl QemuTcgBackend {
     fn terminate_process(&mut self) {
         self.child_stdin = None;
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            #[cfg(unix)]
+            let exited_gracefully = if let Some(sock) = self.qmp_sock_path.as_deref() {
+                let mut exited = false;
+                if qmp_execute(sock, r#"{"execute":"quit"}"#).is_ok() {
+                    let deadline = std::time::Instant::now() + Duration::from_millis(300);
+                    while std::time::Instant::now() < deadline {
+                        if let Ok(Some(_)) = child.try_wait() {
+                            exited = true;
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(15));
+                    }
+                }
+                exited
+            } else {
+                false
+            };
+            #[cfg(not(unix))]
+            let exited_gracefully = false;
+
+            if !exited_gracefully {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
         }
         if let Some(handle) = self.reader_thread.take() {
             let _ = handle.join();
         }
         self.terminate_swtpm();
+        self.cleanup_qmp_socket();
+        self.stop_net_bridge();
+        self.sandbox_jobs.clear();
     }
 }
 
@@ -1266,6 +1908,9 @@ impl VmBackend for QemuTcgBackend {
                 self.child = None;
                 self.child_stdin = None;
                 self.terminate_swtpm();
+                self.cleanup_qmp_socket();
+                self.stop_net_bridge();
+                self.sandbox_jobs.clear();
                 Err(BackendError::Execution(format!(
                     "QEMU subprocess exited with status {status}"
                 )))
@@ -1302,6 +1947,19 @@ impl VmBackend for QemuTcgBackend {
 
     fn set_network_enabled(&mut self, enabled: bool) {
         self.config.net_enabled = enabled;
+        if let Some(bridge) = &self.net_bridge {
+            bridge.set_enabled(enabled);
+        }
+        #[cfg(unix)]
+        if self.child.is_some() {
+            if let Some(sock) = self.qmp_sock_path.as_deref() {
+                let cmd = format!(
+                    r#"{{"execute":"set_link","arguments":{{"name":"net0","up":{}}}}}"#,
+                    if enabled { "true" } else { "false" }
+                );
+                let _ = qmp_execute(sock, &cmd);
+            }
+        }
     }
 
     fn is_network_enabled(&self) -> bool {
@@ -1363,6 +2021,8 @@ mod tests {
         };
 
         let args = build_qemu_args(&cfg);
+        assert!(args.contains(&"-nodefaults".to_string()));
+        assert!(args.contains(&"-no-user-config".to_string()));
         assert!(args.windows(2).any(|w| w == ["-accel", "tcg"]));
         assert!(args.windows(2).any(|w| w == ["-machine", "virt"]));
         assert!(args.windows(2).any(|w| w == ["-m", "512M"]));
@@ -1376,34 +2036,62 @@ mod tests {
             .any(|w| w == ["-append", "console=ttyS0 rw"]));
         assert!(args.windows(2).any(|w| w == ["-nic", "none"]));
         assert!(args.contains(&"-nographic".to_string()));
+        assert!(args.windows(2).any(|w| w == ["-serial", "stdio"]));
 
+        // Default `block_lan = true` without an external socket bridge fails closed with `restrict=on`.
         let mut net_cfg = cfg.clone();
         net_cfg.net_enabled = true;
         let net_args = build_qemu_args(&net_cfg);
         assert!(net_args
             .windows(2)
+            .any(|w| w == ["-netdev", "user,id=net0,restrict=on"]));
+        assert!(!net_args
+            .windows(2)
             .any(|w| w == ["-netdev", "user,id=net0"]));
         assert!(net_args
             .windows(2)
             .any(|w| w == ["-device", "virtio-net-device,netdev=net0"]));
+
+        // Explicit `block_lan = false` emits unrestricted SLIRP.
+        let mut open_net_cfg = net_cfg.clone();
+        open_net_cfg.block_lan = false;
+        let open_net_args = build_qemu_args(&open_net_cfg);
+        assert!(open_net_args
+            .windows(2)
+            .any(|w| w == ["-netdev", "user,id=net0"]));
+
+        // External filtered socket bridge attaches `-netdev socket,id=net0,connect=127.0.0.1:<port>`.
+        let mut sock_net_cfg = net_cfg;
+        sock_net_cfg.net_socket_port = Some(12345);
+        let sock_net_args = build_qemu_args(&sock_net_cfg);
+        assert!(sock_net_args
+            .windows(2)
+            .any(|w| w == ["-netdev", "socket,id=net0,connect=127.0.0.1:12345"]));
     }
 
     #[test]
-    fn qemu_args_x86_64_selects_q35_and_pci_net() {
+    fn qemu_args_x86_64_selects_q35_cpu_and_pci_net() {
         let cfg = QemuConfig {
             arch: "x86_64".to_string(),
             ram_bytes: 1024 * 1024 * 1024,
             net_enabled: true,
             headless: false,
+            accel: QemuAccel::Tcg,
             ..QemuConfig::default()
         };
         let args = build_qemu_args(&cfg);
         assert!(args.windows(2).any(|w| w == ["-machine", "q35"]));
+        assert!(args.windows(2).any(|w| w == ["-cpu", "max"]));
         assert!(args.windows(2).any(|w| w == ["-m", "1024M"]));
         assert!(args
             .windows(2)
             .any(|w| w == ["-device", "virtio-net-pci,netdev=net0"]));
         assert!(args.windows(2).any(|w| w == ["-serial", "stdio"]));
+
+        let mut kvm_cfg = cfg;
+        kvm_cfg.accel = QemuAccel::Kvm;
+        let kvm_args = build_qemu_args(&kvm_cfg);
+        assert!(kvm_args.windows(2).any(|w| w == ["-cpu", "host"]));
     }
 
     #[test]
@@ -1499,7 +2187,9 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["-vga", "std"]));
         assert!(args.windows(2).any(|w| w == ["-device", "qemu-xhci"]));
         assert!(args.windows(2).any(|w| w == ["-device", "usb-tablet"]));
-        assert!(args.windows(2).any(|w| w == ["-netdev", "user,id=net0"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-netdev", "user,id=net0,restrict=on"]));
         assert!(args
             .windows(2)
             .any(|w| w == ["-device", "e1000e,netdev=net0"]));
@@ -1554,7 +2244,7 @@ mod tests {
 
         let args = build_qemu_args(&cfg);
         assert!(args.windows(2).any(|w| w == ["-accel", "tcg"]));
-        assert!(args.windows(2).any(|w| w == ["-machine", "q35"]));
+        assert!(args.windows(2).any(|w| w == ["-machine", "pc"]));
         assert!(args.windows(2).any(|w| w == ["-m", "1024M"]));
         assert!(args
             .windows(2)
@@ -1666,5 +2356,293 @@ mod tests {
         assert_eq!(resolve_accel(QemuAccel::Auto, "riscv64"), QemuAccel::Tcg);
         assert_eq!(resolve_accel(QemuAccel::Tcg, "x86_64"), QemuAccel::Tcg);
         assert_eq!(resolve_accel(QemuAccel::Kvm, "x86_64"), QemuAccel::Kvm);
+    }
+
+    #[test]
+    fn escape_qemu_value_and_comma_paths_in_args() {
+        assert_eq!(escape_qemu_value("plain/path.qcow2"), "plain/path.qcow2");
+        assert_eq!(
+            escape_qemu_value("/tmp/a,b/c,d.qcow2"),
+            "/tmp/a,,b/c,,d.qcow2"
+        );
+
+        let mut cfg = QemuConfig::for_windows_profile(WindowsProfile::Win11);
+        cfg.accel = QemuAccel::Tcg;
+        cfg.ovmf_code_path = Some(PathBuf::from("/fw/a,b/OVMF_CODE_4M.secboot.fd"));
+        cfg.ovmf_vars_path = Some(PathBuf::from("/vm/a,b/OVMF_VARS.fd"));
+        cfg.disk_path = Some(PathBuf::from("/vm/a,b/disk,0.qcow2"));
+        cfg.iso_path = Some(PathBuf::from("/iso/win,11.iso"));
+        cfg.drivers_iso_path = Some(PathBuf::from("/iso/virtio,win.iso"));
+
+        let args = build_qemu_args_with_sockets(
+            &cfg,
+            Some(Path::new("/run/a,b/swtpm-sock")),
+            Some(Path::new("/run/a,b/qmp.sock")),
+        );
+
+        assert!(args.windows(2).any(|w| {
+            w == [
+                "-drive",
+                "if=pflash,format=raw,readonly=on,file=/fw/a,,b/OVMF_CODE_4M.secboot.fd",
+            ]
+        }));
+        assert!(args.windows(2).any(|w| {
+            w == [
+                "-drive",
+                "if=pflash,format=raw,file=/vm/a,,b/OVMF_VARS.fd",
+            ]
+        }));
+        assert!(args.windows(2).any(|w| {
+            w == [
+                "-drive",
+                "id=disk0,if=none,format=qcow2,file=/vm/a,,b/disk,,0.qcow2",
+            ]
+        }));
+        assert!(args.windows(2).any(|w| {
+            w == [
+                "-drive",
+                "id=cd0,if=none,media=cdrom,readonly=on,file=/iso/win,,11.iso",
+            ]
+        }));
+        assert!(args.windows(2).any(|w| {
+            w == [
+                "-drive",
+                "id=cd1,if=none,media=cdrom,readonly=on,file=/iso/virtio,,win.iso",
+            ]
+        }));
+        assert!(args.windows(2).any(|w| {
+            w == ["-chardev", "socket,id=chrtpm,path=/run/a,,b/swtpm-sock"]
+        }));
+        assert!(args.windows(2).any(|w| {
+            w == ["-qmp", "unix:/run/a,,b/qmp.sock,server=on,wait=off"]
+        }));
+    }
+
+    #[test]
+    fn qemu_hardening_nodefaults_no_user_config_and_linux_sandbox() {
+        let mut cfg = QemuConfig::default();
+        let args = build_qemu_args(&cfg);
+        assert!(args.contains(&"-nodefaults".to_string()));
+        assert!(args.contains(&"-no-user-config".to_string()));
+
+        #[cfg(target_os = "linux")]
+        assert!(args.windows(2).any(|w| {
+            w == [
+                "-sandbox",
+                "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny",
+            ]
+        }));
+
+        cfg.qemu_sandbox = false;
+        let unsandboxed = build_qemu_args(&cfg);
+        assert!(!unsandboxed.contains(&"-sandbox".to_string()));
+    }
+
+    #[test]
+    fn vnc_validation_enforces_loopback_by_default() {
+        assert!(validate_vnc_addr("127.0.0.1:0", false).is_ok());
+        assert!(validate_vnc_addr("127.0.0.1:1,password=on", false).is_ok());
+        assert!(validate_vnc_addr("localhost:1", false).is_ok());
+        assert!(validate_vnc_addr("[::1]:0", false).is_ok());
+        assert!(validate_vnc_addr("unix:/tmp/isovm-vnc.sock", false).is_ok());
+
+        assert!(validate_vnc_addr("0.0.0.0:0", false).is_err());
+        assert!(validate_vnc_addr(":0", false).is_err());
+        assert!(validate_vnc_addr("192.168.1.50:0", false).is_err());
+        assert!(validate_vnc_addr("[::]:0", false).is_err());
+        assert!(validate_vnc_addr("", false).is_err());
+
+        // Explicitly allowing remote VNC permits non-loopback addresses.
+        assert!(validate_vnc_addr("0.0.0.0:0", true).is_ok());
+        assert!(validate_vnc_addr(":0", true).is_ok());
+
+        // Spawning with a non-loopback VNC address fails fast before executing QEMU.
+        let cfg = QemuConfig {
+            qemu_binary: Some(PathBuf::from("/nonexistent/qemu-system-x86_64")),
+            vnc: Some("0.0.0.0:0".to_string()),
+            vnc_allow_remote: false,
+            ..QemuConfig::default()
+        };
+        let err = QemuTcgBackend::spawn(cfg).err().expect("should reject remote VNC");
+        assert!(
+            err.to_string().contains("non-loopback VNC"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn windows11_secboot_enables_smm_and_secure_pflash() {
+        let mut cfg = QemuConfig::for_windows_profile(WindowsProfile::Win11);
+        cfg.accel = QemuAccel::Tcg;
+        cfg.ovmf_code_path = Some(PathBuf::from("/usr/share/OVMF/OVMF_CODE_4M.secboot.fd"));
+        cfg.ovmf_vars_path = Some(PathBuf::from("vms/win11/OVMF_VARS.fd"));
+
+        let args = build_qemu_args(&cfg);
+        assert!(args.windows(2).any(|w| w == ["-machine", "q35,smm=on"]));
+        assert!(args.windows(2).any(|w| {
+            w == ["-global", "driver=cfi.pflash01,property=secure,value=on"]
+        }));
+    }
+
+    #[test]
+    fn ensure_persistent_ovmf_vars_copies_once_and_preserves_existing() {
+        let base = std::env::temp_dir().join(format!(
+            "isovm-test-ovmf-persist-{}",
+            std::process::id()
+        ));
+        let fw_dir = base.join("fw");
+        let vm_dir = base.join("vm");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&fw_dir).unwrap();
+        std::fs::create_dir_all(&vm_dir).unwrap();
+
+        let code = fw_dir.join("OVMF_CODE_4M.secboot.fd");
+        let vars_tpl = fw_dir.join("OVMF_VARS_4M.ms.fd");
+        std::fs::write(&code, b"CODE").unwrap();
+        std::fs::write(&vars_tpl, b"TEMPLATE_VARS").unwrap();
+
+        let mut cfg = QemuConfig::for_windows_profile(WindowsProfile::Win11);
+        cfg.ovmf_code_path = Some(code);
+        cfg.ovmf_vars_path = None;
+        cfg.disk_path = Some(vm_dir.join("disk.qcow2"));
+
+        ensure_persistent_ovmf_vars(&mut cfg, None).unwrap();
+        let expected_vars = vm_dir.join("OVMF_VARS.fd");
+        assert_eq!(cfg.ovmf_vars_path.as_deref(), Some(expected_vars.as_path()));
+        assert_eq!(std::fs::read(&expected_vars).unwrap(), b"TEMPLATE_VARS");
+
+        // Simulate guest modifying NVRAM; subsequent calls must NOT overwrite it.
+        std::fs::write(&expected_vars, b"PERSISTED_BOOT_ENTRY").unwrap();
+        cfg.ovmf_vars_path = None;
+        ensure_persistent_ovmf_vars(&mut cfg, None).unwrap();
+        assert_eq!(cfg.ovmf_vars_path.as_deref(), Some(expected_vars.as_path()));
+        assert_eq!(
+            std::fs::read(&expected_vars).unwrap(),
+            b"PERSISTED_BOOT_ENTRY"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn qmp_execute_handles_greeting_events_and_response() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "isovm-test-qmp-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("qmp.sock");
+
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let reader_stream = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(reader_stream);
+
+            stream
+                .write_all(b"{\"QMP\":{\"version\":{\"qemu\":{\"major\":10}}}}\n")
+                .unwrap();
+
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.contains("qmp_capabilities"));
+            stream.write_all(b"{\"return\":{}}\n").unwrap();
+
+            line.clear();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.contains("set_link"));
+            // Emit an async event before the actual command return to verify event skipping.
+            stream
+                .write_all(b"{\"event\":\"NIC_RX_FILTER_CHANGED\"}\n")
+                .unwrap();
+            stream.write_all(b"{\"return\":{}}\n").unwrap();
+        });
+
+        let reply = qmp_execute(
+            &sock,
+            r#"{"execute":"set_link","arguments":{"name":"net0","up":false}}"#,
+        )
+        .unwrap();
+        assert_eq!(reply, r#"{"return":{}}"#);
+        server.join().unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qemu_net_bridge_wires_socket_netdev_and_cleans_up() {
+        // 1. Verify QemuNetBridge port wires cleanly into `-netdev socket,id=net0,connect=127.0.0.1:<port>`.
+        let bridge = vm_net::QemuNetBridge::start(vm_net::NetConfig {
+            enabled: true,
+            block_lan: true,
+            ..vm_net::NetConfig::default()
+        })
+        .expect("start QemuNetBridge");
+        let port = bridge.port();
+        assert!(port > 0);
+        assert!(bridge.is_enabled());
+
+        let cfg = QemuConfig {
+            arch: "x86_64".to_string(),
+            net_enabled: true,
+            block_lan: true,
+            net_socket_port: Some(port),
+            ..QemuConfig::default()
+        };
+        let args = build_qemu_args(&cfg);
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-netdev", &format!("socket,id=net0,connect=127.0.0.1:{port}")]));
+        assert!(!args.iter().any(|a| a.starts_with("user,id=net0")));
+
+        bridge.set_enabled(false);
+        assert!(!bridge.is_enabled());
+        bridge.stop();
+
+        // 2. On Unix, verify QemuTcgBackend::spawn auto-starts QemuNetBridge, passes its
+        //    loopback socket port to the child, toggles it, and tears it down cleanly.
+        #[cfg(unix)]
+        if let Some(echo_bin) = ["/bin/echo", "/usr/bin/echo"]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|p| p.is_file())
+        {
+            let cfg = QemuConfig {
+                qemu_binary: Some(echo_bin),
+                arch: "riscv64".to_string(),
+                ram_bytes: 64 * 1024 * 1024,
+                net_enabled: true,
+                block_lan: true,
+                headless: true,
+                ..QemuConfig::default()
+            };
+            let mut backend = QemuTcgBackend::spawn(cfg).expect("spawn mock QEMU with bridge");
+            let bound_port = backend
+                .net_bridge_port()
+                .expect("QemuNetBridge should be started when net_enabled && block_lan");
+            assert!(bound_port > 0);
+
+            backend.set_network_enabled(false);
+            assert!(!backend.is_network_enabled());
+
+            let exit_code = backend.wait().expect("wait for mock QEMU");
+            assert_eq!(exit_code, 0);
+            assert!(
+                backend.net_bridge_port().is_none(),
+                "QemuNetBridge should be stopped after wait()"
+            );
+
+            let out = String::from_utf8_lossy(&backend.drain_serial_output()).into_owned();
+            let expected_arg = format!("-netdev socket,id=net0,connect=127.0.0.1:{bound_port}");
+            assert!(
+                out.contains(&expected_arg),
+                "expected '{expected_arg}' in spawned QEMU args, got: {out}"
+            );
+        }
     }
 }
