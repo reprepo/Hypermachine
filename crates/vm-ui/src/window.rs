@@ -7,9 +7,10 @@
 
 use std::num::NonZeroU32;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use ab_glyph::{Font, FontVec, PxScale, ScaleFont};
 use softbuffer::{Context, Surface};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -242,9 +243,44 @@ const COLOR_EMU_BADGE_READY: u32 = PALETTE_LIGHT.emu_badge_ready;
 #[cfg(test)]
 const COLOR_EMU_BADGE_MISSING: u32 = PALETTE_LIGHT.emu_badge_missing;
 
-const FONT_GLYPH_W: u32 = 5;
-const FONT_GLYPH_H: u32 = 7;
-const FONT_CHAR_STEP: u32 = 6; // 5px glyph + 1px spacing
+/// Embedded SIL-OFL Liberation Sans Regular (metrically identical to Arial).
+const EMBEDDED_ARIAL_TTF: &[u8] = include_bytes!("../assets/LiberationSans-Regular.ttf");
+
+static UI_FONT: OnceLock<FontVec> = OnceLock::new();
+
+fn ui_font() -> &'static FontVec {
+    UI_FONT.get_or_init(|| {
+        // Prefer native OS Arial if installed; otherwise fall back to embedded Liberation Sans
+        // (metrically identical to Arial, matching browser sans-serif rendering).
+        let system_candidates = [
+            r"C:\Windows\Fonts\arial.ttf",
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+            "/Library/Fonts/Arial.ttf",
+            "/usr/share/fonts/truetype/msttcorefonts/Arial.ttf",
+        ];
+        for path in system_candidates {
+            if let Ok(bytes) = std::fs::read(path) {
+                if let Ok(font) = FontVec::try_from_vec(bytes) {
+                    return font;
+                }
+            }
+        }
+        FontVec::try_from_vec(EMBEDDED_ARIAL_TTF.to_vec())
+            .expect("embedded LiberationSans-Regular.ttf must be a valid TTF font")
+    })
+}
+
+fn px_scale_for(scale: u32) -> PxScale {
+    match scale {
+        0 => PxScale::from(0.0),
+        1 => PxScale::from(13.0),
+        2 => PxScale::from(21.0),
+        s => PxScale::from(13.0 * s as f32),
+    }
+}
+
+/// Visual cap/line box height used to vertically center 1x UI labels.
+const FONT_GLYPH_H: u32 = 12;
 
 /// Action triggered by clicking a top-bar button.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -853,8 +889,7 @@ pub fn render_toolbar_ex(
         let right_pad: u32 = 8;
         if width > min_x + right_pad {
             let avail_w = width - min_x - right_pad;
-            let max_chars = (avail_w / FONT_CHAR_STEP) as usize;
-            let display = truncate_text(&status_text, max_chars);
+            let display = truncate_text_to_width(&status_text, avail_w, 1);
             if !display.is_empty() {
                 let tw = measure_text_width(&display, 1);
                 let tx = width.saturating_sub(right_pad + tw).max(min_x);
@@ -937,8 +972,7 @@ pub fn render_statusbar(
     let right_pad = 8u32;
     if width > cx + right_pad + 24 {
         let avail = width - cx - right_pad;
-        let max_chars = (avail / FONT_CHAR_STEP) as usize;
-        let disp = truncate_text(right_msg, max_chars);
+        let disp = truncate_text_to_width(right_msg, avail, 1);
         let tw = measure_text_width(&disp, 1);
         let rx = width.saturating_sub(right_pad + tw).max(cx);
         let color = if opts.toast_message.is_some() || !status.last_message.is_empty() {
@@ -979,19 +1013,27 @@ fn format_status_text(status: &UiStatus, toast: Option<&str>) -> String {
     }
 }
 
-fn truncate_text(s: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
+fn truncate_text_to_width(s: &str, max_width_px: u32, scale: u32) -> String {
+    if max_width_px == 0 || s.is_empty() {
         return String::new();
     }
-    let count = s.chars().count();
-    if count <= max_chars {
+    if measure_text_width(s, scale) <= max_width_px {
         return s.to_string();
     }
-    if max_chars <= 3 {
-        return s.chars().take(max_chars).collect();
+    let ellipsis = "...";
+    let ell_w = measure_text_width(ellipsis, scale);
+    if ell_w >= max_width_px {
+        return String::new();
     }
-    let mut out: String = s.chars().take(max_chars - 3).collect();
-    out.push_str("...");
+    let mut out = String::new();
+    for ch in s.chars() {
+        out.push(ch);
+        if measure_text_width(&out, scale) + ell_w > max_width_px {
+            out.pop();
+            break;
+        }
+    }
+    out.push_str(ellipsis);
     out
 }
 
@@ -1104,7 +1146,7 @@ fn render_perf_hud(
 
     let max_text_w = measure_text_width(&line1, 1).max(measure_text_width(&line2, 1));
     let box_w = max_text_w + 18;
-    let box_h = 32u32;
+    let box_h = 38u32;
     if width < box_w + 16 || height < box_h + TOOLBAR_HEIGHT + bottom_inset + 16 {
         return;
     }
@@ -1117,8 +1159,8 @@ fn render_perf_hud(
         canvas,
         width,
         height,
-        bx + 8,
-        by + 7,
+        bx + 9,
+        by + 6,
         &line1,
         pal.text_accent,
         1,
@@ -1127,8 +1169,8 @@ fn render_perf_hud(
         canvas,
         width,
         height,
-        bx + 8,
-        by + 18,
+        bx + 9,
+        by + 21,
         &line2,
         pal.text_muted,
         1,
@@ -1207,9 +1249,9 @@ fn render_waiting_screen_themed(
         .max(measure_text_width(&details, 1) + 56)
         .max(measure_text_width(hints, 1) + 48)
         .min(width.saturating_sub(24));
-    let card_h: u32 = 128.min(view_h.saturating_sub(16));
+    let card_h: u32 = 148.min(view_h.saturating_sub(16));
 
-    if card_w >= 140 && card_h >= 84 {
+    if card_w >= 140 && card_h >= 96 {
         let card_x = width.saturating_sub(card_w) / 2;
         let card_y = top_inset + view_h.saturating_sub(card_h) / 2;
 
@@ -1225,7 +1267,7 @@ fn render_waiting_screen_themed(
             canvas,
             width,
             height,
-            card_y + 46,
+            card_y + 54,
             subtitle,
             pal.text_primary,
         );
@@ -1233,12 +1275,12 @@ fn render_waiting_screen_themed(
             canvas,
             width,
             height,
-            card_y + 68,
+            card_y + 76,
             &details,
             pal.text_muted,
         );
 
-        let footer_y = card_y + card_h.saturating_sub(28);
+        let footer_y = card_y + card_h.saturating_sub(32);
         fill_rect(
             canvas,
             width,
@@ -1346,16 +1388,27 @@ fn stroke_rect(
     );
 }
 
-/// Computes the rendered pixel width of `text` using the built-in 5x7 font at `scale`.
+/// Computes the rendered pixel width of `text` using the Arial / Liberation Sans UI font at `scale`.
 pub fn measure_text_width(text: &str, scale: u32) -> u32 {
-    let count = text.chars().count() as u32;
-    if count == 0 || scale == 0 {
+    if text.is_empty() || scale == 0 {
         return 0;
     }
-    (count * FONT_CHAR_STEP - 1) * scale
+    let font = ui_font();
+    let scaled = font.as_scaled(px_scale_for(scale));
+    let mut width_f: f32 = 0.0;
+    let mut prev: Option<ab_glyph::GlyphId> = None;
+    for ch in text.chars() {
+        let gid = font.glyph_id(ch);
+        if let Some(p) = prev {
+            width_f += scaled.kern(p, gid);
+        }
+        width_f += scaled.h_advance(gid);
+        prev = Some(gid);
+    }
+    width_f.ceil().max(0.0) as u32
 }
 
-/// Draws `text` at `(x, y)` using the built-in 5x7 bitmap font with integer `scale`.
+/// Draws anti-aliased `text` at `(x, y)` using Arial / Liberation Sans at `scale`.
 pub fn draw_text(
     canvas: &mut [u32],
     canvas_w: u32,
@@ -1366,140 +1419,65 @@ pub fn draw_text(
     color: u32,
     scale: u32,
 ) {
-    if scale == 0 {
+    if text.is_empty() || scale == 0 || canvas_w == 0 || canvas_h == 0 {
         return;
     }
-    let mut cursor_x = x;
-    let step = FONT_CHAR_STEP * scale;
+    let font = ui_font();
+    let px_scale = px_scale_for(scale);
+    let scaled = font.as_scaled(px_scale);
+    let baseline_y = y as f32 + scaled.ascent() - 1.0;
+
+    let fg_r = (color >> 16) & 0xFF;
+    let fg_g = (color >> 8) & 0xFF;
+    let fg_b = color & 0xFF;
+
+    let mut cursor_x = x as f32;
+    let mut prev: Option<ab_glyph::GlyphId> = None;
+    let stride = canvas_w as usize;
 
     for ch in text.chars() {
-        let glyph = glyph_5x7(ch);
-        for (row_idx, &row_bits) in glyph.iter().enumerate() {
-            if row_bits == 0 {
-                continue;
-            }
-            for col_idx in 0..FONT_GLYPH_W {
-                if (row_bits & (1u8 << (FONT_GLYPH_W - 1 - col_idx))) != 0 {
-                    let px = cursor_x.saturating_add(col_idx * scale);
-                    let py = y.saturating_add((row_idx as u32) * scale);
-                    fill_rect(canvas, canvas_w, canvas_h, px, py, scale, scale, color);
-                }
-            }
+        let gid = font.glyph_id(ch);
+        if let Some(p) = prev {
+            cursor_x += scaled.kern(p, gid);
         }
-        cursor_x = cursor_x.saturating_add(step);
-        if cursor_x >= canvas_w {
+        let glyph = gid.with_scale_and_position(px_scale, ab_glyph::point(cursor_x, baseline_y));
+        if let Some(outlined) = font.outline_glyph(glyph) {
+            let bounds = outlined.px_bounds();
+            let bx0 = bounds.min.x.floor() as i32;
+            let by0 = bounds.min.y.floor() as i32;
+            outlined.draw(|gx, gy, cov| {
+                let px = bx0 + gx as i32;
+                let py = by0 + gy as i32;
+                if px < 0 || py < 0 || px >= canvas_w as i32 || py >= canvas_h as i32 {
+                    return;
+                }
+                let a = (cov.clamp(0.0, 1.0) * 255.0).round() as u32;
+                if a == 0 {
+                    return;
+                }
+                let idx = (py as usize) * stride + (px as usize);
+                if a >= 230 {
+                    canvas[idx] = color;
+                } else {
+                    let bg = canvas[idx];
+                    let bg_r = (bg >> 16) & 0xFF;
+                    let bg_g = (bg >> 8) & 0xFF;
+                    let bg_b = bg & 0xFF;
+                    let inv = 255 - a;
+                    let r = (fg_r * a + bg_r * inv + 127) / 255;
+                    let g = (fg_g * a + bg_g * inv + 127) / 255;
+                    let b = (fg_b * a + bg_b * inv + 127) / 255;
+                    canvas[idx] = (r << 16) | (g << 8) | b;
+                }
+            });
+        }
+        cursor_x += scaled.h_advance(gid);
+        prev = Some(gid);
+        if cursor_x >= canvas_w as f32 {
             break;
         }
     }
 }
-
-fn glyph_5x7(ch: char) -> [u8; 7] {
-    match ch {
-        '\u{2014}' | '\u{2013}' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00], // em/en dash
-        c if (' '..='~').contains(&c) => FONT_5X7[(c as usize) - 0x20],
-        _ => [0x0E, 0x11, 0x02, 0x04, 0x04, 0x00, 0x04], // '?' fallback
-    }
-}
-
-/// Built-in 5x7 ASCII bitmap font for code points `0x20` (`' '`) through `0x7E` (`'~'`).
-/// Each row stores 5 pixels in bits `4..=0` (bit 4 = leftmost pixel).
-const FONT_5X7: [[u8; 7]; 95] = [
-    [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], // 0x20 ' '
-    [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04], // 0x21 '!'
-    [0x0A, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00], // 0x22 '"'
-    [0x0A, 0x1F, 0x0A, 0x0A, 0x1F, 0x0A, 0x00], // 0x23 '#'
-    [0x04, 0x0F, 0x14, 0x0E, 0x05, 0x1E, 0x04], // 0x24 '$'
-    [0x19, 0x19, 0x02, 0x04, 0x08, 0x13, 0x13], // 0x25 '%'
-    [0x08, 0x14, 0x14, 0x08, 0x15, 0x12, 0x0D], // 0x26 '&'
-    [0x04, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00], // 0x27 '\''
-    [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02], // 0x28 '('
-    [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08], // 0x29 ')'
-    [0x00, 0x0A, 0x04, 0x1F, 0x04, 0x0A, 0x00], // 0x2A '*'
-    [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00], // 0x2B '+'
-    [0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x08], // 0x2C ','
-    [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00], // 0x2D '-'
-    [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04], // 0x2E '.'
-    [0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x10], // 0x2F '/'
-    [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E], // 0x30 '0'
-    [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E], // 0x31 '1'
-    [0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F], // 0x32 '2'
-    [0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E], // 0x33 '3'
-    [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02], // 0x34 '4'
-    [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E], // 0x35 '5'
-    [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E], // 0x36 '6'
-    [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08], // 0x37 '7'
-    [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E], // 0x38 '8'
-    [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C], // 0x39 '9'
-    [0x00, 0x00, 0x04, 0x00, 0x04, 0x00, 0x00], // 0x3A ':'
-    [0x00, 0x00, 0x04, 0x00, 0x04, 0x04, 0x08], // 0x3B ';'
-    [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02], // 0x3C '<'
-    [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00], // 0x3D '='
-    [0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08], // 0x3E '>'
-    [0x0E, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04], // 0x3F '?'
-    [0x0E, 0x11, 0x17, 0x15, 0x17, 0x10, 0x0E], // 0x40 '@'
-    [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11], // 0x41 'A'
-    [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E], // 0x42 'B'
-    [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E], // 0x43 'C'
-    [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C], // 0x44 'D'
-    [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F], // 0x45 'E'
-    [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10], // 0x46 'F'
-    [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F], // 0x47 'G'
-    [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11], // 0x48 'H'
-    [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E], // 0x49 'I'
-    [0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C], // 0x4A 'J'
-    [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11], // 0x4B 'K'
-    [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F], // 0x4C 'L'
-    [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11], // 0x4D 'M'
-    [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11], // 0x4E 'N'
-    [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E], // 0x4F 'O'
-    [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10], // 0x50 'P'
-    [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D], // 0x51 'Q'
-    [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11], // 0x52 'R'
-    [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E], // 0x53 'S'
-    [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04], // 0x54 'T'
-    [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E], // 0x55 'U'
-    [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04], // 0x56 'V'
-    [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11], // 0x57 'W'
-    [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11], // 0x58 'X'
-    [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04], // 0x59 'Y'
-    [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F], // 0x5A 'Z'
-    [0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E], // 0x5B '['
-    [0x10, 0x10, 0x08, 0x04, 0x02, 0x01, 0x01], // 0x5C '\\'
-    [0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E], // 0x5D ']'
-    [0x04, 0x0A, 0x11, 0x00, 0x00, 0x00, 0x00], // 0x5E '^'
-    [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F], // 0x5F '_'
-    [0x08, 0x04, 0x02, 0x00, 0x00, 0x00, 0x00], // 0x60 '`'
-    [0x00, 0x00, 0x0E, 0x01, 0x0F, 0x11, 0x0F], // 0x61 'a'
-    [0x10, 0x10, 0x16, 0x19, 0x11, 0x11, 0x1E], // 0x62 'b'
-    [0x00, 0x00, 0x0E, 0x10, 0x10, 0x11, 0x0E], // 0x63 'c'
-    [0x01, 0x01, 0x0D, 0x13, 0x11, 0x11, 0x0F], // 0x64 'd'
-    [0x00, 0x00, 0x0E, 0x11, 0x1F, 0x10, 0x0E], // 0x65 'e'
-    [0x06, 0x09, 0x08, 0x1C, 0x08, 0x08, 0x08], // 0x66 'f'
-    [0x00, 0x00, 0x0F, 0x11, 0x0F, 0x01, 0x0E], // 0x67 'g'
-    [0x10, 0x10, 0x16, 0x19, 0x11, 0x11, 0x11], // 0x68 'h'
-    [0x04, 0x00, 0x0C, 0x04, 0x04, 0x04, 0x0E], // 0x69 'i'
-    [0x02, 0x00, 0x06, 0x02, 0x02, 0x12, 0x0C], // 0x6A 'j'
-    [0x10, 0x10, 0x12, 0x14, 0x18, 0x14, 0x12], // 0x6B 'k'
-    [0x0C, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E], // 0x6C 'l'
-    [0x00, 0x00, 0x1A, 0x15, 0x15, 0x11, 0x11], // 0x6D 'm'
-    [0x00, 0x00, 0x16, 0x19, 0x11, 0x11, 0x11], // 0x6E 'n'
-    [0x00, 0x00, 0x0E, 0x11, 0x11, 0x11, 0x0E], // 0x6F 'o'
-    [0x00, 0x00, 0x1E, 0x11, 0x1E, 0x10, 0x10], // 0x70 'p'
-    [0x00, 0x00, 0x0D, 0x13, 0x0F, 0x01, 0x01], // 0x71 'q'
-    [0x00, 0x00, 0x16, 0x19, 0x10, 0x10, 0x10], // 0x72 'r'
-    [0x00, 0x00, 0x0E, 0x10, 0x0E, 0x01, 0x1E], // 0x73 's'
-    [0x08, 0x08, 0x1C, 0x08, 0x08, 0x09, 0x06], // 0x74 't'
-    [0x00, 0x00, 0x11, 0x11, 0x11, 0x13, 0x0D], // 0x75 'u'
-    [0x00, 0x00, 0x11, 0x11, 0x11, 0x0A, 0x04], // 0x76 'v'
-    [0x00, 0x00, 0x11, 0x11, 0x15, 0x15, 0x0A], // 0x77 'w'
-    [0x00, 0x00, 0x11, 0x0A, 0x04, 0x0A, 0x11], // 0x78 'x'
-    [0x00, 0x00, 0x11, 0x11, 0x0F, 0x01, 0x0E], // 0x79 'y'
-    [0x00, 0x00, 0x1F, 0x02, 0x04, 0x08, 0x1F], // 0x7A 'z'
-    [0x02, 0x04, 0x04, 0x08, 0x04, 0x04, 0x02], // 0x7B '{'
-    [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04], // 0x7C '|'
-    [0x08, 0x04, 0x04, 0x02, 0x04, 0x04, 0x08], // 0x7D '}'
-    [0x00, 0x08, 0x15, 0x02, 0x00, 0x00, 0x00], // 0x7E '~'
-];
 
 /// Hit target inside the in-window Emulators menu overlay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1572,7 +1550,7 @@ fn compute_emulators_menu_layout(
     };
 
     let header_h = 34u32;
-    let footer_h = 22u32;
+    let footer_h = 26u32;
     let content_y = panel.y + header_h;
     let content_h = panel.h.saturating_sub(header_h + footer_h);
     let left_w = (panel.w / 3).clamp(170, 236);
@@ -1594,7 +1572,7 @@ fn compute_emulators_menu_layout(
 
     // Left column: 9 consoles.
     let mut console_rows = Vec::new();
-    let row_h = 24u32;
+    let row_h = 26u32;
     let row_gap = 3u32;
     for idx in 0..menu.consoles.len() {
         let ry = left_col.y + 4 + (idx as u32) * (row_h + row_gap);
@@ -1612,7 +1590,7 @@ fn compute_emulators_menu_layout(
         ));
     }
 
-    // Right column: action buttons row(s) starting below details block (56px).
+    // Right column: action buttons row(s) starting below details block (62px).
     let buttons_spec: [(&'static str, EmulatorsMenuHit); 6] = [
         ("Install All Portable", EmulatorsMenuHit::InstallAll),
         ("Install Selected", EmulatorsMenuHit::InstallSelected),
@@ -1627,16 +1605,16 @@ fn compute_emulators_menu_layout(
 
     let mut action_buttons = Vec::with_capacity(buttons_spec.len());
     let mut bx = right_col.x + 8;
-    let mut by = right_col.y + 52;
-    let btn_h = 20u32;
+    let mut by = right_col.y + 62;
+    let btn_h = 24u32;
     let btn_gap = 6u32;
     let right_limit = right_col.x + right_col.w.saturating_sub(8);
 
     for (label, hit) in buttons_spec {
-        let bw = measure_text_width(label, 1) + 12;
+        let bw = measure_text_width(label, 1) + 16;
         if bx + bw > right_limit && bx > right_col.x + 8 {
             bx = right_col.x + 8;
-            by += btn_h + 5;
+            by += btn_h + 6;
         }
         action_buttons.push((
             Rect {
@@ -1652,10 +1630,10 @@ fn compute_emulators_menu_layout(
     }
 
     // Scrollable ROM list below the buttons.
-    let rom_list_top = by + btn_h + 22;
+    let rom_list_top = by + btn_h + 28;
     let rom_list_bottom = right_col.y + right_col.h.saturating_sub(6);
-    let rom_row_h = 20u32;
-    let rom_row_gap = 2u32;
+    let rom_row_h = 24u32;
+    let rom_row_gap = 3u32;
     let visible_rom_capacity = if rom_list_bottom > rom_list_top {
         ((rom_list_bottom - rom_list_top) / (rom_row_h + rom_row_gap)) as usize
     } else {
@@ -1810,7 +1788,7 @@ pub fn render_emulators_menu_themed(
         width,
         height,
         layout.panel.x + 12,
-        layout.panel.y + 11,
+        layout.panel.y + 8,
         title,
         pal.text_primary,
         1,
@@ -1828,15 +1806,14 @@ pub fn render_emulators_menu_themed(
     let title_right = layout.panel.x + 12 + measure_text_width(title, 1) + 16;
     let panel_right = layout.panel.x + layout.panel.w.saturating_sub(12);
     if panel_right > title_right + 40 {
-        let max_chars = ((panel_right - title_right) / FONT_CHAR_STEP) as usize;
-        let b_disp = truncate_text(&banner, max_chars);
+        let b_disp = truncate_text_to_width(&banner, panel_right - title_right, 1);
         let bw = measure_text_width(&b_disp, 1);
         draw_text(
             canvas,
             width,
             height,
             panel_right.saturating_sub(bw),
-            layout.panel.y + 11,
+            layout.panel.y + 8,
             &b_disp,
             pal.text_muted,
             1,
@@ -1898,8 +1875,8 @@ pub fn render_emulators_menu_themed(
         let badge_w = measure_text_width(badge, 1);
         let ty = rect.y + rect.h.saturating_sub(FONT_GLYPH_H) / 2;
 
-        let name_max = ((rect.w.saturating_sub(badge_w + 18)) / FONT_CHAR_STEP) as usize;
-        let name_disp = truncate_text(&console.name, name_max);
+        let name_avail = rect.w.saturating_sub(badge_w + 18);
+        let name_disp = truncate_text_to_width(&console.name, name_avail, 1);
         draw_text(
             canvas,
             width,
@@ -1948,7 +1925,7 @@ pub fn render_emulators_menu_themed(
         },
     );
 
-    let max_right_chars = (layout.right_col.w.saturating_sub(20) / FONT_CHAR_STEP) as usize;
+    let max_right_px = layout.right_col.w.saturating_sub(20);
     if let Some(console) = menu.consoles.get(ui.selected_console) {
         let status_str = if console.installed { "INSTALLED" } else { "NOT INSTALLED" };
         let hdr = format!("{}  -  {} [{}]", console.name, console.engine_label, status_str);
@@ -1957,8 +1934,8 @@ pub fn render_emulators_menu_themed(
             width,
             height,
             layout.right_col.x + 10,
-            layout.right_col.y + 10,
-            &truncate_text(&hdr, max_right_chars),
+            layout.right_col.y + 8,
+            &truncate_text_to_width(&hdr, max_right_px, 1),
             pal.text_primary,
             1,
         );
@@ -1972,8 +1949,8 @@ pub fn render_emulators_menu_themed(
             width,
             height,
             layout.right_col.x + 10,
-            layout.right_col.y + 24,
-            &truncate_text(&engine_line, max_right_chars),
+            layout.right_col.y + 25,
+            &truncate_text_to_width(&engine_line, max_right_px, 1),
             pal.text_muted,
             1,
         );
@@ -1992,8 +1969,8 @@ pub fn render_emulators_menu_themed(
             width,
             height,
             layout.right_col.x + 10,
-            layout.right_col.y + 38,
-            &truncate_text(&bios_line, max_right_chars),
+            layout.right_col.y + 42,
+            &truncate_text_to_width(&bios_line, max_right_px, 1),
             if console.bios_required && !console.bios_found {
                 pal.emu_badge_missing
             } else {
@@ -2032,8 +2009,8 @@ pub fn render_emulators_menu_themed(
         let list_hdr_y = layout
             .action_buttons
             .last()
-            .map(|(r, _, _)| r.y + r.h + 8)
-            .unwrap_or(layout.right_col.y + 84);
+            .map(|(r, _, _)| r.y + r.h + 10)
+            .unwrap_or(layout.right_col.y + 94);
         let rom_hdr = format!(
             "ROMs ({}) - Click or press Enter to launch in this window:",
             console.roms.len()
@@ -2044,13 +2021,13 @@ pub fn render_emulators_menu_themed(
             height,
             layout.right_col.x + 10,
             list_hdr_y,
-            &truncate_text(&rom_hdr, max_right_chars),
+            &truncate_text_to_width(&rom_hdr, max_right_px, 1),
             pal.text_accent,
             1,
         );
 
         if console.roms.is_empty() {
-            let empty_y = list_hdr_y + 20;
+            let empty_y = list_hdr_y + 22;
             let msg1 = format!(
                 "No ROMs found for {}. Drop files in emulators/roms/{}/",
                 console.name, console.id
@@ -2062,7 +2039,7 @@ pub fn render_emulators_menu_themed(
                 height,
                 layout.right_col.x + 10,
                 empty_y,
-                &truncate_text(&msg1, max_right_chars),
+                &truncate_text_to_width(&msg1, max_right_px, 1),
                 pal.text_muted,
                 1,
             );
@@ -2071,8 +2048,8 @@ pub fn render_emulators_menu_themed(
                 width,
                 height,
                 layout.right_col.x + 10,
-                empty_y + 14,
-                &truncate_text(msg2, max_right_chars),
+                empty_y + 18,
+                &truncate_text_to_width(msg2, max_right_px, 1),
                 pal.text_muted,
                 1,
             );
@@ -2108,8 +2085,8 @@ pub fn render_emulators_menu_themed(
 
                 let size_str = format_size_short(rom.size_bytes);
                 let size_w = measure_text_width(&size_str, 1);
-                let name_max = ((rect.w.saturating_sub(size_w + 20)) / FONT_CHAR_STEP) as usize;
-                let name_disp = truncate_text(&rom.name, name_max);
+                let name_avail = rect.w.saturating_sub(size_w + 20);
+                let name_disp = truncate_text_to_width(&rom.name, name_avail, 1);
                 let ty = rect.y + rect.h.saturating_sub(FONT_GLYPH_H) / 2;
                 let name_fg = if is_sel {
                     pal.emu_row_sel_text
@@ -2137,7 +2114,7 @@ pub fn render_emulators_menu_themed(
     }
 
     // Classic footer keyboard hints strip.
-    let footer_bar_y = layout.panel.y + layout.panel.h.saturating_sub(20);
+    let footer_bar_y = layout.panel.y + layout.panel.h.saturating_sub(24);
     fill_rect(
         canvas,
         width,
@@ -2149,14 +2126,14 @@ pub fn render_emulators_menu_themed(
         pal.emu_panel_border,
     );
     let footer = "Up/Down: Select  |  Tab/Left/Right: Switch Pane  |  Enter: Launch  |  F5/F6: Save/Load State  |  Esc: Close";
-    let footer_max = (layout.panel.w.saturating_sub(24) / FONT_CHAR_STEP) as usize;
+    let footer_px = layout.panel.w.saturating_sub(24);
     draw_text(
         canvas,
         width,
         height,
         layout.panel.x + 12,
         footer_bar_y + 6,
-        &truncate_text(footer, footer_max),
+        &truncate_text_to_width(footer, footer_px, 1),
         pal.text_muted,
         1,
     );
