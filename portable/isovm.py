@@ -1109,12 +1109,42 @@ def is_kvm_available() -> bool:
     return False
 
 
+def is_whpx_available() -> bool:
+    """Return True only if Windows Hypervisor Platform (WHPX) is actually active."""
+    if os.name != "nt":
+        return False
+    sys_root = Path(os.environ.get("SystemRoot") or r"C:\Windows")
+    dll_path = sys_root / "System32" / "WinHvPlatform.dll"
+    if not dll_path.is_file():
+        return False
+    try:
+        winhv = ctypes.WinDLL(str(dll_path))
+        whv_get_cap = winhv.WHvGetCapability
+        whv_get_cap.argtypes = [
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        whv_get_cap.restype = ctypes.c_long
+        # WHvCapabilityCodeHypervisorPresent = 0x00000000
+        cap_buf = ctypes.create_string_buffer(64)
+        written = ctypes.c_uint32(0)
+        hr = whv_get_cap(0, cap_buf, ctypes.sizeof(cap_buf), ctypes.byref(written))
+        if hr != 0 or written.value < 1:
+            return False
+        return bool(struct.unpack_from("<I", cap_buf.raw, 0)[0])
+    except (OSError, AttributeError):
+        return False
+
+
 def probe_x86_capabilities(data_dir: Path) -> Dict[str, object]:
     qemu_bin = find_x86_tool("qemu-system-x86_64", data_dir)
     qemu_img = find_x86_tool("qemu-img", data_dir)
     swtpm = find_x86_tool("swtpm", data_dir)
     ovmf_code, ovmf_vars = find_ovmf_pair(qemu_bin, data_dir)
     kvm_ok = is_kvm_available()
+    whpx_ok = is_whpx_available()
     mem_info = detect_host_memory_info()
     qemu_32bit = is_pe_32bit(qemu_bin) if os.name == "nt" else False
     max_safe_ram = compute_max_safe_x86_ram_mb(mem_info, qemu_is_32bit=qemu_32bit)
@@ -1122,7 +1152,7 @@ def probe_x86_capabilities(data_dir: Path) -> Dict[str, object]:
     if sys.platform.startswith("linux"):
         accel = "kvm" if kvm_ok else "tcg"
     elif os.name == "nt":
-        accel = "whpx" if Path(r"C:\Windows\System32\WinHvPlatform.dll").is_file() else "tcg"
+        accel = "whpx" if whpx_ok else "tcg"
     elif sys.platform == "darwin":
         accel = "hvf"
     else:
@@ -1136,6 +1166,7 @@ def probe_x86_capabilities(data_dir: Path) -> Dict[str, object]:
         "ovmf_code": str(ovmf_code) if ovmf_code else None,
         "ovmf_vars": str(ovmf_vars) if ovmf_vars else None,
         "kvm_available": kvm_ok,
+        "whpx_available": whpx_ok,
         "recommended_accel": accel,
         "qemu_is_32bit": qemu_32bit,
         "host_ram_mb": mem_info.get("total_mb"),
@@ -1237,7 +1268,8 @@ def default_os_profiles(data_dir: Path) -> Dict[str, Dict[str, object]]:
             "accel": "auto",
             "boot_order": "auto",
             "audio_mode": "browser",
-            "vga_model": "virtio",
+            # Standard VGA (bochs-drm) avoids Ubuntu Live ISO virtio-gpu/Wayland boot stalls on Windows QEMU.
+            "vga_model": "std" if os.name == "nt" else "virtio",
         },
         "windows": {
             "id": "windows",
@@ -1321,6 +1353,110 @@ def scan_local_media(data_dir: Path) -> List[Dict[str, object]]:
     return results
 
 
+_HMP_CSI_RE = re.compile(r"\x1b\[([0-9;?]*)([ -/]*[@-~])|\x1b[@-Z\\-_]")
+
+
+def _clean_hmp_output(raw_text: str, cmd_clean: str) -> str:
+    """Interpret QEMU HMP readline VT100 cursor/erase sequences and strip echoed command + prompt."""
+    normalized = raw_text.replace("\r\n", "\n")
+    rendered_lines: List[str] = []
+    buf: List[str] = []
+    col = 0
+    i = 0
+    n = len(normalized)
+    while i < n:
+        ch = normalized[i]
+        if ch == "\x1b":
+            m = _HMP_CSI_RE.match(normalized, i)
+            if m:
+                params = m.group(1) or ""
+                final = m.group(2) or ""
+                first_param = params.split(";")[0] if params else ""
+                if final == "D":  # CUB: cursor left
+                    count = int(first_param) if first_param.isdigit() else 1
+                    col = max(0, col - max(1, count))
+                elif final == "C":  # CUF: cursor right
+                    count = int(first_param) if first_param.isdigit() else 1
+                    col = min(len(buf), col + max(1, count))
+                elif final == "K":  # EL: erase in line
+                    mode = int(first_param) if first_param.isdigit() else 0
+                    if mode == 0:
+                        del buf[col:]
+                    elif mode == 1:
+                        for j in range(min(col, len(buf))):
+                            buf[j] = " "
+                    elif mode == 2:
+                        buf.clear()
+                        col = 0
+                i = m.end()
+                continue
+            i += 1
+            continue
+        if ch == "\n":
+            rendered_lines.append("".join(buf))
+            buf.clear()
+            col = 0
+        elif ch == "\r":
+            col = 0
+        elif ch == "\b":
+            col = max(0, col - 1)
+        else:
+            if col > len(buf):
+                buf.extend([" "] * (col - len(buf)))
+            if col < len(buf):
+                buf[col] = ch
+            else:
+                buf.append(ch)
+            col += 1
+        i += 1
+    rendered_lines.append("".join(buf))
+
+    text = "\n".join(rendered_lines)
+    idx = text.rfind("(qemu)")
+    if idx >= 0:
+        text = text[:idx]
+    lines = text.split("\n")
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    if lines and cmd_clean:
+        first = lines[0].strip()
+        if first == cmd_clean or first == f"(qemu) {cmd_clean}":
+            lines.pop(0)
+    return "\n".join(lines).strip()
+
+
+def _is_hmp_state_blocked_error(msg: str) -> bool:
+    low = (msg or "").lower()
+    return (
+        "state blocked" in low
+        or "dirty memory tracking" in low
+        or "migration blocker" in low
+        or "non-migratable" in low
+    )
+
+
+def _is_hmp_error(msg: str) -> bool:
+    low = (msg or "").lower()
+    return (
+        "error:" in low
+        or low.startswith("error")
+        or "does not support snapshots" in low
+        or "could not find" in low
+        or "does not exist" in low
+        or "doesn't exist" in low
+        or "disk-only snapshot" in low
+        or "no vm state" in low
+    )
+
+
+def _hmp_snapshot_exists(info_out: str, snap_name: str) -> bool:
+    for raw_line in (info_out or "").splitlines():
+        parts = raw_line.split()
+        if len(parts) >= 2 and parts[1] == snap_name and parts[0] != "ID":
+            return True
+    return False
+
+
 class QemuX86Manager:
     """Manages an x86_64 QEMU guest (Ubuntu, Windows 10/11, ReactOS) with VNC + HMP + Serial + Internet."""
 
@@ -1343,6 +1479,8 @@ class QemuX86Manager:
         self.accel_used: str = "tcg"
         self.audio_mode_used: str = "browser"
         self.vga_model_used: str = "std"
+        self.disk_fmt_used: str = "qcow2"
+        self._qemu_img_path: Optional[Path] = None
         self.ram_mb_used: int = 0
         self.ram_adjusted_from_mb: Optional[int] = None
         self.last_error: str = ""
@@ -1634,19 +1772,7 @@ class QemuX86Manager:
                         return False, "QEMU monitor timeout"
 
                     text = resp_buf.decode("utf-8", errors="replace")
-                    # Strip ANSI/VT100 escape sequences emitted by QEMU readline monitor
-                    text = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", text)
-                    text = text.replace("\r\n", "\n").replace("\r", "\n")
-                    # Remove trailing "(qemu)" prompt
-                    idx = text.rfind("(qemu)")
-                    if idx >= 0:
-                        text = text[:idx]
-                    lines = text.split("\n")
-                    while lines and not lines[0].strip():
-                        lines.pop(0)
-                    if lines and lines[0].strip() == cmd_clean:
-                        lines.pop(0)
-                    return True, "\n".join(lines).strip()
+                    return True, _clean_hmp_output(text, cmd_clean)
             except OSError as exc:
                 return False, f"QEMU monitor -virhe: {exc}"
 
@@ -1967,19 +2093,38 @@ class QemuX86Manager:
             self.accel_used = effective_accel
             self.audio_mode_used = audio_mode
             self.vga_model_used = vga_model
+            self.disk_fmt_used = disk_fmt
+            self._qemu_img_path = qemu_img
             self.ram_mb_used = final_ram_mb
             self.ram_adjusted_from_mb = ram_adjusted_from_mb
             self._stop_threads.clear()
 
-            # Background stderr reader
+            # Background stderr reader (also detects silent WHPX/KVM -> TCG fallback)
             def _stderr_pump(p: subprocess.Popen) -> None:
                 if p.stderr is None:
                     return
+                fallback_noted = False
                 try:
                     for raw_line in iter(p.stderr.readline, b""):
                         if not raw_line:
                             break
                         self._append_log(b"[QEMU] " + raw_line.replace(b"\n", b"\r\n"))
+                        if not fallback_noted:
+                            low = raw_line.decode("utf-8", errors="replace").lower()
+                            if (
+                                "falling back to tcg" in low
+                                or "whpx: no accelerator found" in low
+                                or "failed to initialize whpx" in low
+                                or "failed to initialize kvm" in low
+                            ):
+                                fallback_noted = True
+                                with self.lock:
+                                    self.accel_used = "tcg"
+                                self.append_log_line(
+                                    "[IsoVM x86_64] Huom: Laitteistokiihdytys ei ollut käytettävissä — "
+                                    "QEMU vaihtoi ohjelmistotilaan (TCG). Ubuntu Live -käynnistys kestää TCG:llä "
+                                    "useita minuutteja; paina Esc näytössä nähdäksesi käynnistyslokin."
+                                )
                 except Exception:
                     pass
 
@@ -2069,15 +2214,16 @@ class QemuX86Manager:
     ) -> List[str]:
         cmd: List[str] = [str(qemu_bin)]
 
-        # 1. Accelerator with safe TCG fallback
+        # 1. Accelerator with safe multi-threaded TCG fallback
+        tcg_accel = "tcg,thread=multi" if cpus > 1 else "tcg"
         if effective_accel == "kvm":
-            cmd += ["-accel", "kvm", "-accel", "tcg"]
+            cmd += ["-accel", "kvm", "-accel", tcg_accel]
         elif effective_accel == "whpx":
-            cmd += ["-accel", "whpx,kernel-irqchip=off", "-accel", "tcg"]
+            cmd += ["-accel", "whpx,kernel-irqchip=off", "-accel", tcg_accel]
         elif effective_accel == "hvf":
-            cmd += ["-accel", "hvf", "-accel", "tcg"]
+            cmd += ["-accel", "hvf", "-accel", tcg_accel]
         else:
-            cmd += ["-accel", "tcg"]
+            cmd += ["-accel", tcg_accel]
 
         # 2. Machine, RAM, CPU, RTC
         if use_secboot:
@@ -2086,6 +2232,9 @@ class QemuX86Manager:
             machine_spec = "pc"
         else:
             machine_spec = "q35"
+        if effective_accel == "whpx":
+            # Disable HPET under WHPX: avoids Linux 6.x / Ubuntu timer deadlocks after GRUB.
+            machine_spec += ",hpet=off"
         cmd += ["-machine", machine_spec, "-m", f"{attempt_ram_mb}M"]
         if use_secboot:
             cmd += ["-global", "driver=cfi.pflash01,property=secure,value=on"]
@@ -2100,11 +2249,20 @@ class QemuX86Manager:
                     "-cpu",
                     f"host{kvm_phys_bits},hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time,hv_vpindex,hv_synic,hv_stimer",
                 ]
+            elif effective_accel == "whpx":
+                cmd += ["-cpu", "max,vmx=off,hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time"]
             else:
                 cmd += ["-cpu", "max,hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time"]
             cmd += ["-rtc", "base=localtime,clock=host"]
         else:
-            cmd += ["-cpu", f"host{kvm_phys_bits}" if effective_accel == "kvm" else "max"]
+            if effective_accel == "kvm":
+                cmd += ["-cpu", f"host{kvm_phys_bits}"]
+            elif effective_accel == "whpx":
+                # Avoid `-cpu max` under WHPX for Linux guests: modern Ubuntu kernels hang/spin
+                # on unsupported WHPX CPUID/MSR/VMX features; x86-64-v2 baseline works on WHPX & TCG.
+                cmd += ["-cpu", "qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt,+cx16"]
+            else:
+                cmd += ["-cpu", "max"]
             cmd += ["-rtc", "base=utc,clock=host"]
 
         cmd += ["-boot", "menu=on"]
@@ -2218,6 +2376,165 @@ class QemuX86Manager:
                 self.paused = False
             self.append_log_line("[IsoVM x86_64] Järjestelmä resetoitu (F8).")
         return ok, out
+
+    def save_snapshot(self, name: str = "snap_latest") -> Dict[str, object]:
+        with self.lock:
+            if not self.is_running():
+                return {"ok": False, "error": "x86_64 VM ei ole käynnissä."}
+            accel = (self.accel_used or "tcg").lower()
+            disk_fmt = (self.disk_fmt_used or "qcow2").lower()
+
+        ok, out = self.send_hmp(f"savevm {name}", timeout=45.0)
+        if not ok:
+            return {"ok": False, "error": out or "QEMU monitor -virhe snapshotia tallennettaessa."}
+
+        if not _is_hmp_error(out):
+            self.append_log_line(f"[IsoVM x86_64] Live-snapshot '{name}' tallennettu (RAM + QCOW2).")
+            return {"ok": True, "mode": "live", "accel": accel, "output": out}
+
+        if _is_hmp_state_blocked_error(out):
+            if disk_fmt != "qcow2":
+                return {
+                    "ok": False,
+                    "error": (
+                        f"Live-snapshot (savevm) ei ole tuettu {accel.upper()}-kiihdytyksellä "
+                        "(QEMU:n rajoitus: dirty memory tracking puuttuu), eikä nykyinen levy ole QCOW2-muodossa. "
+                        "Vaihda CPU-kiihdytys TCG-tilaan täyttä live-snapshotia varten."
+                    ),
+                }
+            # Fallback for WHPX / non-migratable accelerators: internal QCOW2 disk-only snapshot on disk0
+            self.send_hmp(f"snapshot_delete_blkdev_internal disk0 {name}", timeout=10.0)
+            ok_d, out_d = self.send_hmp(f"snapshot_blkdev_internal disk0 {name}", timeout=30.0)
+            if ok_d and not _is_hmp_error(out_d):
+                notice = (
+                    f"Levy-snapshot tallennettu (QCOW2, vain levy — {accel.upper()}-kiihdytys ei tue "
+                    "RAM-tilan live-snapshotia). Täysi RAM+levy live-snapshot (esim. Ubuntu Live) "
+                    "toimii KVM- tai TCG-kiihdytyksellä."
+                )
+                self.append_log_line(f"[IsoVM x86_64] {notice}")
+                return {
+                    "ok": True,
+                    "mode": "disk",
+                    "accel": accel,
+                    "output": out_d,
+                    "notice": notice,
+                }
+            detail = out_d or out
+            return {
+                "ok": False,
+                "error": (
+                    f"Live-snapshot ei ole tuettu {accel.upper()}-kiihdytyksellä ja QCOW2 levy-snapshot "
+                    f"epäonnistui: {detail}"
+                ),
+            }
+
+        return {"ok": False, "error": out}
+
+    def _restore_disk_snapshot_offline(self, name: str, accel: str) -> Dict[str, object]:
+        ok_info, info_out = self.send_hmp("info snapshots", timeout=5.0)
+        if not ok_info or not _hmp_snapshot_exists(info_out, name):
+            return {
+                "ok": False,
+                "error": f"Tallennettua snapshotia ('{name}') ei löytynyt. Tallenna ensin snapshot (F5).",
+            }
+
+        with self.lock:
+            if not self.active_profile:
+                return {"ok": False, "error": "Aktiivista x86_64-profiilia ei löytynyt."}
+            disk_fmt = (self.disk_fmt_used or "qcow2").lower()
+            if disk_fmt != "qcow2":
+                return {"ok": False, "error": "Levy-snapshotin palautus vaatii QCOW2-levyn."}
+            profile = dict(self.active_profile)
+            profile["net_enabled"] = self.net_enabled
+            disk_path = Path(str(profile.get("disk_path") or ""))
+            qemu_img = self._qemu_img_path or find_x86_tool("qemu-img", self.data_dir)
+            if qemu_img is None:
+                return {
+                    "ok": False,
+                    "error": "qemu-img puuttuu — levy-snapshotin palautus ei onnistu ilman qemu-img-työkalua.",
+                }
+            if not disk_path.is_file():
+                return {"ok": False, "error": f"Virtuaalilevyä ei löytynyt: {disk_path}"}
+
+            self.stop()
+            revert_res = None
+            for attempt in range(2):
+                revert_res = subprocess.run(
+                    [str(qemu_img), "snapshot", "-a", name, str(disk_path)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if revert_res.returncode == 0:
+                    break
+                if attempt == 0:
+                    time.sleep(0.3)
+
+            if revert_res is None or revert_res.returncode != 0:
+                err_msg = (
+                    (revert_res.stderr or revert_res.stdout or "").strip()
+                    if revert_res is not None
+                    else "tuntematon virhe"
+                )
+                try:
+                    self.start(profile)
+                except Exception:
+                    pass
+                return {
+                    "ok": False,
+                    "error": f"QCOW2 levy-snapshotin palautus (qemu-img) epäonnistui: {err_msg}",
+                }
+
+            try:
+                st = self.start(profile)
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "error": f"Levy-snapshot palautettiin, mutta VM:n uudelleenkäynnistys epäonnistui: {exc}",
+                }
+
+            notice = (
+                f"Levy-snapshot palautettu (QCOW2) ja VM käynnistetty uudelleen "
+                f"({accel.upper()}-kiihdytys ei tue live-RAM-tilan palautusta)."
+                if accel == "whpx"
+                else "Levy-snapshot palautettu (QCOW2) ja VM käynnistetty uudelleen."
+            )
+            self.append_log_line(f"[IsoVM x86_64] {notice}")
+            return {
+                "ok": True,
+                "mode": "disk",
+                "restarted": True,
+                "active_x86": st,
+                "notice": notice,
+            }
+
+    def load_snapshot(self, name: str = "snap_latest") -> Dict[str, object]:
+        with self.lock:
+            if not self.is_running():
+                return {"ok": False, "error": "x86_64 VM ei ole käynnissä."}
+            accel = (self.accel_used or "tcg").lower()
+
+        if accel == "whpx":
+            return self._restore_disk_snapshot_offline(name, accel)
+
+        ok, out = self.send_hmp(f"loadvm {name}", timeout=45.0)
+        if not ok:
+            return {"ok": False, "error": out or "QEMU monitor -virhe snapshotia palautettaessa."}
+
+        if not _is_hmp_error(out):
+            self.append_log_line(f"[IsoVM x86_64] Live-snapshot '{name}' palautettu (RAM + QCOW2).")
+            return {"ok": True, "mode": "live", "accel": accel, "output": out}
+
+        low = out.lower()
+        if (
+            "disk-only snapshot" in low
+            or "does not exist in one or more devices" in low
+            or "no vm state" in low
+            or _is_hmp_state_blocked_error(out)
+        ):
+            return self._restore_disk_snapshot_offline(name, accel)
+
+        return {"ok": False, "error": out}
 
 
 def _ws_send_frame(sock: socket.socket, opcode: int, payload: bytes) -> None:
@@ -6631,11 +6948,8 @@ Vierasosoite (QEMU NAT): <code>{html_mod.escape(urls["guest_url"])}</code></p>
                     return
                 except Exception:
                     pass
-                ok, out = state.x86.send_hmp("savevm snap_latest", timeout=20.0)
-                if ok and ("Error" in out or "does not support snapshots" in out):
-                    self._send_json(500, {"ok": False, "error": out})
-                    return
-                self._send_json(200 if ok else 500, {"ok": ok, "output": out})
+                res = state.x86.save_snapshot("snap_latest")
+                self._send_json(200 if res.get("ok") else 500, res)
                 return
 
             if path == "/api/x86/snapshot/load":
@@ -6646,11 +6960,8 @@ Vierasosoite (QEMU NAT): <code>{html_mod.escape(urls["guest_url"])}</code></p>
                     return
                 except Exception:
                     pass
-                ok, out = state.x86.send_hmp("loadvm snap_latest", timeout=20.0)
-                if ok and ("Error" in out or "Could not find" in out or "does not support snapshots" in out):
-                    self._send_json(500, {"ok": False, "error": out})
-                    return
-                self._send_json(200 if ok else 500, {"ok": ok, "output": out})
+                res = state.x86.load_snapshot("snap_latest")
+                self._send_json(200 if res.get("ok") else 500, res)
                 return
 
             if path == "/api/x86/disk/reset":

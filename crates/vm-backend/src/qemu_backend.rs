@@ -1107,6 +1107,11 @@ pub fn build_qemu_args_with_sockets(
 
     // 1. Accelerator selection (with automatic TCG fallback chains where appropriate).
     let effective_accel = resolve_accel(config.accel, arch);
+    let tcg_spec = if is_x86_64 && config.cpus > 1 {
+        "tcg,thread=multi"
+    } else {
+        "tcg"
+    };
     match config.accel {
         QemuAccel::Kvm => {
             args.push("-accel".to_string());
@@ -1116,7 +1121,7 @@ pub fn build_qemu_args_with_sockets(
             args.push("-accel".to_string());
             args.push("whpx,kernel-irqchip=off".to_string());
             args.push("-accel".to_string());
-            args.push("tcg".to_string());
+            args.push(tcg_spec.to_string());
         }
         QemuAccel::Hvf => {
             args.push("-accel".to_string());
@@ -1124,30 +1129,30 @@ pub fn build_qemu_args_with_sockets(
         }
         QemuAccel::Tcg => {
             args.push("-accel".to_string());
-            args.push("tcg".to_string());
+            args.push(tcg_spec.to_string());
         }
         QemuAccel::Auto => match effective_accel {
             QemuAccel::Kvm => {
                 args.push("-accel".to_string());
                 args.push("kvm".to_string());
                 args.push("-accel".to_string());
-                args.push("tcg".to_string());
+                args.push(tcg_spec.to_string());
             }
             QemuAccel::Whpx => {
                 args.push("-accel".to_string());
                 args.push("whpx,kernel-irqchip=off".to_string());
                 args.push("-accel".to_string());
-                args.push("tcg".to_string());
+                args.push(tcg_spec.to_string());
             }
             QemuAccel::Hvf => {
                 args.push("-accel".to_string());
                 args.push("hvf".to_string());
                 args.push("-accel".to_string());
-                args.push("tcg".to_string());
+                args.push(tcg_spec.to_string());
             }
             QemuAccel::Tcg | QemuAccel::Auto => {
                 args.push("-accel".to_string());
-                args.push("tcg".to_string());
+                args.push(tcg_spec.to_string());
             }
         },
     }
@@ -1168,13 +1173,18 @@ pub fn build_qemu_args_with_sockets(
     // 2. Machine, RAM, SMP, and CPU/RTC/boot flags.
     args.push("-machine".to_string());
     if is_x86_64 {
-        if is_legacy_pc {
-            args.push("pc".to_string());
+        let mut machine = if is_legacy_pc {
+            "pc".to_string()
         } else if needs_smm {
-            args.push("q35,smm=on".to_string());
+            "q35,smm=on".to_string()
         } else {
-            args.push("q35".to_string());
+            "q35".to_string()
+        };
+        if effective_accel == QemuAccel::Whpx {
+            // Disable HPET under WHPX to prevent Linux/Ubuntu boot timer deadlocks.
+            machine.push_str(",hpet=off");
         }
+        args.push(machine);
     } else {
         args.push("virt".to_string());
     }
@@ -1205,6 +1215,8 @@ pub fn build_qemu_args_with_sockets(
                 args.push(format!(
                     "host,hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time,hv_vpindex,hv_synic,hv_stimer{kvm_phys_bits}"
                 ));
+            } else if effective_accel == QemuAccel::Whpx {
+                args.push("max,vmx=off,hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time".to_string());
             } else {
                 args.push("max,hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time".to_string());
             }
@@ -1218,6 +1230,8 @@ pub fn build_qemu_args_with_sockets(
                 args.push(format!("host{kvm_phys_bits}"));
             } else if effective_accel == QemuAccel::Hvf {
                 args.push("host".to_string());
+            } else if effective_accel == QemuAccel::Whpx {
+                args.push("qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt,+cx16".to_string());
             } else {
                 args.push("max".to_string());
             }
@@ -2486,7 +2500,7 @@ mod tests {
         );
 
         let args = build_qemu_args(&cfg);
-        assert!(args.windows(2).any(|w| w == ["-accel", "tcg"]));
+        assert!(args.windows(2).any(|w| w == ["-accel", "tcg,thread=multi"]));
         assert!(args.windows(2).any(|w| w == ["-machine", "pc"]));
         assert!(args.windows(2).any(|w| w == ["-m", "1024M"]));
         assert!(args
@@ -3030,6 +3044,24 @@ mod tests {
                 .join("System32")
                 .join("WinHvPlatform.dll")
         );
+    }
+
+    #[test]
+    fn whpx_linux_uses_hpet_off_safe_cpu_and_mttcg_fallback() {
+        let mut cfg = QemuConfig::default();
+        cfg.arch = "x86_64".to_string();
+        cfg.accel = QemuAccel::Whpx;
+        cfg.guest_os = GuestOs::Linux;
+        cfg.cpus = 2;
+        let args = build_qemu_args(&cfg);
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-accel", "whpx,kernel-irqchip=off"]));
+        assert!(args.windows(2).any(|w| w == ["-accel", "tcg,thread=multi"]));
+        assert!(args.windows(2).any(|w| w == ["-machine", "q35,hpet=off"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-cpu", "qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt,+cx16"]));
     }
 
     #[cfg(unix)]

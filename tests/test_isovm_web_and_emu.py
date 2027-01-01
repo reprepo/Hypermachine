@@ -459,6 +459,25 @@ class TestQemuAndWebSockets(unittest.TestCase):
         )
         self.assertEqual(ide_args[ide_args.index("-machine") + 1], "pc")
 
+        # 4. WHPX Linux (Ubuntu on Windows): hpet=off + safe x86-64-v2 CPU + MTTCG fallback
+        whpx_linux = isovm.QemuX86Manager._compose_qemu_args(
+            **{**base_kwargs, "effective_accel": "whpx", "is_windows": False, "cpus": 2}
+        )
+        self.assertEqual(whpx_linux[whpx_linux.index("-machine") + 1], "q35,hpet=off")
+        self.assertEqual(
+            whpx_linux[whpx_linux.index("-cpu") + 1],
+            "qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt,+cx16",
+        )
+        self.assertIn("whpx,kernel-irqchip=off", whpx_linux)
+        self.assertIn("tcg,thread=multi", whpx_linux)
+
+        # 5. WHPX Windows + Secure Boot: smm=on,hpet=off + vmx=off
+        whpx_win = isovm.QemuX86Manager._compose_qemu_args(
+            **{**base_kwargs, "effective_accel": "whpx", "is_windows": True, "use_secboot": True, "cpus": 4}
+        )
+        self.assertEqual(whpx_win[whpx_win.index("-machine") + 1], "q35,smm=on,hpet=off")
+        self.assertIn("vmx=off", whpx_win[whpx_win.index("-cpu") + 1])
+
     def test_send_hmp_waits_past_0_4s_and_strips_ansi(self) -> None:
         # Mock QEMU HMP server: slow greeting + 0.65s processing delay + ANSI prompt
         srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -494,6 +513,124 @@ class TestQemuAndWebSockets(unittest.TestCase):
         finally:
             t.join(timeout=2.0)
             srv_sock.close()
+
+    def test_hmp_readline_redraw_cleaning_and_whpx_snapshot_fallback(self) -> None:
+        # 1. Exact QEMU readline VT100 redraw echo (ESC[K + repeated ESC[D per typed char)
+        cmd = "savevm snap_latest"
+        redraw_chunks = []
+        for idx in range(1, len(cmd) + 1):
+            prefix = cmd[:idx]
+            redraw_chunks.append(prefix + "\x1b[K" + ("\x1b[D" * idx if idx < len(cmd) else ""))
+        raw_resp = (
+            "".join(redraw_chunks)
+            + "\r\nError: State blocked due to missing dirty memory tracking support,"
+            + "And some system register/state save-restore\r\n(qemu) "
+        )
+        cleaned = isovm._clean_hmp_output(raw_resp, cmd)
+        self.assertEqual(
+            cleaned,
+            "Error: State blocked due to missing dirty memory tracking support,"
+            "And some system register/state save-restore",
+        )
+        self.assertNotIn("ssasav", cleaned)
+
+        # 2. WHPX save_snapshot falls back to internal QCOW2 disk-only snapshot
+        with tempfile.TemporaryDirectory() as td:
+            mgr = isovm.QemuX86Manager(Path(td))
+            mgr.accel_used = "whpx"
+            mgr.disk_fmt_used = "qcow2"
+            sent_cmds = []
+
+            def _fake_hmp(c: str, timeout: float = 4.0):
+                sent_cmds.append(c)
+                if c == "savevm snap_latest":
+                    return True, cleaned
+                if c == "snapshot_delete_blkdev_internal disk0 snap_latest":
+                    return True, "Error: Snapshot with name 'snap_latest' does not exist"
+                if c == "snapshot_blkdev_internal disk0 snap_latest":
+                    return True, ""
+                return True, ""
+
+            with mock.patch.object(mgr, "is_running", return_value=True), \
+                 mock.patch.object(mgr, "send_hmp", side_effect=_fake_hmp):
+                res = mgr.save_snapshot("snap_latest")
+
+            self.assertTrue(res["ok"], f"Expected disk-only fallback to succeed: {res}")
+            self.assertEqual(res["mode"], "disk")
+            self.assertIn("WHPX", str(res.get("notice") or ""))
+            self.assertEqual(
+                sent_cmds,
+                [
+                    "savevm snap_latest",
+                    "snapshot_delete_blkdev_internal disk0 snap_latest",
+                    "snapshot_blkdev_internal disk0 snap_latest",
+                ],
+            )
+
+            # 3. WHPX raw disk cannot take QCOW2 snapshot -> clean error without garbled echo
+            mgr.disk_fmt_used = "raw"
+            with mock.patch.object(mgr, "is_running", return_value=True), \
+                 mock.patch.object(mgr, "send_hmp", return_value=(True, cleaned)):
+                res_raw = mgr.save_snapshot("snap_latest")
+            self.assertFalse(res_raw["ok"])
+            self.assertIn("WHPX", str(res_raw.get("error") or ""))
+            self.assertNotIn("ssasav", str(res_raw.get("error") or ""))
+
+            # 4. WHPX load_snapshot verifies snapshot exists before stopping VM
+            mgr.disk_fmt_used = "qcow2"
+            disk_path = Path(td) / "disk.qcow2"
+            disk_path.write_bytes(b"QFI\xfb" + b"\x00" * 64)
+            mgr.active_profile = {"id": "ubuntu", "disk_path": str(disk_path), "net_enabled": True}
+            mgr._qemu_img_path = Path("/usr/bin/qemu-img")
+
+            with mock.patch.object(mgr, "is_running", return_value=True), \
+                 mock.patch.object(mgr, "send_hmp", return_value=(True, "List of snapshots present on all disks:\nNone")), \
+                 mock.patch.object(mgr, "stop") as mock_stop:
+                res_missing = mgr.load_snapshot("snap_latest")
+            self.assertFalse(res_missing["ok"])
+            mock_stop.assert_not_called()
+
+            # 5. WHPX load_snapshot with partial disk0 snapshot stops, reverts via qemu-img, and restarts
+            info_partial = (
+                "List of snapshots present on all disks:\nNone\n\n"
+                "List of partial (non-loadable) snapshots on 'disk0':\n"
+                "ID      TAG               VM_SIZE                DATE        VM_CLOCK     ICOUNT\n"
+                "1       snap_latest           0 B 2027-01-01 20:37:52  0000:00:00.000         --"
+            )
+            fake_completed = mock.Mock(returncode=0, stdout="", stderr="")
+            with mock.patch.object(mgr, "is_running", return_value=True), \
+                 mock.patch.object(mgr, "send_hmp", return_value=(True, info_partial)), \
+                 mock.patch.object(mgr, "stop") as mock_stop, \
+                 mock.patch.object(mgr, "start", return_value={"running": True, "accel": "whpx"}) as mock_start, \
+                 mock.patch("subprocess.run", return_value=fake_completed) as mock_run:
+                res_load = mgr.load_snapshot("snap_latest")
+            self.assertTrue(res_load["ok"], f"Expected disk-only restore to succeed: {res_load}")
+            self.assertEqual(res_load["mode"], "disk")
+            self.assertTrue(res_load["restarted"])
+            mock_stop.assert_called_once()
+            mock_run.assert_called_once()
+            self.assertEqual(mock_run.call_args[0][0][1:4], ["snapshot", "-a", "snap_latest"])
+            mock_start.assert_called_once()
+
+            # 6. Non-WHPX loadvm encountering disk-only snapshot also restores offline
+            mgr.accel_used = "tcg"
+            def _fake_tcg_load(c: str, timeout: float = 4.0):
+                if c == "loadvm snap_latest":
+                    return True, "Error: This is a disk-only snapshot. Revert to it  offline using qemu-img"
+                if c == "info snapshots":
+                    return True, info_partial
+                return True, ""
+
+            with mock.patch.object(mgr, "is_running", return_value=True), \
+                 mock.patch.object(mgr, "send_hmp", side_effect=_fake_tcg_load), \
+                 mock.patch.object(mgr, "stop") as mock_stop2, \
+                 mock.patch.object(mgr, "start", return_value={"running": True, "accel": "tcg"}) as mock_start2, \
+                 mock.patch("subprocess.run", return_value=fake_completed):
+                res_tcg_disk = mgr.load_snapshot("snap_latest")
+            self.assertTrue(res_tcg_disk["ok"])
+            self.assertEqual(res_tcg_disk["mode"], "disk")
+            mock_stop2.assert_called_once()
+            mock_start2.assert_called_once()
 
     def test_ws_frame_cap_and_pipelined_upgrade_and_head(self) -> None:
         # 1. WS frame cap rejects oversized 64-bit length frame
@@ -819,6 +956,8 @@ class TestEmulatorsAndSetup(unittest.TestCase):
         self.assertIn("dom.fsBtnSnapSave.disabled = dom.btnSnapSave.disabled;", html)
         self.assertIn("/api/disk/reset", html)
         self.assertIn("sendMouse(pt.x, pt.y, null, null, 'move')", html)
+        self.assertIn('id="x86-accel"', html)
+        self.assertIn("this.needsFullUpdate = true;", html)
         self.assertNotIn("'.rap'", html)
         # Ensure zero unnormalized activeSession.mode === 'native' checks remain
         self.assertIsNone(re.search(r"activeSession\.mode\s*[!=]==\s*'native'", html))

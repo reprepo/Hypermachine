@@ -1805,9 +1805,18 @@
             <div class="hw-field">
               <label for="x86-vga-model">Näytönohjain (VGA)</label>
               <select id="x86-vga-model" class="ctrl-select">
+                <option value="std">Standard VGA (suositeltu / vakain)</option>
                 <option value="virtio">VirtIO-VGA (dynaaminen resoluutio)</option>
-                <option value="std">Standard VGA (Windows-yhteensopiva)</option>
                 <option value="qxl">QXL VGA</option>
+              </select>
+            </div>
+            <div class="hw-field">
+              <label for="x86-accel">CPU-kiihdytys</label>
+              <select id="x86-accel" class="ctrl-select">
+                <option value="auto">Auto (KVM / WHPX / HVF → TCG)</option>
+                <option value="whpx">WHPX (Windows Hypervisor)</option>
+                <option value="kvm">KVM (Linux)</option>
+                <option value="tcg">TCG (yhteensopivuus / hitaampi)</option>
               </select>
             </div>
           </div>
@@ -1836,7 +1845,7 @@
             </select>
             <button id="btn-x86-reset-disk" class="btn btn-danger btn-sm" type="button">Nollaa profiilin levy</button>
           </div>
-          <div class="drawer-note" style="font-size:11px;">QCOW2-levy kasvaa dynaamisesti käytön mukaan ja tukee live-snapshoteja (F5 / F6).</div>
+          <div class="drawer-note" style="font-size:11px;">QCOW2-levy kasvaa dynaamisesti käytön mukaan ja tukee snapshoteja (F5 / F6). Huom: Windowsin WHPX tukee vain levy-snapshoteja (ilman RAM-tilaa); täysi RAM+levy live-snapshot toimii KVM- ja TCG-kiihdytyksellä.</div>
         </div>
       </div>
 
@@ -2282,6 +2291,7 @@
     x86NicModel: $('x86-nic-model'),
     x86AudioMode: $('x86-audio-mode'),
     x86VgaModel: $('x86-vga-model'),
+    x86Accel: $('x86-accel'),
     x86NetChk: $('x86-net-chk'),
     x86TpmChk: $('x86-tpm-chk'),
     x86DiskStatus: $('x86-disk-status'),
@@ -2624,6 +2634,7 @@
     disk_bytes: 0,
     last_error: ''
   };
+  let x86SnapshotRestoring = false;
   let scannedMedia = [];
   let sharedState = {
     files: [],
@@ -3586,6 +3597,7 @@
       this.qemuAudioOp = 0;
       this.qemuAudioLen = 0;
       this.audioRequested = false;
+      this.needsFullUpdate = false;
       this.rectImgData = null;
       this.retryTimer = null;
       this.shouldReconnect = false;
@@ -3606,6 +3618,7 @@
       this.supportsExtendedDesktopSize = false;
       this.screens = [];
       this.audioRequested = false;
+      this.needsFullUpdate = false;
 
       const ws = new WebSocket(url);
       ws.binaryType = 'arraybuffer';
@@ -3834,11 +3847,15 @@
 
     _resizeCanvas(w, h) {
       if (w <= 0 || h <= 0) return;
+      const sizeChanged = this.fbW !== w || this.fbH !== h || this.canvas.width !== w || this.canvas.height !== h;
       this.fbW = w;
       this.fbH = h;
       if (this.canvas.width !== w || this.canvas.height !== h) {
         this.canvas.width = w;
         this.canvas.height = h;
+      }
+      if (sizeChanged) {
+        this.needsFullUpdate = true;
       }
       if (this.cb.onResize) this.cb.onResize(w, h);
     }
@@ -4070,7 +4087,9 @@
         this.frameCount++;
         if (this.cb.onFrame) this.cb.onFrame(this.frameCount, this.fbW, this.fbH);
         this.state = 'msg_type';
-        this._requestUpdate(true);
+        const full = this.needsFullUpdate;
+        this.needsFullUpdate = false;
+        this._requestUpdate(!full);
       } else {
         this.state = 'rect_header';
       }
@@ -6265,6 +6284,12 @@
         '<strong>QEMU x86_64 ei löytynyt:</strong> Asenna ilman järjestelmänvalvojaoikeuksia: ' +
         'Linux <code>./scripts/setup-x86.sh --portable</code> (tai <code>--install-apt</code>) · ' +
         'Windows <code>./scripts/setup-x86.ps1</code> (tai <code>scoop install qemu</code>).';
+    } else if ((x86Caps.recommended_accel || 'tcg') === 'tcg') {
+      dom.x86Banner.classList.remove('hidden');
+      dom.x86Banner.innerHTML =
+        '<strong>Huom (TCG-ohjelmistotila):</strong> Laitteistokiihdytys (WHPX/KVM) ei ole päällä, joten Ubuntu Desktop Live -käynnistys ' +
+        'kestää useita minuutteja. Paina VM-näytössä <code>Esc</code> nähdäksesi käynnistyslokin. ' +
+        'Windowsissa saat ~10× nopeuden ottamalla käyttöön <em>Windows Hypervisor Platform</em> -ominaisuuden.';
     } else {
       dom.x86Banner.classList.add('hidden');
     }
@@ -6352,6 +6377,7 @@
     dom.x86NicModel.value = p.nic_model || (activeOsId === 'windows' ? 'e1000e' : 'virtio');
     if (dom.x86AudioMode) dom.x86AudioMode.value = p.audio_mode || 'browser';
     if (dom.x86VgaModel) dom.x86VgaModel.value = p.vga_model || (activeOsId === 'windows' ? 'std' : 'virtio');
+    if (dom.x86Accel) dom.x86Accel.value = p.accel || 'auto';
     dom.x86NetChk.checked = p.net_enabled !== false;
     dom.x86TpmChk.checked = Boolean(p.tpm_enabled);
 
@@ -6379,6 +6405,7 @@
       nic_model: dom.x86NicModel.value,
       audio_mode: dom.x86AudioMode ? dom.x86AudioMode.value : 'browser',
       vga_model: dom.x86VgaModel ? dom.x86VgaModel.value : (activeOsId === 'windows' ? 'std' : 'virtio'),
+      accel: dom.x86Accel ? dom.x86Accel.value : 'auto',
       net_enabled: dom.x86NetChk.checked,
       tpm_enabled: dom.x86TpmChk.checked
     };
@@ -6425,16 +6452,21 @@
           Boolean(prev.running) !== Boolean(next.running) ||
           Boolean(prev.paused) !== Boolean(next.paused) ||
           prev.profile_id !== next.profile_id ||
+          prev.accel !== next.accel ||
           Boolean(prev.net_enabled) !== Boolean(next.net_enabled) ||
           prev.audio_mode !== next.audio_mode ||
           Boolean(prev.vnc_ready) !== Boolean(next.vnc_ready);
+        const fellBackToTcg = Boolean(prev.running) && Boolean(next.running) && prev.accel && prev.accel !== 'tcg' && next.accel === 'tcg';
         x86State = next;
-        if (prev.running && !next.running && isX86Mode()) {
+        if (fellBackToTcg && isX86Mode()) {
+          showToast('Laitteistokiihdytys ei toiminut — QEMU vaihtoi TCG-tilaan (hitaampi käynnistys; paina Esc nähdäksesi lokin).', 'warn', 6500);
+        }
+        if (prev.running && !next.running && isX86Mode() && !x86SnapshotRestoring) {
           vncClient.disconnect(true);
           setStatus('paused', 'Pysäytetty');
           updateUiControls();
           showToast('x86_64 virtuaalikone pysähtyi.', 'warn', 3500);
-        } else if (stateChanged && isX86Mode()) {
+        } else if (stateChanged && isX86Mode() && !x86SnapshotRestoring) {
           if (next.running && next.profile_id === activeOsId) {
             setStatus(next.paused ? 'paused' : 'running', next.paused ? 'Tauolla' : 'Käynnissä');
           } else {
@@ -6881,15 +6913,20 @@
     }
     if (isX86Mode()) {
       if (!x86State.running) return;
-      setProgress('Tallennetaan x86_64 live-snapshotia (QCOW2)...');
+      setProgress('Tallennetaan x86_64 snapshotia (QCOW2)...');
       const res = await apiPostJson('/api/x86/snapshot/save', {});
       setProgress('');
       if (res && res.ok) {
         const timeStr = new Date().toLocaleTimeString('fi-FI', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-        dom.statSnap.textContent = `${timeStr} (QCOW2)`;
-        showToast('x86_64 live-snapshot tallennettu (F5).', 'ok', 3000);
+        if (res.mode === 'disk') {
+          dom.statSnap.textContent = `${timeStr} (Levy / QCOW2)`;
+          showToast(res.notice || 'QCOW2 levy-snapshot tallennettu (F5, ilman RAM-tilaa).', 'warn', 6500);
+        } else {
+          dom.statSnap.textContent = `${timeStr} (QCOW2)`;
+          showToast('x86_64 live-snapshot tallennettu (F5).', 'ok', 3000);
+        }
       } else {
-        showToast('Snapshot epäonnistui: ' + ((res && res.error) || ''), 'err', 5000);
+        showToast('Snapshot epäonnistui: ' + ((res && (res.error || res.output)) || ''), 'err', 6000);
       }
       return;
     }
@@ -6950,13 +6987,29 @@
     }
     if (isX86Mode()) {
       if (!x86State.running) return;
-      setProgress('Palautetaan x86_64 live-snapshotia (QCOW2)...');
-      const res = await apiPostJson('/api/x86/snapshot/load', {});
-      setProgress('');
+      setProgress('Palautetaan x86_64 snapshotia (QCOW2)...');
+      x86SnapshotRestoring = true;
+      let res = null;
+      try {
+        res = await apiPostJson('/api/x86/snapshot/load', {});
+      } finally {
+        x86SnapshotRestoring = false;
+        setProgress('');
+      }
       if (res && res.ok) {
-        showToast('x86_64 live-snapshot palautettu (F6).', 'ok', 3000);
+        if (res.restarted) {
+          if (res.active_x86) x86State = res.active_x86;
+          x86ConsoleOffset = 0;
+          vncClient.disconnect(true);
+          setStatus('running', 'Käynnissä');
+          updateUiControls();
+          vncClient.connect();
+          showToast(res.notice || 'QCOW2 levy-snapshot palautettu ja VM käynnistetty uudelleen (F6).', 'ok', 5000);
+        } else {
+          showToast('x86_64 live-snapshot palautettu (F6).', 'ok', 3000);
+        }
       } else {
-        showToast('Snapshotin palautus epäonnistui: ' + ((res && res.error) || ''), 'err', 5000);
+        showToast('Snapshotin palautus epäonnistui: ' + ((res && (res.error || res.output)) || ''), 'err', 6000);
       }
       return;
     }
@@ -8403,6 +8456,9 @@
   }
   if (dom.x86VgaModel) {
     dom.x86VgaModel.addEventListener('change', () => { saveCurrentX86Profile(true); });
+  }
+  if (dom.x86Accel) {
+    dom.x86Accel.addEventListener('change', () => { saveCurrentX86Profile(true); });
   }
   dom.x86NetChk.addEventListener('change', () => {
     if (isX86Mode()) {
