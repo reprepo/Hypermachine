@@ -48,8 +48,9 @@ echo "[IsoVM] Building crates/isovm-dll -> ${TARGET} (release)..."
 CARGO_TARGET_DIR="${TARGET_DIR}" cargo build --target "${TARGET}" --release -p isovm-dll
 
 DLL_PATH="${TARGET_DIR}/${TARGET}/release/isovm.dll"
-mkdir -p "${REPO_ROOT}/dist"
+mkdir -p "${REPO_ROOT}/dist" "${REPO_ROOT}/portable"
 cp "${DLL_PATH}" "${REPO_ROOT}/dist/isovm.dll"
+cp "${DLL_PATH}" "${REPO_ROOT}/portable/isovm.dll"
 
-echo "[IsoVM] Built Windows DLL: ${REPO_ROOT}/dist/isovm.dll ($(du -h "${REPO_ROOT}/dist/isovm.dll" | cut -f1))"
-echo "[IsoVM] Run on Windows without .exe: powershell -ExecutionPolicy Bypass -File portable\\Run-IsoVM.ps1 --help"
+echo "[IsoVM] Built Windows DLL: ${REPO_ROOT}/dist/isovm.dll & ${REPO_ROOT}/portable/isovm.dll ($(du -h "${REPO_ROOT}/dist/isovm.dll" | cut -f1))"
+echo "[IsoVM] Run on Windows without .exe: powershell -NoProfile -ExecutionPolicy Bypass -File portable\\Run-IsoVM.ps1"
