@@ -1285,6 +1285,18 @@ pub fn build_qemu_args_with_sockets(
     build_qemu_args_full(config, tpm_sock, qmp_sock, None)
 }
 
+/// Returns `true` when `qemu_exe`'s parent directory contains `SDL2.dll` (as shipped by
+/// official Windows QEMU / Scoop / Winget builds), indicating `-display sdl` is available.
+fn dir_has_sdl2_dll(dir: &Path) -> bool {
+    dir.join("SDL2.dll").is_file() || dir.join("sdl2.dll").is_file()
+}
+
+fn prefer_sdl_display_for_qemu_exe(qemu_exe: Option<&Path>) -> bool {
+    qemu_exe
+        .and_then(Path::parent)
+        .is_some_and(dir_has_sdl2_dll)
+}
+
 /// Constructs the QEMU command-line arguments for a given [`QemuConfig`], optionally attaching
 /// a `swtpm` socket, a QMP control socket, and a LUKS secret key file (`-object secret,id=sec0,...`).
 pub fn build_qemu_args_full(
@@ -1292,6 +1304,16 @@ pub fn build_qemu_args_full(
     tpm_sock: Option<&Path>,
     qmp_sock: Option<&Path>,
     disk_secret_file: Option<&Path>,
+) -> Vec<String> {
+    build_qemu_args_with_display(config, tpm_sock, qmp_sock, disk_secret_file, false)
+}
+
+fn build_qemu_args_with_display(
+    config: &QemuConfig,
+    tpm_sock: Option<&Path>,
+    qmp_sock: Option<&Path>,
+    disk_secret_file: Option<&Path>,
+    prefer_sdl_display: bool,
 ) -> Vec<String> {
     let mut args = Vec::new();
     let arch = if config.arch.is_empty() {
@@ -1625,8 +1647,13 @@ pub fn build_qemu_args_full(
             args.push(vnc_addr.clone());
         }
         if is_x86_64 {
-            args.push("-vga".to_string());
-            args.push("std".to_string());
+            if is_windows {
+                args.push("-vga".to_string());
+                args.push("std".to_string());
+            } else {
+                args.push("-device".to_string());
+                args.push("virtio-vga".to_string());
+            }
             args.push("-device".to_string());
             args.push("qemu-xhci".to_string());
             args.push("-device".to_string());
@@ -1637,12 +1664,21 @@ pub fn build_qemu_args_full(
         args.push("-serial".to_string());
         args.push("stdio".to_string());
     } else {
+        if prefer_sdl_display && !config.extra_args.iter().any(|a| a == "-display") {
+            args.push("-display".to_string());
+            args.push("sdl".to_string());
+        }
         if config.fullscreen {
             args.push("-full-screen".to_string());
         }
         if is_x86_64 {
-            args.push("-vga".to_string());
-            args.push("std".to_string());
+            if is_windows {
+                args.push("-vga".to_string());
+                args.push("std".to_string());
+            } else {
+                args.push("-device".to_string());
+                args.push("virtio-vga".to_string());
+            }
             args.push("-device".to_string());
             args.push("qemu-xhci".to_string());
             args.push("-device".to_string());
@@ -2282,11 +2318,14 @@ impl QemuTcgBackend {
             }
         };
 
-        let args = build_qemu_args_full(
+        let prefer_sdl =
+            cfg!(target_os = "windows") && prefer_sdl_display_for_qemu_exe(Some(&exe));
+        let args = build_qemu_args_with_display(
             &effective_config,
             tpm_sock.as_deref(),
             qmp_sock.as_deref(),
             self.disk_secret_file.as_ref().map(|s| s.path()),
+            prefer_sdl,
         );
 
         let mut cmd = Command::new(&exe);
@@ -3608,6 +3647,50 @@ mod tests {
             assert!(is_qcow2_encrypted(&real_luks));
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn linux_x86_uses_virtio_vga_and_sdl_display_when_available() {
+        let mut cfg = QemuConfig::for_windows_profile(WindowsProfile::Legacy);
+        cfg.guest_os = GuestOs::Linux;
+        cfg.firmware_mode = FirmwareMode::Uefi;
+        cfg.disk_bus = DiskBus::Virtio;
+        cfg.nic_model = NicModel::Virtio;
+        cfg.fullscreen = true;
+
+        // Native GUI with SDL available -> -display sdl + -full-screen + -device virtio-vga.
+        let args_sdl = build_qemu_args_with_display(&cfg, None, None, None, true);
+        assert!(args_sdl.windows(2).any(|w| w == ["-display", "sdl"]));
+        assert!(args_sdl.contains(&"-full-screen".to_string()));
+        assert!(args_sdl.windows(2).any(|w| w == ["-device", "virtio-vga"]));
+        assert!(!args_sdl.windows(2).any(|w| w == ["-vga", "std"]));
+
+        // User-supplied -display in extra_args must not be duplicated.
+        let mut cfg_custom = cfg.clone();
+        cfg_custom.extra_args = vec!["-display".to_string(), "gtk".to_string()];
+        let args_custom = build_qemu_args_with_display(&cfg_custom, None, None, None, true);
+        assert_eq!(
+            args_custom.iter().filter(|a| a.as_str() == "-display").count(),
+            1
+        );
+
+        // VNC mode uses virtio-vga for Linux and never emits -display sdl.
+        let mut cfg_vnc = cfg.clone();
+        cfg_vnc.vnc = Some("127.0.0.1:0".to_string());
+        let args_vnc = build_qemu_args_with_display(&cfg_vnc, None, None, None, true);
+        assert!(args_vnc.windows(2).any(|w| w == ["-device", "virtio-vga"]));
+        assert!(!args_vnc.windows(2).any(|w| w == ["-display", "sdl"]));
+
+        // SDL2.dll detection helper works on temp directory.
+        let seq = SECRET_FILE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("isovm-sdl-test-{}-{}", std::process::id(), seq));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_qemu = dir.join("qemu-system-x86_64.exe");
+        std::fs::write(&fake_qemu, b"").unwrap();
+        assert!(!prefer_sdl_display_for_qemu_exe(Some(&fake_qemu)));
+        std::fs::write(dir.join("SDL2.dll"), b"").unwrap();
+        assert!(prefer_sdl_display_for_qemu_exe(Some(&fake_qemu)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
