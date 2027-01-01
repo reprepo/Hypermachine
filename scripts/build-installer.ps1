@@ -247,7 +247,7 @@ try {
         @"
 [vm]
 name = "default"
-ram_mb = 512
+ram_mb = "auto"
 cpu_mode = "jit"
 backend = "rv64"
 

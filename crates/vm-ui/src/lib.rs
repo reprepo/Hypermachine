@@ -1,6 +1,7 @@
 //! Host display and input UI (2D framebuffer window via winit + softbuffer, and headless serial console).
 
 pub mod keymap;
+pub mod screenshot;
 pub mod serial;
 pub mod window;
 
@@ -11,8 +12,11 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use keymap::winit_keycode_to_linux;
+pub use screenshot::{encode_png_0rgb, save_png_0rgb};
 pub use serial::{RawTerminalGuard, SerialEscapeDecoder, SerialEscapeOutput};
-pub use window::{run_window, ToolbarButtonRect, TOOLBAR_HEIGHT};
+pub use window::{
+    run_window, ToolbarAction, ToolbarButtonRect, ViewportRect, TOOLBAR_HEIGHT,
+};
 
 /// Errors returned by the host UI subsystem.
 #[derive(Debug, Error)]
@@ -147,12 +151,60 @@ impl Default for UiStatus {
     }
 }
 
+/// Guest framebuffer scaling mode inside the host display viewport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ScaleMode {
+    /// Preserve aspect ratio centered with black letterboxing.
+    #[default]
+    Fit,
+    /// Stretch framebuffer to fill the entire viewport.
+    Fill,
+    /// Render 1:1 native guest pixels centered (falls back to Fit if window is smaller).
+    Native,
+}
+
+impl ScaleMode {
+    /// Cycles to the next scaling mode (`Fit -> Fill -> Native -> Fit`).
+    pub fn next(self) -> Self {
+        match self {
+            Self::Fit => Self::Fill,
+            Self::Fill => Self::Native,
+            Self::Native => Self::Fit,
+        }
+    }
+
+    /// Short human-readable label for toolbar and HUD display.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fit => "Fit",
+            Self::Fill => "Fill",
+            Self::Native => "1:1",
+        }
+    }
+
+    /// Parses a scaling mode string (`"fit"`, `"fill"`, `"native"`, `"1:1"`).
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "fit" | "aspect" | "contain" => Some(Self::Fit),
+            "fill" | "stretch" => Some(Self::Fill),
+            "native" | "1:1" | "pixel" => Some(Self::Native),
+            _ => None,
+        }
+    }
+}
+
 /// Configuration for the host 2D display window.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowConfig {
     pub title: String,
     pub width: u32,
     pub height: u32,
+    #[serde(default)]
+    pub fullscreen: bool,
+    #[serde(default)]
+    pub scale_mode: ScaleMode,
+    #[serde(default)]
+    pub show_hud: bool,
 }
 
 impl Default for WindowConfig {
@@ -161,6 +213,9 @@ impl Default for WindowConfig {
             title: "IsoVM".to_string(),
             width: 1024,
             height: 768,
+            fullscreen: false,
+            scale_mode: ScaleMode::Fit,
+            show_hud: false,
         }
     }
 }

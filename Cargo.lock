@@ -847,6 +847,7 @@ name = "isovm-cli"
 version = "0.3.1"
 dependencies = [
  "clap",
+ "libc",
  "serde",
  "thiserror 2.0.28",
  "toml",

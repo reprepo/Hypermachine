@@ -414,13 +414,24 @@ echo Nykyinen RAM-asetus tiedostossa "!VM_TOML!":
 findstr /i /r "^ram_mb" "!VM_TOML!" 2>nul
 echo.
 set "NEW_RAM="
-set /p "NEW_RAM=Uusi RAM-muisti MiB ^(esim. 256, 512, 1024, 2048; tyhja peruuttaa^): "
+set /p "NEW_RAM=Uusi RAM-muisti MiB tai auto ^(puolet koneen muistista; esim. auto, 1024, 4096; tyhja peruuttaa^): "
 if "!NEW_RAM!"=="" goto :settings_menu
+
+if /i "!NEW_RAM!"=="auto" (
+    powershell -NoProfile -Command "$p=$env:VM_TOML; $nl=[Environment]::NewLine; $c=[System.IO.File]::ReadAllText($p); if ($c -match '(?m)^ram_mb\s*=') { $c=$c -replace '(?m)^ram_mb\s*=\s*[^\r\n]+', 'ram_mb = \"auto\"' } else { $c=$c + $nl + 'ram_mb = \"auto\"' + $nl }; [System.IO.File]::WriteAllText($p, $c, (New-Object System.Text.UTF8Encoding($false)))"
+    if errorlevel 1 (
+        echo [IsoVM] Virhe: vm.toml -tiedoston paivitys epaonnistui.
+    ) else (
+        echo [IsoVM] Paivitetty / Updated: ram_mb = "auto" ^(puolet koneen muistista^)
+    )
+    pause
+    goto :settings_menu
+)
 
 set /a "RAM_NUM=0"
 set /a "RAM_NUM=!NEW_RAM!" 2>nul
 if not "!RAM_NUM!"=="!NEW_RAM!" (
-    echo [IsoVM] Virheellinen numero: "!NEW_RAM!". Anna kokonaisluku valilta 64 - 32768.
+    echo [IsoVM] Virheellinen numero: "!NEW_RAM!". Anna auto tai kokonaisluku valilta 64 - 32768.
     pause
     goto :settings_menu
 )
@@ -435,7 +446,7 @@ if !RAM_NUM! GTR 32768 (
     goto :settings_menu
 )
 
-powershell -NoProfile -Command "$p=$env:VM_TOML; $r=$env:NEW_RAM; $nl=[Environment]::NewLine; $c=[System.IO.File]::ReadAllText($p); if ($c -match '(?m)^ram_mb\s*=') { $c=$c -replace '(?m)^ram_mb\s*=\s*\d+', ('ram_mb = ' + $r) } else { $c=$c + $nl + 'ram_mb = ' + $r + $nl }; [System.IO.File]::WriteAllText($p, $c, (New-Object System.Text.UTF8Encoding($false)))"
+powershell -NoProfile -Command "$p=$env:VM_TOML; $r=$env:NEW_RAM; $nl=[Environment]::NewLine; $c=[System.IO.File]::ReadAllText($p); if ($c -match '(?m)^ram_mb\s*=') { $c=$c -replace '(?m)^ram_mb\s*=\s*[^\r\n]+', ('ram_mb = ' + $r) } else { $c=$c + $nl + 'ram_mb = ' + $r + $nl }; [System.IO.File]::WriteAllText($p, $c, (New-Object System.Text.UTF8Encoding($false)))"
 if errorlevel 1 (
     echo [IsoVM] Virhe: vm.toml -tiedoston paivitys epaonnistui.
 ) else (

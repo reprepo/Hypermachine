@@ -4,25 +4,30 @@
 //! and blits the guest `virtio-gpu` framebuffer below it with 1:1 or nearest-neighbor scaling.
 
 use std::num::NonZeroU32;
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use softbuffer::{Context, Surface};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton as WinitMouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::{Window, WindowId};
+use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
+use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::keymap::winit_keycode_to_linux;
+use crate::screenshot::save_png_0rgb;
 use crate::{
-    ControlAction, Framebuffer, InputEvent, MouseButton, UiError, UiHostHandle, UiStatus,
-    WindowConfig,
+    ControlAction, Framebuffer, InputEvent, MouseButton, ScaleMode, UiError, UiHostHandle,
+    UiStatus, WindowConfig,
 };
 
 /// Height of the top control toolbar in pixels.
 pub const TOOLBAR_HEIGHT: u32 = 28;
+
+/// Top-edge hover trigger zone height (in pixels) that reveals the HUD toolbar in fullscreen.
+const FULLSCREEN_HUD_TRIGGER_PX: f64 = 6.0;
 
 // Toolbar & waiting-screen palette (0x00RRGGBB).
 const COLOR_TOOLBAR_BG: u32 = 0x001E_222A;
@@ -33,16 +38,35 @@ const COLOR_BTN_BORDER: u32 = 0x004C_566A;
 const COLOR_BTN_NET_ON_BG: u32 = 0x0023_4D35;
 const COLOR_BTN_NET_ON_HOVER: u32 = 0x002E_6445;
 const COLOR_BTN_NET_ON_BORDER: u32 = 0x0043_9B67;
+const COLOR_BTN_ACTIVE_BG: u32 = 0x001F_3D5A;
+const COLOR_BTN_ACTIVE_HOVER: u32 = 0x0029_5278;
+const COLOR_BTN_ACTIVE_BORDER: u32 = 0x004F_98CA;
+const COLOR_BTN_WARN_BG: u32 = 0x0052_361C;
+const COLOR_BTN_WARN_HOVER: u32 = 0x006B_4724;
+const COLOR_BTN_WARN_BORDER: u32 = 0x00D0_8770;
 const COLOR_TEXT_PRIMARY: u32 = 0x00EC_EFF4;
 const COLOR_TEXT_MUTED: u32 = 0x00A7_B1C2;
 const COLOR_TEXT_ACCENT: u32 = 0x0088_C0D0;
 const COLOR_WAIT_BG: u32 = 0x0012_151C;
 const COLOR_WAIT_CARD_BG: u32 = 0x001B_202B;
 const COLOR_WAIT_CARD_BORDER: u32 = 0x0034_3D4F;
+const COLOR_HUD_BG: u32 = 0x0010_1622;
+const COLOR_HUD_BORDER: u32 = 0x0038_4E6C;
 
 const FONT_GLYPH_W: u32 = 5;
 const FONT_GLYPH_H: u32 = 7;
 const FONT_CHAR_STEP: u32 = 6; // 5px glyph + 1px spacing
+
+/// Action triggered by clicking a top-bar button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ToolbarAction {
+    Vm(ControlAction),
+    CycleScaleMode,
+    ToggleCapture,
+    Screenshot,
+    ToggleHud,
+    ToggleFullscreen,
+}
 
 /// Rectangle and action for a clickable toolbar button.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,7 +75,7 @@ pub struct ToolbarButtonRect {
     pub y: u32,
     pub width: u32,
     pub height: u32,
-    pub action: ControlAction,
+    pub action: ToolbarAction,
 }
 
 impl ToolbarButtonRect {
@@ -64,27 +88,86 @@ impl ToolbarButtonRect {
     }
 }
 
-/// Computes the 4 toolbar button rectangles and labels for the current network state.
-pub fn compute_toolbar_layout(net_enabled: bool) -> [(ToolbarButtonRect, &'static str); 4] {
-    let labels_and_actions: [(&'static str, ControlAction); 4] = [
-        ("F5 Snapshot", ControlAction::SaveSnapshot),
-        ("F6 Restore", ControlAction::LoadSnapshot),
+/// Destination rectangle of the guest framebuffer within the host window canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewportRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Presentation options passed to [`render_canvas_ex`] and toolbar layout helpers.
+#[derive(Debug, Clone)]
+pub struct CanvasRenderOptions {
+    pub is_fullscreen: bool,
+    pub show_toolbar: bool,
+    pub scale_mode: ScaleMode,
+    pub input_captured: bool,
+    pub show_hud: bool,
+    pub fps: f64,
+    pub toast_message: Option<String>,
+}
+
+impl Default for CanvasRenderOptions {
+    fn default() -> Self {
+        Self {
+            is_fullscreen: false,
+            show_toolbar: true,
+            scale_mode: ScaleMode::Fit,
+            input_captured: false,
+            show_hud: false,
+            fps: 0.0,
+            toast_message: None,
+        }
+    }
+}
+
+/// Computes the toolbar button rectangles and labels for the current UI state.
+pub fn compute_toolbar_layout_ex(
+    net_enabled: bool,
+    scale_mode: ScaleMode,
+    input_captured: bool,
+    show_hud: bool,
+    is_fullscreen: bool,
+) -> [(ToolbarButtonRect, &'static str); 9] {
+    let labels_and_actions: [(&'static str, ToolbarAction); 9] = [
+        ("F5 Snap", ToolbarAction::Vm(ControlAction::SaveSnapshot)),
+        ("F6 Load", ToolbarAction::Vm(ControlAction::LoadSnapshot)),
         (
             if net_enabled {
-                "F7 Net: ON"
+                "F7 Net:ON"
             } else {
-                "F7 Net: OFF"
+                "F7 Net:OFF"
             },
-            ControlAction::ToggleNetwork,
+            ToolbarAction::Vm(ControlAction::ToggleNetwork),
         ),
-        ("F8 Reset", ControlAction::Reset),
+        ("F8 Reset", ToolbarAction::Vm(ControlAction::Reset)),
+        (scale_mode.label(), ToolbarAction::CycleScaleMode),
+        (
+            if input_captured { "Grab:ON" } else { "Grab" },
+            ToolbarAction::ToggleCapture,
+        ),
+        ("F12 PNG", ToolbarAction::Screenshot),
+        (
+            if show_hud { "HUD:ON" } else { "HUD" },
+            ToolbarAction::ToggleHud,
+        ),
+        (
+            if is_fullscreen {
+                "F11 Exit"
+            } else {
+                "F11 Full"
+            },
+            ToolbarAction::ToggleFullscreen,
+        ),
     ];
 
     let mut x: u32 = 6;
     let y: u32 = 4;
     let height: u32 = 20;
-    let pad_x: u32 = 6;
-    let gap: u32 = 6;
+    let pad_x: u32 = 5;
+    let gap: u32 = 4;
 
     let mut result = [
         (
@@ -93,11 +176,11 @@ pub fn compute_toolbar_layout(net_enabled: bool) -> [(ToolbarButtonRect, &'stati
                 y,
                 width: 0,
                 height,
-                action: ControlAction::SaveSnapshot,
+                action: ToolbarAction::ToggleFullscreen,
             },
             "",
         );
-        4
+        9
     ];
 
     for (idx, &(label, action)) in labels_and_actions.iter().enumerate() {
@@ -119,12 +202,31 @@ pub fn compute_toolbar_layout(net_enabled: bool) -> [(ToolbarButtonRect, &'stati
     result
 }
 
+/// Computes the toolbar button rectangles using default windowed display options.
+pub fn compute_toolbar_layout(net_enabled: bool) -> [(ToolbarButtonRect, &'static str); 9] {
+    compute_toolbar_layout_ex(net_enabled, ScaleMode::Fit, false, false, false)
+}
+
 /// Hit-tests pixel `(x, y)` against the top control toolbar.
-pub fn hit_test_toolbar(x: u32, y: u32, net_enabled: bool) -> Option<ControlAction> {
+pub fn hit_test_toolbar_ex(
+    x: u32,
+    y: u32,
+    net_enabled: bool,
+    scale_mode: ScaleMode,
+    input_captured: bool,
+    show_hud: bool,
+    is_fullscreen: bool,
+) -> Option<ToolbarAction> {
     if y >= TOOLBAR_HEIGHT {
         return None;
     }
-    let layout = compute_toolbar_layout(net_enabled);
+    let layout = compute_toolbar_layout_ex(
+        net_enabled,
+        scale_mode,
+        input_captured,
+        show_hud,
+        is_fullscreen,
+    );
     for (rect, _) in layout {
         if rect.contains(x, y) {
             return Some(rect.action);
@@ -133,10 +235,112 @@ pub fn hit_test_toolbar(x: u32, y: u32, net_enabled: bool) -> Option<ControlActi
     None
 }
 
-/// Maps host window physical cursor coordinates to guest framebuffer absolute coordinates.
+/// Hit-tests pixel `(x, y)` against the top control toolbar using default windowed options.
+pub fn hit_test_toolbar(x: u32, y: u32, net_enabled: bool) -> Option<ToolbarAction> {
+    hit_test_toolbar_ex(x, y, net_enabled, ScaleMode::Fit, false, false, false)
+}
+
+/// Computes the destination rectangle for the guest framebuffer within the host canvas.
 ///
-/// Returns `Some((guest_x, guest_y, max_x, max_y))` when the cursor is within the guest
-/// viewport below the toolbar, or `None` when over the toolbar or when the viewport is empty.
+/// `top_inset` is `TOOLBAR_HEIGHT` in windowed mode and `0` in pure fullscreen mode.
+pub fn compute_viewport_rect(
+    win_width: u32,
+    win_height: u32,
+    top_inset: u32,
+    fb_width: u32,
+    fb_height: u32,
+    scale_mode: ScaleMode,
+) -> Option<ViewportRect> {
+    let avail_w = win_width;
+    let avail_h = win_height.saturating_sub(top_inset);
+    if avail_w == 0 || avail_h == 0 || fb_width == 0 || fb_height == 0 {
+        return None;
+    }
+
+    match scale_mode {
+        ScaleMode::Fill => Some(ViewportRect {
+            x: 0,
+            y: top_inset,
+            width: avail_w,
+            height: avail_h,
+        }),
+        ScaleMode::Native if fb_width <= avail_w && fb_height <= avail_h => Some(ViewportRect {
+            x: (avail_w - fb_width) / 2,
+            y: top_inset + (avail_h - fb_height) / 2,
+            width: fb_width,
+            height: fb_height,
+        }),
+        ScaleMode::Fit | ScaleMode::Native => {
+            // Preserve aspect ratio: compare avail_w / fb_w vs avail_h / fb_h using u64 cross-multiplication.
+            let lhs = (avail_w as u64) * (fb_height as u64);
+            let rhs = (avail_h as u64) * (fb_width as u64);
+            let (dst_w, dst_h) = if lhs <= rhs {
+                let w = avail_w;
+                let h = ((avail_w as u64 * fb_height as u64) / fb_width as u64).max(1) as u32;
+                (w, h.min(avail_h))
+            } else {
+                let h = avail_h;
+                let w = ((avail_h as u64 * fb_width as u64) / fb_height as u64).max(1) as u32;
+                (w.min(avail_w), h)
+            };
+            Some(ViewportRect {
+                x: (avail_w - dst_w) / 2,
+                y: top_inset + (avail_h - dst_h) / 2,
+                width: dst_w,
+                height: dst_h,
+            })
+        }
+    }
+}
+
+/// Maps host window physical cursor coordinates to guest framebuffer absolute coordinates,
+/// accounting for fullscreen mode, toolbar visibility, and active [`ScaleMode`].
+pub fn map_cursor_to_guest_ex(
+    cursor_x: f64,
+    cursor_y: f64,
+    win_width: u32,
+    win_height: u32,
+    fb_width: u32,
+    fb_height: u32,
+    is_fullscreen: bool,
+    toolbar_visible: bool,
+    scale_mode: ScaleMode,
+) -> Option<(u32, u32, u32, u32)> {
+    if toolbar_visible && cursor_y < TOOLBAR_HEIGHT as f64 {
+        return None;
+    }
+    let top_inset = if is_fullscreen { 0 } else { TOOLBAR_HEIGHT };
+    let vp = compute_viewport_rect(
+        win_width, win_height, top_inset, fb_width, fb_height, scale_mode,
+    )?;
+
+    let rel_x = (cursor_x - vp.x as f64).clamp(0.0, (vp.width - 1) as f64);
+    let rel_y = (cursor_y - vp.y as f64).clamp(0.0, (vp.height - 1) as f64);
+
+    let max_x = fb_width.saturating_sub(1).max(1);
+    let max_y = fb_height.saturating_sub(1).max(1);
+
+    let gx = if vp.width == fb_width {
+        (rel_x as u32).min(max_x)
+    } else {
+        ((rel_x / vp.width as f64) * fb_width as f64)
+            .floor()
+            .clamp(0.0, max_x as f64) as u32
+    };
+
+    let gy = if vp.height == fb_height {
+        (rel_y as u32).min(max_y)
+    } else {
+        ((rel_y / vp.height as f64) * fb_height as f64)
+            .floor()
+            .clamp(0.0, max_y as f64) as u32
+    };
+
+    Some((gx, gy, max_x, max_y))
+}
+
+/// Maps host window physical cursor coordinates to guest framebuffer absolute coordinates
+/// using windowed `ScaleMode::Fill` layout.
 pub fn map_cursor_to_guest(
     cursor_x: f64,
     cursor_y: f64,
@@ -145,82 +349,96 @@ pub fn map_cursor_to_guest(
     fb_width: u32,
     fb_height: u32,
 ) -> Option<(u32, u32, u32, u32)> {
-    let view_h = win_height.saturating_sub(TOOLBAR_HEIGHT);
-    if win_width == 0 || view_h == 0 || fb_width == 0 || fb_height == 0 {
-        return None;
-    }
-    if cursor_y < TOOLBAR_HEIGHT as f64 {
-        return None;
-    }
-
-    let rel_x = cursor_x.clamp(0.0, (win_width - 1) as f64);
-    let rel_y = (cursor_y - TOOLBAR_HEIGHT as f64).clamp(0.0, (view_h - 1) as f64);
-
-    let max_x = fb_width.saturating_sub(1).max(1);
-    let max_y = fb_height.saturating_sub(1).max(1);
-
-    let gx = if win_width == fb_width {
-        (rel_x as u32).min(max_x)
-    } else {
-        ((rel_x / win_width as f64) * fb_width as f64)
-            .floor()
-            .clamp(0.0, max_x as f64) as u32
-    };
-
-    let gy = if view_h == fb_height {
-        (rel_y as u32).min(max_y)
-    } else {
-        ((rel_y / view_h as f64) * fb_height as f64)
-            .floor()
-            .clamp(0.0, max_y as f64) as u32
-    };
-
-    Some((gx, gy, max_x, max_y))
+    map_cursor_to_guest_ex(
+        cursor_x,
+        cursor_y,
+        win_width,
+        win_height,
+        fb_width,
+        fb_height,
+        false,
+        true,
+        ScaleMode::Fill,
+    )
 }
 
-/// Renders the entire window canvas (`width x height` `0x00RRGGBB` pixels):
-/// top 28px toolbar + guest framebuffer (or waiting screen if no framebuffer yet).
-pub fn render_canvas(
+/// Renders the entire window canvas (`width x height` `0x00RRGGBB` pixels) with full presentation options.
+pub fn render_canvas_ex(
     canvas: &mut [u32],
     width: u32,
     height: u32,
     framebuffer: Option<&Framebuffer>,
     status: &UiStatus,
-    hovered_action: Option<ControlAction>,
+    hovered_action: Option<ToolbarAction>,
+    opts: &CanvasRenderOptions,
 ) {
     let expected = (width as usize).saturating_mul(height as usize);
     if width == 0 || height == 0 || canvas.len() < expected {
         return;
     }
 
-    render_toolbar(canvas, width, height, status, hovered_action);
+    let top_inset = if opts.is_fullscreen { 0 } else { TOOLBAR_HEIGHT };
+    let view_h = height.saturating_sub(top_inset);
 
-    let view_h = height.saturating_sub(TOOLBAR_HEIGHT);
-    if view_h == 0 {
-        return;
+    if view_h > 0 {
+        match framebuffer {
+            Some(fb)
+                if fb.width > 0
+                    && fb.height > 0
+                    && fb.pixels.len()
+                        >= (fb.width as usize).saturating_mul(fb.height as usize) =>
+            {
+                blit_guest_framebuffer_ex(canvas, width, height, top_inset, fb, opts.scale_mode);
+            }
+            _ => {
+                render_waiting_screen_ex(canvas, width, height, top_inset, status);
+            }
+        }
     }
 
-    match framebuffer {
-        Some(fb)
-            if fb.width > 0
-                && fb.height > 0
-                && fb.pixels.len() >= (fb.width as usize).saturating_mul(fb.height as usize) =>
-        {
-            blit_guest_framebuffer(canvas, width, height, fb);
-        }
-        _ => {
-            render_waiting_screen(canvas, width, height, status);
-        }
+    // Optional corner Performance HUD overlay (bottom-right so it never clashes with top HUD bar).
+    if opts.show_hud {
+        let fb_dims = framebuffer.map(|fb| (fb.width, fb.height));
+        render_perf_hud(canvas, width, height, status, fb_dims, opts);
+    }
+
+    // In windowed mode the toolbar occupies top `TOOLBAR_HEIGHT`; in fullscreen it overlays on hover.
+    if opts.show_toolbar {
+        render_toolbar_ex(canvas, width, height, status, hovered_action, opts);
+    } else if opts.is_fullscreen {
+        // Subtle 2px accent hint at top-center indicating the auto-hide HUD bar.
+        let pill_w = 64u32.min(width);
+        let pill_x = width.saturating_sub(pill_w) / 2;
+        fill_rect(canvas, width, height, pill_x, 0, pill_w, 2, COLOR_BTN_ACTIVE_BORDER);
     }
 }
 
+/// Renders the entire window canvas using default windowed options.
+pub fn render_canvas(
+    canvas: &mut [u32],
+    width: u32,
+    height: u32,
+    framebuffer: Option<&Framebuffer>,
+    status: &UiStatus,
+    hovered_action: Option<ToolbarAction>,
+) {
+    let opts = CanvasRenderOptions {
+        is_fullscreen: false,
+        show_toolbar: true,
+        scale_mode: ScaleMode::Fill,
+        ..CanvasRenderOptions::default()
+    };
+    render_canvas_ex(canvas, width, height, framebuffer, status, hovered_action, &opts);
+}
+
 /// Renders the 28px top control toolbar and right-aligned status bar into `canvas`.
-pub fn render_toolbar(
+pub fn render_toolbar_ex(
     canvas: &mut [u32],
     width: u32,
     height: u32,
     status: &UiStatus,
-    hovered_action: Option<ControlAction>,
+    hovered_action: Option<ToolbarAction>,
+    opts: &CanvasRenderOptions,
 ) {
     let bar_h = height.min(TOOLBAR_HEIGHT);
     fill_rect(canvas, width, height, 0, 0, width, bar_h, COLOR_TOOLBAR_BG);
@@ -237,13 +455,26 @@ pub fn render_toolbar(
         );
     }
 
-    let layout = compute_toolbar_layout(status.net_enabled);
+    let layout = compute_toolbar_layout_ex(
+        status.net_enabled,
+        opts.scale_mode,
+        opts.input_captured,
+        opts.show_hud,
+        opts.is_fullscreen,
+    );
     let mut buttons_right: u32 = 0;
 
     for (rect, label) in layout {
+        if rect.x >= width {
+            break;
+        }
         buttons_right = buttons_right.max(rect.x.saturating_add(rect.width));
         let is_hovered = hovered_action == Some(rect.action);
-        let is_net_on = rect.action == ControlAction::ToggleNetwork && status.net_enabled;
+        let is_net_on =
+            rect.action == ToolbarAction::Vm(ControlAction::ToggleNetwork) && status.net_enabled;
+        let is_active = (rect.action == ToolbarAction::ToggleFullscreen && opts.is_fullscreen)
+            || (rect.action == ToolbarAction::ToggleHud && opts.show_hud);
+        let is_warn = rect.action == ToolbarAction::ToggleCapture && opts.input_captured;
 
         let (bg, border) = if is_net_on {
             (
@@ -253,6 +484,24 @@ pub fn render_toolbar(
                     COLOR_BTN_NET_ON_BG
                 },
                 COLOR_BTN_NET_ON_BORDER,
+            )
+        } else if is_warn {
+            (
+                if is_hovered {
+                    COLOR_BTN_WARN_HOVER
+                } else {
+                    COLOR_BTN_WARN_BG
+                },
+                COLOR_BTN_WARN_BORDER,
+            )
+        } else if is_active {
+            (
+                if is_hovered {
+                    COLOR_BTN_ACTIVE_HOVER
+                } else {
+                    COLOR_BTN_ACTIVE_BG
+                },
+                COLOR_BTN_ACTIVE_BORDER,
             )
         } else {
             (
@@ -293,7 +542,7 @@ pub fn render_toolbar(
     }
 
     // Right-aligned status text: optional toast message + RAM + MIPS.
-    let status_text = format_status_text(status);
+    let status_text = format_status_text(status, opts.toast_message.as_deref());
     let min_x = buttons_right.saturating_add(10);
     let right_pad: u32 = 8;
     if width > min_x + right_pad {
@@ -309,14 +558,32 @@ pub fn render_toolbar(
     }
 }
 
-fn format_status_text(status: &UiStatus) -> String {
-    if status.last_message.is_empty() {
+/// Renders the 28px top control toolbar using default windowed options.
+pub fn render_toolbar(
+    canvas: &mut [u32],
+    width: u32,
+    height: u32,
+    status: &UiStatus,
+    hovered_action: Option<ToolbarAction>,
+) {
+    render_toolbar_ex(
+        canvas,
+        width,
+        height,
+        status,
+        hovered_action,
+        &CanvasRenderOptions::default(),
+    );
+}
+
+fn format_status_text(status: &UiStatus, toast: Option<&str>) -> String {
+    let msg = toast
+        .filter(|s| !s.is_empty())
+        .unwrap_or(status.last_message.as_str());
+    if msg.is_empty() {
         format!("RAM: {} MiB | {:.1} MIPS", status.ram_mb, status.mips)
     } else {
-        format!(
-            "{} | RAM: {} MiB | {:.1} MIPS",
-            status.last_message, status.ram_mb, status.mips
-        )
+        format!("{msg} | RAM: {} MiB | {:.1} MIPS", status.ram_mb, status.mips)
     }
 }
 
@@ -336,51 +603,137 @@ fn truncate_text(s: &str, max_chars: usize) -> String {
     out
 }
 
-/// Blits the guest `Framebuffer` into the area below [`TOOLBAR_HEIGHT`].
-/// Uses fast row copies when dimensions match 1:1, or nearest-neighbor scaling otherwise.
-pub fn blit_guest_framebuffer(canvas: &mut [u32], width: u32, height: u32, fb: &Framebuffer) {
-    let view_w = width as usize;
-    let view_h = height.saturating_sub(TOOLBAR_HEIGHT) as usize;
+/// Blits the guest `Framebuffer` into the viewport below `top_inset` respecting `scale_mode`.
+pub fn blit_guest_framebuffer_ex(
+    canvas: &mut [u32],
+    width: u32,
+    height: u32,
+    top_inset: u32,
+    fb: &Framebuffer,
+    scale_mode: ScaleMode,
+) {
+    let Some(vp) = compute_viewport_rect(width, height, top_inset, fb.width, fb.height, scale_mode)
+    else {
+        return;
+    };
+
+    let avail_h = height.saturating_sub(top_inset);
+    if vp.x > 0 || vp.y > top_inset || vp.width < width || vp.height < avail_h {
+        // Fill letterbox / pillarbox area with black.
+        fill_rect(canvas, width, height, 0, top_inset, width, avail_h, 0x0000_0000);
+    }
+
+    let canvas_w = width as usize;
+    let dst_x0 = vp.x as usize;
+    let dst_y0 = vp.y as usize;
+    let dst_w = vp.width as usize;
+    let dst_h = vp.height as usize;
     let src_w = fb.width as usize;
     let src_h = fb.height as usize;
 
-    if view_w == 0 || view_h == 0 || src_w == 0 || src_h == 0 {
-        return;
-    }
-
-    let y_offset = TOOLBAR_HEIGHT as usize;
-
-    if view_w == src_w && view_h == src_h {
-        for y in 0..view_h {
-            let dst_start = (y_offset + y) * view_w;
+    if dst_w == src_w && dst_h == src_h {
+        for y in 0..dst_h {
+            let dst_start = (dst_y0 + y) * canvas_w + dst_x0;
             let src_start = y * src_w;
-            canvas[dst_start..dst_start + view_w]
+            canvas[dst_start..dst_start + dst_w]
                 .copy_from_slice(&fb.pixels[src_start..src_start + src_w]);
         }
         return;
     }
 
-    // Nearest-neighbor scaling.
-    let mut x_map = Vec::with_capacity(view_w);
-    for dx in 0..view_w {
-        let sx = ((dx as u64) * (src_w as u64) / (view_w as u64)) as usize;
+    let mut x_map = Vec::with_capacity(dst_w);
+    for dx in 0..dst_w {
+        let sx = ((dx as u64) * (src_w as u64) / (dst_w as u64)) as usize;
         x_map.push(sx.min(src_w - 1));
     }
 
-    for dy in 0..view_h {
-        let sy = (((dy as u64) * (src_h as u64) / (view_h as u64)) as usize).min(src_h - 1);
+    for dy in 0..dst_h {
+        let sy = (((dy as u64) * (src_h as u64) / (dst_h as u64)) as usize).min(src_h - 1);
         let src_row = &fb.pixels[sy * src_w..(sy + 1) * src_w];
-        let dst_start = (y_offset + dy) * view_w;
-        let dst_row = &mut canvas[dst_start..dst_start + view_w];
+        let dst_start = (dst_y0 + dy) * canvas_w + dst_x0;
+        let dst_row = &mut canvas[dst_start..dst_start + dst_w];
         for (dx, &sx) in x_map.iter().enumerate() {
             dst_row[dx] = src_row[sx];
         }
     }
 }
 
+/// Blits the guest `Framebuffer` into the area below [`TOOLBAR_HEIGHT`] using stretch fill.
+pub fn blit_guest_framebuffer(canvas: &mut [u32], width: u32, height: u32, fb: &Framebuffer) {
+    blit_guest_framebuffer_ex(canvas, width, height, TOOLBAR_HEIGHT, fb, ScaleMode::Fill);
+}
+
+fn render_perf_hud(
+    canvas: &mut [u32],
+    width: u32,
+    height: u32,
+    status: &UiStatus,
+    fb_dims: Option<(u32, u32)>,
+    opts: &CanvasRenderOptions,
+) {
+    let res_str = match fb_dims {
+        Some((fw, fh)) => format!("{fw}x{fh}"),
+        None => "idle".to_string(),
+    };
+    let line1 = format!(
+        "FPS: {:.0} | {:.1} MIPS | {}",
+        opts.fps, status.mips, res_str
+    );
+    let line2 = format!(
+        "Scale: {} | RAM: {}M | Net: {}{}{}",
+        opts.scale_mode.label(),
+        status.ram_mb,
+        if status.net_enabled { "ON" } else { "OFF" },
+        if opts.is_fullscreen { " | FULL" } else { "" },
+        if opts.input_captured { " | GRAB" } else { "" },
+    );
+
+    let max_text_w = measure_text_width(&line1, 1).max(measure_text_width(&line2, 1));
+    let box_w = max_text_w + 16;
+    let box_h = 30u32;
+    if width < box_w + 16 || height < box_h + TOOLBAR_HEIGHT + 16 {
+        return;
+    }
+
+    let bx = width - box_w - 10;
+    let by = height - box_h - 10;
+    fill_rect(canvas, width, height, bx, by, box_w, box_h, COLOR_HUD_BG);
+    stroke_rect(canvas, width, height, bx, by, box_w, box_h, COLOR_HUD_BORDER);
+    draw_text(
+        canvas,
+        width,
+        height,
+        bx + 8,
+        by + 6,
+        &line1,
+        COLOR_TEXT_ACCENT,
+        1,
+    );
+    draw_text(
+        canvas,
+        width,
+        height,
+        bx + 8,
+        by + 17,
+        &line2,
+        COLOR_TEXT_MUTED,
+        1,
+    );
+}
+
 /// Renders the idle waiting screen shown before the guest initializes `virtio-gpu`.
 pub fn render_waiting_screen(canvas: &mut [u32], width: u32, height: u32, status: &UiStatus) {
-    let view_h = height.saturating_sub(TOOLBAR_HEIGHT);
+    render_waiting_screen_ex(canvas, width, height, TOOLBAR_HEIGHT, status);
+}
+
+fn render_waiting_screen_ex(
+    canvas: &mut [u32],
+    width: u32,
+    height: u32,
+    top_inset: u32,
+    status: &UiStatus,
+) {
+    let view_h = height.saturating_sub(top_inset);
     if width == 0 || view_h == 0 {
         return;
     }
@@ -390,14 +743,14 @@ pub fn render_waiting_screen(canvas: &mut [u32], width: u32, height: u32, status
         width,
         height,
         0,
-        TOOLBAR_HEIGHT,
+        top_inset,
         width,
         view_h,
         COLOR_WAIT_BG,
     );
 
-    let title = "IsoVM";
-    let subtitle = "IsoVM \u{2014} Waiting for virtio-gpu display (serial console active)";
+    let title = "Hypermachine (IsoVM)";
+    let subtitle = "Waiting for virtio-gpu display (serial console active)";
     let details = format!(
         "VM: {}  |  RAM: {} MiB  |  CPU: {}  |  Net: {}",
         status.vm_name,
@@ -405,7 +758,7 @@ pub fn render_waiting_screen(canvas: &mut [u32], width: u32, height: u32, status
         status.cpu_mode,
         if status.net_enabled { "ON" } else { "OFF" }
     );
-    let hints = "Hotkeys: [F5] Snapshot   [F6] Restore   [F7] Toggle Net   [F8] Reset";
+    let hints = "F5 Snap  F6 Load  F7 Net  F8 Reset  F11 Fullscreen  F12 PNG  R-Ctrl Grab";
 
     let card_w = (measure_text_width(subtitle, 1) + 48)
         .max(measure_text_width(&details, 1) + 48)
@@ -415,7 +768,7 @@ pub fn render_waiting_screen(canvas: &mut [u32], width: u32, height: u32, status
 
     if card_w >= 80 && card_h >= 60 {
         let card_x = width.saturating_sub(card_w) / 2;
-        let card_y = TOOLBAR_HEIGHT + view_h.saturating_sub(card_h) / 2;
+        let card_y = top_inset + view_h.saturating_sub(card_h) / 2;
         fill_rect(
             canvas,
             width,
@@ -469,7 +822,7 @@ pub fn render_waiting_screen(canvas: &mut [u32], width: u32, height: u32, status
         );
         draw_centered_line(canvas, width, height, card_y + 96, hints, COLOR_TEXT_MUTED);
     } else {
-        let cy = TOOLBAR_HEIGHT + view_h.saturating_sub(FONT_GLYPH_H) / 2;
+        let cy = top_inset + view_h.saturating_sub(FONT_GLYPH_H) / 2;
         draw_centered_line(canvas, width, height, cy, subtitle, COLOR_TEXT_PRIMARY);
     }
 }
@@ -714,7 +1067,17 @@ struct VmWindowApp {
     last_frame_gen: u64,
     last_status_gen: u64,
     cursor_pos: (f64, f64),
-    hovered_action: Option<ControlAction>,
+    hovered_action: Option<ToolbarAction>,
+    is_fullscreen: bool,
+    fullscreen_hud_visible: bool,
+    scale_mode: ScaleMode,
+    input_captured: bool,
+    show_hud: bool,
+    modifiers: ModifiersState,
+    frame_counter: u32,
+    fps_window_start: Instant,
+    current_fps: f64,
+    toast_message: Option<(String, Instant)>,
     fatal_error: Option<UiError>,
 }
 
@@ -722,6 +1085,9 @@ impl VmWindowApp {
     fn new(config: WindowConfig, host: UiHostHandle) -> Self {
         let status = host.status();
         let last_status_gen = host.status_generation();
+        let is_fullscreen = config.fullscreen;
+        let scale_mode = config.scale_mode;
+        let show_hud = config.show_hud;
         Self {
             config,
             host,
@@ -732,7 +1098,123 @@ impl VmWindowApp {
             last_status_gen,
             cursor_pos: (0.0, 0.0),
             hovered_action: None,
+            is_fullscreen,
+            fullscreen_hud_visible: false,
+            scale_mode,
+            input_captured: false,
+            show_hud,
+            modifiers: ModifiersState::empty(),
+            frame_counter: 0,
+            fps_window_start: Instant::now(),
+            current_fps: 0.0,
+            toast_message: None,
             fatal_error: None,
+        }
+    }
+
+    fn is_toolbar_visible(&self) -> bool {
+        !self.is_fullscreen || self.fullscreen_hud_visible
+    }
+
+    fn set_toast(&mut self, msg: impl Into<String>) {
+        self.toast_message = Some((msg.into(), Instant::now() + Duration::from_secs(3)));
+    }
+
+    fn active_toast(&mut self) -> Option<String> {
+        if let Some((msg, expiry)) = &self.toast_message {
+            if Instant::now() < *expiry {
+                return Some(msg.clone());
+            }
+            self.toast_message = None;
+        }
+        None
+    }
+
+    fn toggle_fullscreen(&mut self) {
+        self.is_fullscreen = !self.is_fullscreen;
+        self.fullscreen_hud_visible = false;
+        self.hovered_action = None;
+        if let Some(ws) = &self.state {
+            let mode = if self.is_fullscreen {
+                Some(Fullscreen::Borderless(None))
+            } else {
+                None
+            };
+            ws.window.set_fullscreen(mode);
+            ws.window.request_redraw();
+        }
+        self.set_toast(if self.is_fullscreen {
+            "Fullscreen ON (top edge = HUD, F11 = exit)"
+        } else {
+            "Fullscreen OFF"
+        });
+    }
+
+    fn cycle_scale_mode(&mut self) {
+        self.scale_mode = self.scale_mode.next();
+        self.set_toast(format!("Scale: {}", self.scale_mode.label()));
+        if let Some(ws) = &self.state {
+            ws.window.request_redraw();
+        }
+    }
+
+    fn toggle_capture(&mut self) {
+        self.input_captured = !self.input_captured;
+        self.set_toast(if self.input_captured {
+            "Keyboard Grab ON (R-Ctrl to release)"
+        } else {
+            "Keyboard Grab OFF"
+        });
+        if let Some(ws) = &self.state {
+            ws.window.request_redraw();
+        }
+    }
+
+    fn toggle_hud(&mut self) {
+        self.show_hud = !self.show_hud;
+        self.set_toast(if self.show_hud { "HUD ON" } else { "HUD OFF" });
+        if let Some(ws) = &self.state {
+            ws.window.request_redraw();
+        }
+    }
+
+    fn take_screenshot(&mut self) {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let filename = format!("isovm-{ts}.png");
+        let path = PathBuf::from("screenshots").join(&filename);
+
+        let result = if let Some(fb) = &self.framebuffer {
+            save_png_0rgb(&path, fb.width, fb.height, &fb.pixels)
+        } else {
+            let w = self.config.width.max(320);
+            let h = self.config.height.max(200);
+            let mut buf = vec![0u32; (w * h) as usize];
+            render_waiting_screen_ex(&mut buf, w, h, 0, &self.status);
+            save_png_0rgb(&path, w, h, &buf)
+        };
+
+        match result {
+            Ok(()) => self.set_toast(format!("Saved {}", path.display())),
+            Err(e) => self.set_toast(format!("PNG error: {e}")),
+        }
+        if let Some(ws) = &self.state {
+            ws.window.request_redraw();
+        }
+    }
+
+    fn execute_toolbar_action(&mut self, action: ToolbarAction) {
+        match action {
+            ToolbarAction::Vm(vm_action) => {
+                let _ = self.host.send_control(vm_action);
+            }
+            ToolbarAction::CycleScaleMode => self.cycle_scale_mode(),
+            ToolbarAction::ToggleCapture => self.toggle_capture(),
+            ToolbarAction::Screenshot => self.take_screenshot(),
+            ToolbarAction::ToggleHud => self.toggle_hud(),
+            ToolbarAction::ToggleFullscreen => self.toggle_fullscreen(),
         }
     }
 
@@ -743,6 +1225,21 @@ impl VmWindowApp {
             self.last_frame_gen = fgen;
             if let Some(fb) = self.host.take_framebuffer() {
                 self.framebuffer = Some(fb);
+                self.frame_counter = self.frame_counter.saturating_add(1);
+                dirty = true;
+            }
+        }
+        let elapsed = self.fps_window_start.elapsed();
+        if elapsed >= Duration::from_millis(500) {
+            let secs = elapsed.as_secs_f64();
+            self.current_fps = if secs > 0.0 {
+                self.frame_counter as f64 / secs
+            } else {
+                0.0
+            };
+            self.frame_counter = 0;
+            self.fps_window_start = Instant::now();
+            if self.show_hud {
                 dirty = true;
             }
         }
@@ -757,6 +1254,16 @@ impl VmWindowApp {
 
     fn redraw(&mut self) -> Result<(), UiError> {
         self.pull_latest_state();
+        let toast = self.active_toast();
+        let opts = CanvasRenderOptions {
+            is_fullscreen: self.is_fullscreen,
+            show_toolbar: self.is_toolbar_visible(),
+            scale_mode: self.scale_mode,
+            input_captured: self.input_captured,
+            show_hud: self.show_hud,
+            fps: self.current_fps,
+            toast_message: toast,
+        };
 
         let Some(ws) = self.state.as_mut() else {
             return Ok(());
@@ -779,13 +1286,14 @@ impl VmWindowApp {
             .buffer_mut()
             .map_err(|e| UiError::Surface(e.to_string()))?;
 
-        render_canvas(
+        render_canvas_ex(
             &mut buffer,
             size.width,
             size.height,
             self.framebuffer.as_ref(),
             &self.status,
             self.hovered_action,
+            &opts,
         );
 
         buffer
@@ -802,7 +1310,8 @@ impl VmWindowApp {
         }
         if let Some(ws) = &self.state {
             let sz = ws.window.inner_size();
-            let vh = sz.height.saturating_sub(TOOLBAR_HEIGHT).max(1);
+            let top_inset = if self.is_fullscreen { 0 } else { TOOLBAR_HEIGHT };
+            let vh = sz.height.saturating_sub(top_inset).max(1);
             return (sz.width.max(1), vh);
         }
         (self.config.width.max(1), self.config.height.max(1))
@@ -817,9 +1326,12 @@ impl ApplicationHandler for VmWindowApp {
 
         let init_w = self.config.width.max(320);
         let init_h = self.config.height.max(200).saturating_add(TOOLBAR_HEIGHT);
-        let attrs = Window::default_attributes()
+        let mut attrs = Window::default_attributes()
             .with_title(self.config.title.clone())
             .with_inner_size(LogicalSize::new(init_w as f64, init_h as f64));
+        if self.is_fullscreen {
+            attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
+        }
 
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
@@ -868,8 +1380,12 @@ impl ApplicationHandler for VmWindowApp {
                 let _ = self.host.send_control(ControlAction::Quit);
                 event_loop.exit();
             }
+            WindowEvent::ModifiersChanged(mods) => {
+                self.modifiers = mods.state();
+            }
             WindowEvent::Resized(_) => {
                 if let Some(ws) = &self.state {
+                    self.is_fullscreen = ws.window.fullscreen().is_some();
                     ws.window.request_redraw();
                 }
             }
@@ -881,18 +1397,37 @@ impl ApplicationHandler for VmWindowApp {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor_pos = (position.x, position.y);
-                let in_toolbar = position.y >= 0.0 && (position.y as u32) < TOOLBAR_HEIGHT;
+
+                // In fullscreen, touching the top edge slides in the HUD toolbar; moving below hides it.
+                let mut hud_changed = false;
+                if self.is_fullscreen {
+                    let prev = self.fullscreen_hud_visible;
+                    if !prev && position.y >= 0.0 && position.y <= FULLSCREEN_HUD_TRIGGER_PX {
+                        self.fullscreen_hud_visible = true;
+                    } else if prev && position.y > (TOOLBAR_HEIGHT as f64 + 6.0) {
+                        self.fullscreen_hud_visible = false;
+                    }
+                    hud_changed = prev != self.fullscreen_hud_visible;
+                }
+
+                let toolbar_vis = self.is_toolbar_visible();
+                let in_toolbar =
+                    toolbar_vis && position.y >= 0.0 && (position.y as u32) < TOOLBAR_HEIGHT;
                 let new_hover = if in_toolbar && position.x >= 0.0 {
-                    hit_test_toolbar(
+                    hit_test_toolbar_ex(
                         position.x as u32,
                         position.y as u32,
                         self.status.net_enabled,
+                        self.scale_mode,
+                        self.input_captured,
+                        self.show_hud,
+                        self.is_fullscreen,
                     )
                 } else {
                     None
                 };
 
-                if new_hover != self.hovered_action {
+                if new_hover != self.hovered_action || hud_changed {
                     self.hovered_action = new_hover;
                     if let Some(ws) = &self.state {
                         ws.window.request_redraw();
@@ -903,8 +1438,16 @@ impl ApplicationHandler for VmWindowApp {
                     if let Some(ws) = &self.state {
                         let sz = ws.window.inner_size();
                         let (fb_w, fb_h) = self.guest_fb_dimensions();
-                        if let Some((gx, gy, max_x, max_y)) = map_cursor_to_guest(
-                            position.x, position.y, sz.width, sz.height, fb_w, fb_h,
+                        if let Some((gx, gy, max_x, max_y)) = map_cursor_to_guest_ex(
+                            position.x,
+                            position.y,
+                            sz.width,
+                            sz.height,
+                            fb_w,
+                            fb_h,
+                            self.is_fullscreen,
+                            toolbar_vis,
+                            self.scale_mode,
                         ) {
                             let _ = self.host.send_input(InputEvent::MouseMoveAbs {
                                 x: gx,
@@ -919,12 +1462,19 @@ impl ApplicationHandler for VmWindowApp {
             WindowEvent::MouseInput { state, button, .. } => {
                 let pressed = state == ElementState::Pressed;
                 let (cx, cy) = self.cursor_pos;
-                if cy >= 0.0 && (cy as u32) < TOOLBAR_HEIGHT {
+                let toolbar_vis = self.is_toolbar_visible();
+                if toolbar_vis && cy >= 0.0 && (cy as u32) < TOOLBAR_HEIGHT {
                     if pressed && button == WinitMouseButton::Left && cx >= 0.0 {
-                        if let Some(action) =
-                            hit_test_toolbar(cx as u32, cy as u32, self.status.net_enabled)
-                        {
-                            let _ = self.host.send_control(action);
+                        if let Some(action) = hit_test_toolbar_ex(
+                            cx as u32,
+                            cy as u32,
+                            self.status.net_enabled,
+                            self.scale_mode,
+                            self.input_captured,
+                            self.show_hud,
+                            self.is_fullscreen,
+                        ) {
+                            self.execute_toolbar_action(action);
                             if let Some(ws) = &self.state {
                                 ws.window.request_redraw();
                             }
@@ -946,7 +1496,8 @@ impl ApplicationHandler for VmWindowApp {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                if self.cursor_pos.1 >= TOOLBAR_HEIGHT as f64 {
+                let toolbar_vis = self.is_toolbar_visible();
+                if !toolbar_vis || self.cursor_pos.1 >= TOOLBAR_HEIGHT as f64 {
                     let steps = match delta {
                         MouseScrollDelta::LineDelta(_x, y) => y.round() as i32,
                         MouseScrollDelta::PixelDelta(pos) => {
@@ -967,19 +1518,41 @@ impl ApplicationHandler for VmWindowApp {
                 if let PhysicalKey::Code(code) = event.physical_key {
                     let pressed = event.state == ElementState::Pressed;
 
-                    // Host control hotkeys: F5..F8.
-                    let hotkey_action = match code {
-                        KeyCode::F5 => Some(ControlAction::SaveSnapshot),
-                        KeyCode::F6 => Some(ControlAction::LoadSnapshot),
-                        KeyCode::F7 => Some(ControlAction::ToggleNetwork),
-                        KeyCode::F8 => Some(ControlAction::Reset),
-                        _ => None,
-                    };
-                    if let Some(action) = hotkey_action {
+                    // Right Ctrl or Ctrl+Shift+G always toggles keyboard capture.
+                    let ctrl_shift = self.modifiers.control_key() && self.modifiers.shift_key();
+                    if code == KeyCode::ControlRight || (ctrl_shift && code == KeyCode::KeyG) {
                         if pressed && !event.repeat {
-                            let _ = self.host.send_control(action);
+                            self.toggle_capture();
                         }
                         return;
+                    }
+
+                    // Ctrl+Shift+H toggles performance HUD overlay.
+                    if ctrl_shift && code == KeyCode::KeyH {
+                        if pressed && !event.repeat {
+                            self.toggle_hud();
+                        }
+                        return;
+                    }
+
+                    // When keyboard capture is OFF, host hotkeys (F5..F8, F11, F12) control IsoVM.
+                    // When keyboard capture is ON, F11 and function keys pass straight to the guest.
+                    if !self.input_captured {
+                        let hotkey_action = match code {
+                            KeyCode::F5 => Some(ToolbarAction::Vm(ControlAction::SaveSnapshot)),
+                            KeyCode::F6 => Some(ToolbarAction::Vm(ControlAction::LoadSnapshot)),
+                            KeyCode::F7 => Some(ToolbarAction::Vm(ControlAction::ToggleNetwork)),
+                            KeyCode::F8 => Some(ToolbarAction::Vm(ControlAction::Reset)),
+                            KeyCode::F11 => Some(ToolbarAction::ToggleFullscreen),
+                            KeyCode::F12 => Some(ToolbarAction::Screenshot),
+                            _ => None,
+                        };
+                        if let Some(action) = hotkey_action {
+                            if pressed && !event.repeat {
+                                self.execute_toolbar_action(action);
+                            }
+                            return;
+                        }
                     }
 
                     if let Some(linux_code) = winit_keycode_to_linux(code) {
@@ -1037,7 +1610,7 @@ mod tests {
     fn toolbar_layout_non_overlapping_and_hit_test() {
         for net_enabled in [false, true] {
             let layout = compute_toolbar_layout(net_enabled);
-            assert_eq!(layout.len(), 4);
+            assert_eq!(layout.len(), 9);
 
             // Buttons must fit within TOOLBAR_HEIGHT and never overlap horizontally.
             let mut prev_right = 0u32;
@@ -1047,7 +1620,7 @@ mod tests {
                 assert!(rect.y + rect.height <= TOOLBAR_HEIGHT);
                 assert!(rect.width > 0 && rect.height > 0);
 
-                // Clicking center of button hits its exact ControlAction.
+                // Clicking center of button hits its exact ToolbarAction.
                 let cx = rect.x + rect.width / 2;
                 let cy = rect.y + rect.height / 2;
                 assert_eq!(hit_test_toolbar(cx, cy, net_enabled), Some(rect.action));
@@ -1063,12 +1636,30 @@ mod tests {
 
         // Verify exact button action order.
         let layout = compute_toolbar_layout(false);
-        assert_eq!(layout[0].0.action, ControlAction::SaveSnapshot);
-        assert_eq!(layout[1].0.action, ControlAction::LoadSnapshot);
-        assert_eq!(layout[2].0.action, ControlAction::ToggleNetwork);
-        assert_eq!(layout[3].0.action, ControlAction::Reset);
-        assert_eq!(layout[2].1, "F7 Net: OFF");
-        assert_eq!(compute_toolbar_layout(true)[2].1, "F7 Net: ON");
+        assert_eq!(
+            layout[0].0.action,
+            ToolbarAction::Vm(ControlAction::SaveSnapshot)
+        );
+        assert_eq!(
+            layout[1].0.action,
+            ToolbarAction::Vm(ControlAction::LoadSnapshot)
+        );
+        assert_eq!(
+            layout[2].0.action,
+            ToolbarAction::Vm(ControlAction::ToggleNetwork)
+        );
+        assert_eq!(layout[3].0.action, ToolbarAction::Vm(ControlAction::Reset));
+        assert_eq!(layout[4].0.action, ToolbarAction::CycleScaleMode);
+        assert_eq!(layout[5].0.action, ToolbarAction::ToggleCapture);
+        assert_eq!(layout[6].0.action, ToolbarAction::Screenshot);
+        assert_eq!(layout[7].0.action, ToolbarAction::ToggleHud);
+        assert_eq!(layout[8].0.action, ToolbarAction::ToggleFullscreen);
+        assert_eq!(layout[2].1, "F7 Net:OFF");
+        assert_eq!(compute_toolbar_layout(true)[2].1, "F7 Net:ON");
+        assert_eq!(
+            compute_toolbar_layout_ex(false, ScaleMode::Fit, false, false, true)[8].1,
+            "F11 Exit"
+        );
     }
 
     #[test]
@@ -1091,7 +1682,7 @@ mod tests {
             h,
             None,
             &status,
-            Some(ControlAction::SaveSnapshot),
+            Some(ToolbarAction::Vm(ControlAction::SaveSnapshot)),
         );
 
         // Top toolbar background & border must be rendered.
@@ -1118,6 +1709,79 @@ mod tests {
             .filter(|&&p| p == COLOR_TEXT_ACCENT)
             .count();
         assert!(waiting_accent_pixels > 20);
+    }
+
+    #[test]
+    fn fullscreen_pure_viewport_and_hud_overlay() {
+        let fb = Framebuffer {
+            width: 4,
+            height: 2,
+            pixels: vec![0x0012_3456; 8],
+        };
+        let w = 800u32;
+        let h = 400u32;
+        let mut canvas = vec![0u32; (w * h) as usize];
+        let opts = CanvasRenderOptions {
+            is_fullscreen: true,
+            show_toolbar: false,
+            scale_mode: ScaleMode::Fit,
+            input_captured: false,
+            show_hud: true,
+            fps: 60.0,
+            toast_message: None,
+        };
+        render_canvas_ex(&mut canvas, w, h, Some(&fb), &UiStatus::default(), None, &opts);
+
+        // In pure fullscreen with hidden toolbar, top-left (0, 0) is part of the guest framebuffer.
+        assert_eq!(canvas[0], 0x0012_3456);
+        // Performance HUD should draw its border color in the bottom-right region.
+        assert!(canvas.iter().any(|&p| p == COLOR_HUD_BORDER));
+
+        // When fullscreen HUD toolbar is revealed, top row renders toolbar over the framebuffer.
+        let mut opts_hud = opts;
+        opts_hud.show_toolbar = true;
+        render_canvas_ex(
+            &mut canvas,
+            w,
+            h,
+            Some(&fb),
+            &UiStatus::default(),
+            None,
+            &opts_hud,
+        );
+        assert_eq!(canvas[0], COLOR_TOOLBAR_BG);
+    }
+
+    #[test]
+    fn viewport_rect_fit_fill_and_native_scaling() {
+        // 4:3 guest (800x600) in 16:9 fullscreen (1920x1080)
+        let fit = compute_viewport_rect(1920, 1080, 0, 800, 600, ScaleMode::Fit).unwrap();
+        assert_eq!(fit.height, 1080);
+        assert_eq!(fit.width, 1440);
+        assert_eq!(fit.x, 240);
+        assert_eq!(fit.y, 0);
+
+        let fill = compute_viewport_rect(1920, 1080, 0, 800, 600, ScaleMode::Fill).unwrap();
+        assert_eq!(
+            fill,
+            ViewportRect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080
+            }
+        );
+
+        let native = compute_viewport_rect(1920, 1080, 0, 800, 600, ScaleMode::Native).unwrap();
+        assert_eq!(
+            native,
+            ViewportRect {
+                x: 560,
+                y: 240,
+                width: 800,
+                height: 600
+            }
+        );
     }
 
     #[test]
@@ -1197,6 +1861,18 @@ mod tests {
                 600
             ),
             Some((400, 300, 799, 599))
+        );
+
+        // Pure fullscreen with hidden toolbar and Fit letterboxing (800x600 in 1920x1080 -> x offset 240, width 1440).
+        // Center of screen (960, 540) maps to center of guest (400, 300).
+        assert_eq!(
+            map_cursor_to_guest_ex(960.0, 540.0, 1920, 1080, 800, 600, true, false, ScaleMode::Fit),
+            Some((400, 300, 799, 599))
+        );
+        // Top of fullscreen (y=0) maps to guest y=0 when toolbar is hidden.
+        assert_eq!(
+            map_cursor_to_guest_ex(240.0, 0.0, 1920, 1080, 800, 600, true, false, ScaleMode::Fit),
+            Some((0, 0, 799, 599))
         );
     }
 }

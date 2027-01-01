@@ -867,10 +867,288 @@
     justify-content: center;
     pointer-events: auto;
   }
+
+  /* Canvas render mode */
+  #gpu-canvas.render-smooth {
+    image-rendering: auto;
+  }
+
+  /* Pure Fullscreen Mode */
+  .app.is-fullscreen {
+    background: #000;
+  }
+  .app.is-fullscreen .header,
+  .app.is-fullscreen .toolbar,
+  .app.is-fullscreen .drawer,
+  .app.is-fullscreen .statusbar,
+  .app.is-fullscreen .pane-head,
+  .app.is-fullscreen .progress-bar-wrap {
+    display: none !important;
+  }
+  .app.is-fullscreen .workspace {
+    background: #000;
+    gap: 0;
+  }
+  .app.is-fullscreen .pane {
+    background: #000;
+  }
+  .app.is-fullscreen .gpu-stage {
+    padding: 0;
+    background: #000;
+  }
+  .app.is-fullscreen #gpu-canvas {
+    border: none;
+    border-radius: 0;
+    box-shadow: none;
+  }
+
+  /* Auto-hide Floating Fullscreen Top HUD */
+  .fs-hud-trigger {
+    display: none;
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 12px;
+    z-index: 940;
+    pointer-events: auto;
+  }
+  .app.is-fullscreen .fs-hud-trigger {
+    display: block;
+  }
+  .fs-hud-pill {
+    position: absolute;
+    top: 2px;
+    left: 50%;
+    transform: translateX(-50%);
+    width: 72px;
+    height: 4px;
+    border-radius: 999px;
+    background: rgba(56, 189, 248, 0.45);
+    box-shadow: 0 0 8px rgba(56, 189, 248, 0.4);
+    transition: opacity 0.2s, width 0.2s;
+  }
+  .fs-hud-trigger:hover .fs-hud-pill {
+    width: 110px;
+    background: rgba(56, 189, 248, 0.85);
+  }
+
+  .fs-hud {
+    display: none;
+    position: fixed;
+    top: 0;
+    left: 50%;
+    transform: translate(-50%, -105%);
+    z-index: 950;
+    max-width: calc(100vw - 24px);
+    padding: 6px 10px;
+    border-radius: 0 0 10px 10px;
+    background: rgba(15, 23, 42, 0.92);
+    border: 1px solid rgba(56, 189, 248, 0.35);
+    border-top: none;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.65);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    justify-content: center;
+    transition: transform 0.18s cubic-bezier(0.2, 0.8, 0.2, 1), opacity 0.18s;
+    opacity: 0;
+  }
+  .app.is-fullscreen .fs-hud {
+    display: flex;
+  }
+  .app.is-fullscreen .fs-hud.visible,
+  .app.is-fullscreen .fs-hud.pinned {
+    transform: translate(-50%, 0);
+    opacity: 1;
+  }
+  .fs-hud-sep {
+    width: 1px;
+    height: 18px;
+    background: var(--border-strong);
+    margin: 0 2px;
+  }
+
+  /* Corner Performance HUD Overlay */
+  .perf-hud {
+    position: fixed;
+    right: 12px;
+    bottom: 34px;
+    z-index: 920;
+    background: rgba(10, 14, 23, 0.82);
+    border: 1px solid rgba(56, 189, 248, 0.35);
+    border-radius: 7px;
+    padding: 6px 10px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    line-height: 1.45;
+    color: #dbe7f6;
+    pointer-events: none;
+    backdrop-filter: blur(6px);
+    -webkit-backdrop-filter: blur(6px);
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
+  }
+  .app.is-fullscreen .perf-hud {
+    bottom: 12px;
+  }
+  .perf-hud-row {
+    display: flex;
+    gap: 10px;
+    white-space: nowrap;
+  }
+  .perf-hud-accent {
+    color: var(--accent);
+    font-weight: 700;
+  }
+
+  /* Dropdown Menu (Key Combos) */
+  .dropdown-wrap {
+    position: relative;
+    display: inline-flex;
+  }
+  .dropdown-menu {
+    position: fixed;
+    z-index: 980;
+    min-width: 190px;
+    background: #131c2e;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius);
+    padding: 5px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.65);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .dropdown-menu button {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    width: 100%;
+    text-align: left;
+    border: none;
+    background: transparent;
+    color: var(--text);
+    padding: 6px 9px;
+    border-radius: 5px;
+    font-family: var(--font-ui);
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .dropdown-menu button:hover {
+    background: var(--bg-hover);
+    color: #fff;
+  }
+
+  /* Modal Dialogs (Clipboard Sync & Shared Files) */
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 970;
+    background: rgba(5, 8, 15, 0.72);
+    backdrop-filter: blur(4px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+  }
+  .modal-card {
+    width: min(560px, 100%);
+    max-height: 85vh;
+    overflow-y: auto;
+    background: var(--bg-panel);
+    border: 1px solid var(--border-strong);
+    border-radius: 10px;
+    padding: 14px 16px;
+    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.7);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .modal-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .modal-title {
+    font-weight: 700;
+    font-size: 14px;
+  }
+  .modal-textarea {
+    width: 100%;
+    min-height: 110px;
+    resize: vertical;
+    background: var(--bg-term);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    color: var(--text);
+    font-family: var(--font-mono);
+    font-size: 12px;
+    padding: 8px 10px;
+    outline: none;
+  }
+  .modal-textarea:focus {
+    border-color: var(--accent);
+  }
+  .shared-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-height: 240px;
+    overflow-y: auto;
+  }
+  .shared-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 9px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+    font-size: 12px;
+  }
+  .shared-item-name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-family: var(--font-mono);
+  }
+
+  /* Smart Drag & Drop Overlay */
+  .drop-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 990;
+    background: rgba(8, 15, 29, 0.86);
+    border: 3px dashed var(--accent);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    padding: 24px;
+    pointer-events: none;
+  }
+  .drop-overlay h2 {
+    margin: 0 0 8px;
+    font-size: 20px;
+    color: #fff;
+  }
+  .drop-overlay p {
+    margin: 0;
+    max-width: 520px;
+    font-size: 13px;
+    color: #bae6fd;
+  }
 </style>
 </head>
 <body>
-<div class="app">
+<div id="app-root" class="app">
   <!-- Header -->
   <header class="header">
     <div class="brand">
@@ -910,6 +1188,7 @@
     <div class="header-right">
       <span id="api-badge" class="badge" title="Tallennustila">Offline-tiedosto</span>
       <span id="status-badge" class="badge booting"><span class="dot"></span><span id="status-text">Alustetaan</span></span>
+      <button id="btn-fullscreen" class="btn btn-sm btn-primary" type="button" title="Avaa virtuaaliympäristö koko näytölle (F11)">⛶ Koko näyttö <span class="kbd">F11</span></button>
       <button id="btn-drawer" class="btn btn-sm" type="button">OS &amp; Asetukset</button>
     </div>
   </header>
@@ -928,8 +1207,10 @@
       <span class="tb-label">RAM</span>
       <select id="sel-ram" class="ctrl-select" aria-label="Vieraan RAM-muisti">
         <option value="128">128 MiB</option>
-        <option value="256" selected>256 MiB</option>
+        <option value="256">256 MiB</option>
         <option value="512">512 MiB</option>
+        <option value="768">768 MiB</option>
+        <option value="1024" selected>1024 MiB</option>
       </select>
       <span class="tb-label">CPU</span>
       <select id="sel-cpu" class="ctrl-select" aria-label="CPU-suoritustila">
@@ -953,6 +1234,7 @@
         <option value="6144">6 GiB</option>
         <option value="8192">8 GiB</option>
         <option value="16384">16 GiB</option>
+        <option value="32768">32 GiB</option>
       </select>
       <span class="tb-label">vCPU</span>
       <select id="sel-x86-cpus" class="ctrl-select" aria-label="x86_64 prosessoriytimet">
@@ -988,6 +1270,15 @@
 
     <div id="tb-x86-media" class="tb-group hidden">
       <button id="btn-open-x86-media" class="btn" type="button">ISO &amp; Levyasetukset</button>
+    </div>
+
+    <div class="tb-group">
+      <button id="btn-keys-menu" class="btn" type="button" title="Lähetä erikoisnäppäinyhdistelmä vieraalle">Näppäimet ▾</button>
+      <button id="btn-clipboard" class="btn" type="button" title="Synkronoi tai liitä leikepöytä vieraskoneeseen">Leikepöytä</button>
+      <button id="btn-shared" class="btn" type="button" title="Jaetut tiedostot & Drag & Drop -siirto">Tiedostot</button>
+      <button id="btn-screenshot" class="btn" type="button" title="Tallenna kuvakaappaus PNG-tiedostona (F12)">Kuva <span class="kbd">F12</span></button>
+      <button id="btn-hud-toggle" class="btn" type="button" title="Näytä/piilota suorituskyky-HUD (Ctrl+Shift+H)">HUD</button>
+      <button id="btn-audio-mute" class="btn hidden" type="button" title="Mykistä tai avaa selaimen VM-ääni">Ääni: Päällä</button>
     </div>
   </div>
 
@@ -1123,6 +1414,22 @@
                 <option value="e1000e">Intel e1000e (Windows)</option>
               </select>
             </div>
+            <div class="hw-field">
+              <label for="x86-audio-mode">Äänituki (Intel HDA)</label>
+              <select id="x86-audio-mode" class="ctrl-select">
+                <option value="browser">Selain (WebAudio-striimi)</option>
+                <option value="host">Isäntäkone (kaiuttimet)</option>
+                <option value="off">Pois päältä</option>
+              </select>
+            </div>
+            <div class="hw-field">
+              <label for="x86-vga-model">Näytönohjain (VGA)</label>
+              <select id="x86-vga-model" class="ctrl-select">
+                <option value="virtio">VirtIO-VGA (dynaaminen resoluutio)</option>
+                <option value="std">Standard VGA (Windows-yhteensopiva)</option>
+                <option value="qxl">QXL VGA</option>
+              </select>
+            </div>
           </div>
           <div class="field-row" style="margin-top:4px;gap:14px;">
             <label class="chk-label"><input id="x86-net-chk" type="checkbox" checked> Internet-yhteys päällä (User-mode NAT)</label>
@@ -1184,6 +1491,7 @@
           <button id="btn-term-copy" class="btn btn-sm" type="button">Kopioi</button>
           <button id="btn-term-clear" class="btn btn-sm" type="button">Tyhjennä</button>
           <label class="chk-label"><input id="chk-autoscroll" type="checkbox" checked> Auto-vieritys</label>
+          <button id="btn-console-fs" class="btn btn-sm" type="button" title="Konsoli koko näytölle">⛶</button>
         </div>
       </div>
       <div class="term-wrap">
@@ -1204,10 +1512,27 @@
           <span id="gpu-res-meta" class="pane-meta">800×600</span>
         </div>
         <div class="pane-tools">
+          <select id="sel-scale-mode" class="ctrl-select" style="padding:2px 6px;font-size:11px;" title="Näytön skaalaustila">
+            <option value="fit" selected>Sovita (kuvasuhde)</option>
+            <option value="fill">Täytä ruutu</option>
+            <option value="native">1:1 pikselit</option>
+          </select>
+          <button id="btn-render-mode" class="btn btn-sm" type="button" title="Vaihda terävä / pehmeä skaalaus">Terävä</button>
+          <select id="sel-res-mode" class="ctrl-select hidden" style="padding:2px 6px;font-size:11px;" title="Dynaaminen näytön resoluutio (x86_64 VNC)">
+            <option value="auto" selected>Res: Auto</option>
+            <option value="1024x768">1024×768</option>
+            <option value="1280x720">1280×720</option>
+            <option value="1280x800">1280×800</option>
+            <option value="1600x900">1600×900</option>
+            <option value="1920x1080">1920×1080</option>
+          </select>
+          <button id="btn-kbd-capture" class="btn btn-sm" type="button" title="Kaappaa näppäimistö (F11, Win, Alt+Tab suoraan vieraalle — vapauta Ctrl+Shift+G)">Kaappaa</button>
+          <button id="btn-ptr-lock" class="btn btn-sm" type="button" title="Lukitse hiiri 2D-näyttöön (Pointer Lock — Esc vapauttaa)">Hiirilukko</button>
+          <button id="btn-gpu-fs" class="btn btn-sm" type="button" title="2D-näyttö koko näytölle (F11)">⛶</button>
           <span id="gpu-focus-pill" class="focus-pill">Klikkaa näyttöä syöttääksesi</span>
         </div>
       </div>
-      <div class="gpu-stage">
+      <div id="gpu-stage" class="gpu-stage">
         <canvas id="gpu-canvas" width="800" height="600" tabindex="0"></canvas>
         <div id="gpu-overlay" class="gpu-overlay">
           <h3 id="gpu-overlay-title">VirtIO-GPU 2D-näyttö valmiustilassa</h3>
@@ -1228,12 +1553,135 @@
       <span class="stat-item"><span id="stat-speed-label">Nopeus:</span> <span id="stat-mips" class="stat-val">0.00 MIPS</span></span>
       <span class="stat-item"><span id="stat-insns-label">Käskyt:</span> <span id="stat-insns" class="stat-val">0</span></span>
       <span class="stat-item">Levy: <span id="stat-disk" class="stat-val">0 blokkia (0.0 MiB)</span></span>
-      <span class="stat-item">RAM: <span id="stat-ram" class="stat-val">256 MiB</span></span>
+      <span class="stat-item">RAM: <span id="stat-ram" class="stat-val">Auto</span></span>
       <span class="stat-item">Verkko: <span id="stat-net" class="stat-val">Air-gap</span></span>
       <span class="stat-item">Snapshot: <span id="stat-snap" class="stat-val">Ei tallennettu</span></span>
     </div>
-    <div class="hotkeys-hint">F5 Tallenna · F6 Palauta · F7 Verkko · F8 Reset</div>
+    <div class="hotkeys-hint">F5 Tallenna · F6 Palauta · F7 Verkko · F8 Reset · F11 Koko näyttö · F12 Kuva</div>
   </footer>
+
+  <!-- Fullscreen Auto-Hide Top Edge Trigger & Floating HUD -->
+  <div id="fs-hud-trigger" class="fs-hud-trigger" aria-hidden="true">
+    <div class="fs-hud-pill"></div>
+  </div>
+  <div id="fs-hud" class="fs-hud" role="toolbar" aria-label="Koko näytön pikapalkki">
+    <span id="fs-hud-os" class="badge running"><span class="dot"></span><span id="fs-hud-os-text">Alpine</span></span>
+    <div class="seg">
+      <button id="fs-view-gpu" type="button">2D</button>
+      <button id="fs-view-console" type="button">Konsoli</button>
+      <button id="fs-view-split" type="button">Jaettu</button>
+    </div>
+    <span class="fs-hud-sep"></span>
+    <button id="fs-btn-scale" class="btn btn-sm" type="button" title="Vaihda skaalaustila">Sovita</button>
+    <button id="fs-btn-render" class="btn btn-sm" type="button" title="Terävä / pehmeä renderöinti">Terävä</button>
+    <button id="fs-btn-capture" class="btn btn-sm" type="button" title="Kaappaa näppäimistö (Ctrl+Shift+G)">Kaappaa</button>
+    <button id="fs-btn-ptrlock" class="btn btn-sm" type="button" title="Lukitse hiiri">Hiirilukko</button>
+    <button id="fs-btn-keys" class="btn btn-sm" type="button">Näppäimet ▾</button>
+    <span class="fs-hud-sep"></span>
+    <button id="fs-btn-clip" class="btn btn-sm" type="button">Leikepöytä</button>
+    <button id="fs-btn-shared" class="btn btn-sm" type="button">Tiedostot</button>
+    <button id="fs-btn-shot" class="btn btn-sm" type="button">Kuva</button>
+    <button id="fs-btn-hud" class="btn btn-sm" type="button">HUD</button>
+    <button id="fs-btn-audio" class="btn btn-sm hidden" type="button">Ääni</button>
+    <span class="fs-hud-sep"></span>
+    <button id="fs-btn-snap-save" class="btn btn-sm" type="button" title="Tallenna snapshot (F5)">F5</button>
+    <button id="fs-btn-snap-load" class="btn btn-sm" type="button" title="Palauta snapshot (F6)">F6</button>
+    <button id="fs-btn-net" class="btn btn-sm" type="button" title="Verkko On/Off (F7)">F7</button>
+    <button id="fs-btn-reset" class="btn btn-sm btn-warn" type="button" title="Reset (F8)">F8</button>
+    <span class="fs-hud-sep"></span>
+    <button id="fs-btn-pin" class="btn btn-sm" type="button" title="Kiinnitä pikapalkki näkyviin">Kiinnitä</button>
+    <button id="fs-btn-exit" class="btn btn-sm btn-primary" type="button" title="Poistu koko näytöltä (F11)">Poistu <span class="kbd">F11</span></button>
+  </div>
+
+  <!-- Corner Performance HUD Overlay -->
+  <div id="perf-hud" class="perf-hud hidden" aria-live="off">
+    <div class="perf-hud-row">
+      <span class="perf-hud-accent" id="phud-fps">0 FPS</span>
+      <span id="phud-speed">0.00 MIPS</span>
+      <span id="phud-res">800×600</span>
+    </div>
+    <div class="perf-hud-row" style="color:var(--text-muted)">
+      <span id="phud-scale">Sovita · Terävä</span>
+      <span id="phud-net">Air-gap</span>
+      <span id="phud-flags"></span>
+    </div>
+  </div>
+
+  <!-- Quick Key Combos Dropdown -->
+  <div id="keys-dropdown" class="dropdown-menu hidden" role="menu">
+    <button type="button" data-combo="ctrl-alt-delete"><span>Ctrl + Alt + Del</span><span class="kbd">CAD</span></button>
+    <button type="button" data-combo="meta_l"><span>Super / Windows</span><span class="kbd">Win</span></button>
+    <button type="button" data-combo="alt-tab"><span>Alt + Tab</span><span class="kbd">Vaihda</span></button>
+    <button type="button" data-combo="alt-f4"><span>Alt + F4</span><span class="kbd">Sulje</span></button>
+    <button type="button" data-combo="f11"><span>F11 (vieraalle)</span><span class="kbd">F11</span></button>
+    <button type="button" data-combo="print"><span>PrintScreen</span><span class="kbd">PrtSc</span></button>
+    <button type="button" data-combo="esc"><span>Escape</span><span class="kbd">Esc</span></button>
+    <button type="button" data-combo="ctrl-alt-f1"><span>Ctrl + Alt + F1</span><span class="kbd">TTY1</span></button>
+    <button type="button" data-combo="ctrl-alt-f2"><span>Ctrl + Alt + F2</span><span class="kbd">TTY2</span></button>
+    <button type="button" data-combo="ctrl-alt-f3"><span>Ctrl + Alt + F3</span><span class="kbd">TTY3</span></button>
+  </div>
+
+  <!-- Clipboard Sync Modal -->
+  <div id="modal-clipboard" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Leikepöydän synkronointi">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div class="modal-title">Leikepöydän synkronointi (Isäntä ↔ Virtuaalikone)</div>
+        <button id="btn-clip-close" class="btn btn-sm" type="button">Sulje</button>
+      </div>
+      <div class="drawer-note">
+        VNC-leikepöytä synkronoidaan automaattisesti, kun vieraskone tukee sitä. Jos vieras ei tue VNC-leikepöytää (esim. BIOS, Windowsin kirjautuminen tai Alpine), käytä "Kirjoita näppäimillä".
+      </div>
+      <textarea id="clip-textarea" class="modal-textarea" placeholder="Liitä tähän tekstiä lähetettäväksi vieraskoneelle tai kopioi vieraskoneen leikepöytä..."></textarea>
+      <div class="field-row" style="justify-content:space-between;">
+        <div class="field-row">
+          <button id="btn-clip-send-vnc" class="btn btn-primary btn-sm" type="button">Lähetä leikepöytä (VNC)</button>
+          <button id="btn-clip-type" class="btn btn-success btn-sm" type="button">Kirjoita näppäimillä</button>
+        </div>
+        <div class="field-row">
+          <button id="btn-clip-read-host" class="btn btn-sm" type="button">Lue isännältä</button>
+          <button id="btn-clip-copy-host" class="btn btn-sm" type="button">Kopioi isäntään</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Shared Files & Drag-and-Drop Modal -->
+  <div id="modal-shared" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Jaetut tiedostot">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div class="modal-title">Jaetut tiedostot &amp; Drag &amp; Drop -siirto</div>
+        <button id="btn-shared-close" class="btn btn-sm" type="button">Sulje</button>
+      </div>
+      <div id="shared-offline-note" class="x86-banner hidden">
+        Live-jakokansio (<code>http://10.0.2.2:&lt;port&gt;/shared/</code>) vaatii <code>python3 portable/isovm.py</code> -palvelimen. Offline-tilassa Drag &amp; Drop tukee suoraan <code>.isosnap</code>- ja <code>.isodisk</code>-tiedostoja.
+      </div>
+      <div id="shared-online-box">
+        <div class="drawer-note" style="margin-bottom:6px;">
+          Avaa tämä osoite Ubuntu- tai Windows-virtuaalikoneen selaimessa (tai <code>curl</code>/<code>wget</code>:llä) ladataksesi jaettuja tiedostoja tai lähettääksesi tiedostoja takaisin isäntäkoneelle — 0 ajuria!
+        </div>
+        <div class="field-row" style="margin-bottom:10px;">
+          <input id="shared-guest-url" class="text-input" type="text" readonly value="http://10.0.2.2/shared/">
+          <button id="btn-shared-copy-url" class="btn btn-sm" type="button">Kopioi URL</button>
+          <button id="btn-shared-type-url" class="btn btn-sm btn-primary" type="button" title="Kirjoita osoite suoraan vieraan osoiteriville/konsoliin">Kirjoita vieraalle</button>
+        </div>
+        <div class="field-row" style="justify-content:space-between;margin-bottom:8px;">
+          <div class="field-row">
+            <button id="btn-shared-upload" class="btn btn-primary btn-sm" type="button">+ Lisää tiedostoja</button>
+            <input id="file-shared-up" type="file" multiple class="sr-only">
+            <button id="btn-shared-refresh" class="btn btn-sm" type="button">Päivitä lista</button>
+          </div>
+          <span class="drawer-note" style="font-size:11px;">Voit myös pudottaa tiedostoja mihin tahansa ikkunaan!</span>
+        </div>
+        <div id="shared-file-list" class="shared-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Smart Drag & Drop Overlay -->
+  <div id="drop-overlay" class="drop-overlay hidden">
+    <h2>Pudota tiedosto Hypermachineen</h2>
+    <p><strong>.isosnap</strong> palauttaa snapshotin · <strong>.isodisk</strong> tuo virtuaalilevyn · <strong>.iso</strong> liittää asennusmedian · muut tiedostot lisätään suoraan live-jakokansioon (<code>10.0.2.2</code>)!</p>
+  </div>
 </div>
 
 <div id="toast-stack" class="toast-stack" aria-live="polite"></div>
@@ -1302,6 +1750,7 @@
   const $ = (id) => document.getElementById(id);
 
   const dom = {
+    appRoot: $('app-root'),
     brandSub: $('brand-sub'),
     osTabAlpine: $('os-tab-alpine'),
     osTabUbuntu: $('os-tab-ubuntu'),
@@ -1309,6 +1758,7 @@
     apiBadge: $('api-badge'),
     statusBadge: $('status-badge'),
     statusText: $('status-text'),
+    btnFullscreen: $('btn-fullscreen'),
     btnDrawer: $('btn-drawer'),
     btnDrawerClose: $('btn-drawer-close'),
     drawer: $('images-drawer'),
@@ -1353,6 +1803,13 @@
     fileDiskUp: $('file-disk-up'),
     btnClearSavedDisk: $('btn-clear-saved-disk'),
 
+    btnKeysMenu: $('btn-keys-menu'),
+    btnClipboard: $('btn-clipboard'),
+    btnShared: $('btn-shared'),
+    btnScreenshot: $('btn-screenshot'),
+    btnHudToggle: $('btn-hud-toggle'),
+    btnAudioMute: $('btn-audio-mute'),
+
     x86Banner: $('x86-banner'),
     x86CapsRow: $('x86-caps-row'),
     x86IsoCardTitle: $('x86-iso-card-title'),
@@ -1376,6 +1833,8 @@
     x86BootOrder: $('x86-boot-order'),
     x86DiskBus: $('x86-disk-bus'),
     x86NicModel: $('x86-nic-model'),
+    x86AudioMode: $('x86-audio-mode'),
+    x86VgaModel: $('x86-vga-model'),
     x86NetChk: $('x86-net-chk'),
     x86TpmChk: $('x86-tpm-chk'),
     x86DiskStatus: $('x86-disk-status'),
@@ -1404,8 +1863,10 @@
     btnTermCopy: $('btn-term-copy'),
     btnTermClear: $('btn-term-clear'),
     chkAutoscroll: $('chk-autoscroll'),
+    btnConsoleFs: $('btn-console-fs'),
 
     gpuPaneTitle: $('gpu-pane-title'),
+    gpuStage: $('gpu-stage'),
     gpuCanvas: $('gpu-canvas'),
     gpuOverlay: $('gpu-overlay'),
     gpuOverlayTitle: $('gpu-overlay-title'),
@@ -1415,6 +1876,66 @@
     btnOverlaySettings: $('btn-overlay-settings'),
     gpuResMeta: $('gpu-res-meta'),
     gpuFocusPill: $('gpu-focus-pill'),
+    selScaleMode: $('sel-scale-mode'),
+    btnRenderMode: $('btn-render-mode'),
+    selResMode: $('sel-res-mode'),
+    btnKbdCapture: $('btn-kbd-capture'),
+    btnPtrLock: $('btn-ptr-lock'),
+    btnGpuFs: $('btn-gpu-fs'),
+
+    fsHudTrigger: $('fs-hud-trigger'),
+    fsHud: $('fs-hud'),
+    fsHudOs: $('fs-hud-os'),
+    fsHudOsText: $('fs-hud-os-text'),
+    fsViewGpu: $('fs-view-gpu'),
+    fsViewConsole: $('fs-view-console'),
+    fsViewSplit: $('fs-view-split'),
+    fsBtnScale: $('fs-btn-scale'),
+    fsBtnRender: $('fs-btn-render'),
+    fsBtnCapture: $('fs-btn-capture'),
+    fsBtnPtrLock: $('fs-btn-ptrlock'),
+    fsBtnKeys: $('fs-btn-keys'),
+    fsBtnClip: $('fs-btn-clip'),
+    fsBtnShared: $('fs-btn-shared'),
+    fsBtnShot: $('fs-btn-shot'),
+    fsBtnHud: $('fs-btn-hud'),
+    fsBtnAudio: $('fs-btn-audio'),
+    fsBtnSnapSave: $('fs-btn-snap-save'),
+    fsBtnSnapLoad: $('fs-btn-snap-load'),
+    fsBtnNet: $('fs-btn-net'),
+    fsBtnReset: $('fs-btn-reset'),
+    fsBtnPin: $('fs-btn-pin'),
+    fsBtnExit: $('fs-btn-exit'),
+
+    perfHud: $('perf-hud'),
+    phudFps: $('phud-fps'),
+    phudSpeed: $('phud-speed'),
+    phudRes: $('phud-res'),
+    phudScale: $('phud-scale'),
+    phudNet: $('phud-net'),
+    phudFlags: $('phud-flags'),
+
+    keysDropdown: $('keys-dropdown'),
+    modalClipboard: $('modal-clipboard'),
+    btnClipClose: $('btn-clip-close'),
+    clipTextarea: $('clip-textarea'),
+    btnClipSendVnc: $('btn-clip-send-vnc'),
+    btnClipType: $('btn-clip-type'),
+    btnClipReadHost: $('btn-clip-read-host'),
+    btnClipCopyHost: $('btn-clip-copy-host'),
+
+    modalShared: $('modal-shared'),
+    btnSharedClose: $('btn-shared-close'),
+    sharedOfflineNote: $('shared-offline-note'),
+    sharedOnlineBox: $('shared-online-box'),
+    sharedGuestUrl: $('shared-guest-url'),
+    btnSharedCopyUrl: $('btn-shared-copy-url'),
+    btnSharedTypeUrl: $('btn-shared-type-url'),
+    btnSharedUpload: $('btn-shared-upload'),
+    fileSharedUp: $('file-shared-up'),
+    btnSharedRefresh: $('btn-shared-refresh'),
+    sharedFileList: $('shared-file-list'),
+    dropOverlay: $('drop-overlay'),
 
     statOs: $('stat-os'),
     statSpeedLabel: $('stat-speed-label'),
@@ -1648,11 +2169,125 @@
     net_enabled: true,
     vnc_ready: false,
     accel: null,
+    audio_mode: 'browser',
+    vga_model: 'virtio',
     uptime_sec: 0,
     disk_bytes: 0,
     last_error: ''
   };
   let scannedMedia = [];
+  let sharedState = {
+    files: [],
+    guest_url: '',
+    host_url: '',
+    shared_dir: ''
+  };
+  let currentViewMode = 'split';
+  let displayPrefs = (() => {
+    const def = { scaleMode: 'fit', renderMode: 'pixelated', showHud: false, resMode: 'auto', audioMuted: false };
+    try {
+      const raw = localStorage.getItem('hypermachine_display_prefs_v1');
+      if (raw) Object.assign(def, JSON.parse(raw));
+    } catch (_) {}
+    return def;
+  })();
+  function saveDisplayPrefs() {
+    try {
+      localStorage.setItem('hypermachine_display_prefs_v1', JSON.stringify(displayPrefs));
+    } catch (_) {}
+  }
+  let isFullscreen = false;
+  let fsHudPinned = false;
+  let fsHudHideTimer = null;
+  let keyboardCaptureEnabled = false;
+  let pointerLocked = false;
+  let virtualPtrX = 0;
+  let virtualPtrY = 0;
+  let guestClipboardText = '';
+  let fpsFrameAccum = 0;
+  let fpsWindowStart = performance.now();
+  let currentFps = 0;
+  let currentMipsVal = 0;
+  let dynamicResizeTimer = null;
+
+  const WASM_MAX_AUTO_RAM_MB = 1024;
+  let detectedHostRamMb = null;
+  let defaultHostHalfRamMb = null;
+  let defaultWasmRamMb = 512;
+
+  function detectBrowserEstimatedHostRamMb() {
+    const devMemGb = typeof navigator !== 'undefined' && typeof navigator.deviceMemory === 'number'
+      ? navigator.deviceMemory
+      : 0;
+    if (devMemGb > 0) {
+      return Math.round(devMemGb * 1024);
+    }
+    return null;
+  }
+
+  function formatRamOptionLabel(mb) {
+    if (mb >= 1024 && mb % 1024 === 0) return `${mb / 1024} GiB`;
+    if (mb >= 1024) return `${(mb / 1024).toFixed(1)} GiB (${mb} MiB)`;
+    return `${mb} MiB`;
+  }
+
+  function setSelectRamValue(selectEl, targetMb) {
+    if (!selectEl || !Number.isFinite(targetMb) || targetMb <= 0) return;
+    const mb = Math.round(targetMb);
+    const strVal = String(mb);
+    let existing = Array.from(selectEl.options).find((o) => o.value === strVal);
+    if (!existing) {
+      existing = document.createElement('option');
+      existing.value = strVal;
+      existing.textContent = formatRamOptionLabel(mb);
+      // Insert in ascending numeric order
+      const nextOpt = Array.from(selectEl.options).find((o) => parseInt(o.value, 10) > mb);
+      if (nextOpt) {
+        selectEl.insertBefore(existing, nextOpt);
+      } else {
+        selectEl.appendChild(existing);
+      }
+    }
+    selectEl.value = strVal;
+  }
+
+  function applyHostRamDefaults(hostRamMb, serverHalfRamMb, serverWasmRamMb) {
+    const hostMb = (typeof hostRamMb === 'number' && hostRamMb > 0)
+      ? Math.round(hostRamMb)
+      : detectBrowserEstimatedHostRamMb();
+    detectedHostRamMb = hostMb;
+
+    const halfMb = (typeof serverHalfRamMb === 'number' && serverHalfRamMb > 0)
+      ? Math.round(serverHalfRamMb)
+      : (hostMb ? Math.max(64, Math.min(32768, Math.floor(hostMb / 2))) : null);
+    defaultHostHalfRamMb = halfMb;
+
+    const wasmMb = (typeof serverWasmRamMb === 'number' && serverWasmRamMb > 0)
+      ? Math.round(serverWasmRamMb)
+      : (halfMb ? Math.max(128, Math.min(WASM_MAX_AUTO_RAM_MB, halfMb)) : 512);
+    defaultWasmRamMb = wasmMb;
+
+    if (!osProfiles.alpine._fromServer) {
+      osProfiles.alpine.ram_mb = wasmMb;
+    }
+    if (halfMb) {
+      if (!osProfiles.ubuntu._fromServer) {
+        osProfiles.ubuntu.ram_mb = Math.max(512, Math.min(32768, halfMb));
+      }
+      if (!osProfiles.windows._fromServer) {
+        osProfiles.windows.ram_mb = Math.max(1024, Math.min(32768, halfMb));
+      }
+    }
+
+    const alpineTarget = (osProfiles.alpine && osProfiles.alpine.ram_mb) ? osProfiles.alpine.ram_mb : wasmMb;
+    setSelectRamValue(dom.selRam, alpineTarget);
+    if (!vmInitialized) {
+      activeRamMb = parseInt(dom.selRam.value, 10) || wasmMb;
+      if (dom.statRam && !isX86Mode()) {
+        dom.statRam.textContent = activeRamMb + ' MiB';
+      }
+    }
+  }
 
   const WINDOWS_PRESETS = {
     win11: { ram_mb: 4096, cpus: 4, disk_gb: 64, firmware: 'uefi', disk_bus: 'sata', nic_model: 'e1000e', tpm_enabled: true },
@@ -1663,13 +2298,14 @@
   let osProfiles = {
     alpine: {
       id: 'alpine', name: 'Alpine Linux (RV64)', engine: 'wasm-rv64', guest_os: 'linux',
-      preset: 'alpine-rv64', ram_mb: 256, cpus: 1, disk_gb: 16, net_enabled: false
+      preset: 'alpine-rv64', ram_mb: 512, cpus: 1, disk_gb: 16, net_enabled: false
     },
     ubuntu: {
       id: 'ubuntu', name: 'Ubuntu (x86_64)', engine: 'qemu-x86_64', guest_os: 'linux',
       preset: 'ubuntu', ram_mb: 2048, cpus: 2, disk_gb: 32, disk_path: '', iso_path: '',
       drivers_iso_path: '', firmware: 'uefi', disk_bus: 'virtio', nic_model: 'virtio',
       tpm_enabled: false, net_enabled: true, accel: 'auto', boot_order: 'auto',
+      audio_mode: 'browser', vga_model: 'virtio',
       disk_exists: false, disk_bytes: 0
     },
     windows: {
@@ -1677,6 +2313,7 @@
       preset: 'win11', ram_mb: 4096, cpus: 4, disk_gb: 64, disk_path: '', iso_path: '',
       drivers_iso_path: '', firmware: 'uefi', disk_bus: 'sata', nic_model: 'e1000e',
       tpm_enabled: true, net_enabled: true, accel: 'auto', boot_order: 'auto',
+      audio_mode: 'browser', vga_model: 'std',
       disk_exists: false, disk_bytes: 0
     }
   };
@@ -1738,10 +2375,22 @@
         if (info && info.x86_caps) x86Caps = info.x86_caps;
         if (info && info.profiles) {
           for (const k of Object.keys(info.profiles)) {
-            osProfiles[k] = Object.assign({}, osProfiles[k] || {}, info.profiles[k]);
+            osProfiles[k] = Object.assign({}, osProfiles[k] || {}, info.profiles[k], { _fromServer: true });
+          }
+        }
+        applyHostRamDefaults(
+          info ? info.host_ram_mb : null,
+          info ? info.default_ram_mb : null,
+          info ? info.default_wasm_ram_mb : null
+        );
+        if (info && info.config && typeof info.config.ram_mb === 'number' && info.config.ram_mb > 0) {
+          setSelectRamValue(dom.selRam, info.config.ram_mb);
+          if (!vmInitialized) {
+            activeRamMb = parseInt(dom.selRam.value, 10) || defaultWasmRamMb;
           }
         }
         if (info && info.active_x86) x86State = info.active_x86;
+        if (info && info.shared) sharedState = info.shared;
         dom.apiBadge.textContent = x86Caps.available
           ? `Palvelin · QEMU (${(x86Caps.recommended_accel || 'tcg').toUpperCase()})`
           : 'Paikallinen palvelin';
@@ -2238,7 +2887,7 @@
   let lastSnapshotTime = null;
   let lastFbGen = 0;
   let cachedImgData = null;
-  let activeRamMb = 256;
+  let activeRamMb = 512;
   let resetDiskOnNextBoot = false;
 
   // Stats tracking
@@ -2353,6 +3002,72 @@
     return null;
   }
 
+  class WebAudioPlayer {
+    constructor() {
+      this.ctx = null;
+      this.gain = null;
+      this.muted = Boolean(displayPrefs.audioMuted);
+      this.sampleRate = 44100;
+      this.channels = 2;
+      this.nextTime = 0;
+    }
+
+    ensureContext() {
+      if (typeof AudioContext === 'undefined' && typeof webkitAudioContext === 'undefined') {
+        return null;
+      }
+      if (!this.ctx) {
+        const Ctor = window.AudioContext || window.webkitAudioContext;
+        this.ctx = new Ctor({ sampleRate: this.sampleRate });
+        this.gain = this.ctx.createGain();
+        this.gain.gain.value = this.muted ? 0 : 1;
+        this.gain.connect(this.ctx.destination);
+      }
+      if (this.ctx.state === 'suspended') {
+        this.ctx.resume().catch(() => {});
+      }
+      return this.ctx;
+    }
+
+    setMuted(muted) {
+      this.muted = Boolean(muted);
+      if (this.gain && this.ctx) {
+        this.gain.gain.setValueAtTime(this.muted ? 0 : 1, this.ctx.currentTime);
+      }
+    }
+
+    resetTiming() {
+      this.nextTime = 0;
+    }
+
+    pushPcmS16Le(bytes) {
+      if (!bytes || bytes.byteLength < 4 || this.muted) return;
+      const ctx = this.ensureContext();
+      if (!ctx || ctx.state !== 'running') return;
+      const frames = Math.floor(bytes.byteLength / 4);
+      if (frames <= 0) return;
+      const audioBuf = ctx.createBuffer(2, frames, this.sampleRate);
+      const left = audioBuf.getChannelData(0);
+      const right = audioBuf.getChannelData(1);
+      const dv = new DataView(bytes.buffer, bytes.byteOffset, frames * 4);
+      for (let i = 0; i < frames; i++) {
+        left[i] = dv.getInt16(i * 4, true) / 32768.0;
+        right[i] = dv.getInt16(i * 4 + 2, true) / 32768.0;
+      }
+      const src = ctx.createBufferSource();
+      src.buffer = audioBuf;
+      src.connect(this.gain);
+      const now = ctx.currentTime;
+      if (this.nextTime < now + 0.015 || this.nextTime > now + 0.4) {
+        this.nextTime = now + 0.04;
+      }
+      src.start(this.nextTime);
+      this.nextTime += audioBuf.duration;
+    }
+  }
+
+  const webAudioPlayer = new WebAudioPlayer();
+
   class RfbVncClient {
     constructor(canvas, ctx, callbacks = {}) {
       this.canvas = canvas;
@@ -2376,6 +3091,14 @@
       this.curRect = null;
       this.needNameLen = 0;
       this.skipBytes = 0;
+      this.cutLen = 0;
+      this.extScreenCount = 0;
+      this.screens = [];
+      this.supportsExtendedDesktopSize = false;
+      this.qemuSubType = 0;
+      this.qemuAudioOp = 0;
+      this.qemuAudioLen = 0;
+      this.audioRequested = false;
       this.rectImgData = null;
       this.retryTimer = null;
       this.shouldReconnect = false;
@@ -2393,6 +3116,9 @@
       this.connected = false;
       this.frameCount = 0;
       this.btnMask = 0;
+      this.supportsExtendedDesktopSize = false;
+      this.screens = [];
+      this.audioRequested = false;
 
       const ws = new WebSocket(url);
       ws.binaryType = 'arraybuffer';
@@ -2528,8 +3254,8 @@
       pf[16] = 16; // blue-shift
       this._send(pf);
 
-      // SetEncodings: Raw (0), CopyRect (1), DesktopSize (-223)
-      const encodings = [0, 1, -223];
+      // SetEncodings: Raw (0), CopyRect (1), DesktopSize (-223), ExtendedDesktopSize (-308), QEMU Audio (-259)
+      const encodings = [0, 1, -223, -308, -259];
       const enc = new Uint8Array(4 + encodings.length * 4);
       const dv = new DataView(enc.buffer);
       enc[0] = 2; // SetEncodings
@@ -2539,7 +3265,84 @@
       }
       this._send(enc);
 
+      // Request browser WebAudio stream if QEMU was started with audio_mode === 'browser'
+      if (x86State.audio_mode === 'browser' && !displayPrefs.audioMuted) {
+        this.enableAudio(true);
+      }
+
       this._requestUpdate(false);
+    }
+
+    enableAudio(enabled) {
+      if (!this.ready) return;
+      this.audioRequested = Boolean(enabled);
+      if (enabled) {
+        // Set audio format: S16 LE (3), 2 channels, 44100 Hz
+        const fmt = new Uint8Array(10);
+        const dv = new DataView(fmt.buffer);
+        fmt[0] = 255; // QEMU Client Message
+        fmt[1] = 1;   // Audio submessage
+        dv.setUint16(2, 2, false); // Op 2 = Set Format
+        fmt[4] = 3;   // Sample format S16
+        fmt[5] = 2;   // Stereo
+        dv.setUint32(6, 44100, false);
+        this._send(fmt);
+
+        // Enable audio stream (Op 0)
+        const en = new Uint8Array(4);
+        en[0] = 255;
+        en[1] = 1;
+        en[2] = 0;
+        en[3] = 0;
+        this._send(en);
+      } else {
+        // Disable audio stream (Op 1)
+        const dis = new Uint8Array(4);
+        dis[0] = 255;
+        dis[1] = 1;
+        dis[2] = 0;
+        dis[3] = 1;
+        this._send(dis);
+      }
+    }
+
+    setDesktopSize(width, height) {
+      if (!this.ready || !this.supportsExtendedDesktopSize) return false;
+      const w = Math.max(640, Math.min(3840, Math.round(width) & ~7));
+      const h = Math.max(480, Math.min(2160, Math.round(height) & ~1));
+      if (w === this.fbW && h === this.fbH) return false;
+      const scr = this.screens[0] || { id: 0, flags: 0 };
+      const msg = new Uint8Array(8 + 16);
+      const dv = new DataView(msg.buffer);
+      msg[0] = 251; // SetDesktopSize
+      msg[1] = 0;
+      dv.setUint16(2, w, false);
+      dv.setUint16(4, h, false);
+      msg[6] = 1; // number of screens
+      msg[7] = 0;
+      dv.setUint32(8, scr.id >>> 0, false);
+      dv.setUint16(12, 0, false);
+      dv.setUint16(14, 0, false);
+      dv.setUint16(16, w, false);
+      dv.setUint16(18, h, false);
+      dv.setUint32(20, scr.flags >>> 0, false);
+      this._send(msg);
+      return true;
+    }
+
+    sendClientCutText(text) {
+      if (!this.ready || typeof text !== 'string') return;
+      const bytes = new Uint8Array(text.length);
+      for (let i = 0; i < text.length; i++) {
+        const code = text.charCodeAt(i);
+        bytes[i] = code <= 0xff ? code : 0x3f;
+      }
+      const msg = new Uint8Array(8 + bytes.length);
+      const dv = new DataView(msg.buffer);
+      msg[0] = 6; // ClientCutText
+      dv.setUint32(4, bytes.length, false);
+      msg.set(bytes, 8);
+      this._send(msg);
     }
 
     _resizeCanvas(w, h) {
@@ -2622,6 +3425,8 @@
             // Bell: no payload
           } else if (t === 3) {
             this.state = 'cut_header';
+          } else if (t === 255) {
+            this.state = 'qemu_msg_header';
           } else {
             // Unknown server message — reconnect cleanly
             this.disconnect(false);
@@ -2648,6 +3453,8 @@
           if (enc === -223) {
             this._resizeCanvas(w, h);
             this._finishRect();
+          } else if (enc === -308) {
+            this.state = 'ext_desktop_header';
           } else if (enc === 0) {
             this.state = 'rect_raw';
           } else if (enc === 1) {
@@ -2656,6 +3463,32 @@
             this.disconnect(false);
             return;
           }
+        } else if (this.state === 'ext_desktop_header') {
+          if (this._avail() < 4) return;
+          this.extScreenCount = this._u8();
+          this._take(3); // padding
+          this.state = 'ext_desktop_screens';
+        } else if (this.state === 'ext_desktop_screens') {
+          const need = this.extScreenCount * 16;
+          if (this._avail() < need) return;
+          const screens = [];
+          for (let i = 0; i < this.extScreenCount; i++) {
+            const id = this._u32();
+            const sx = this._u16();
+            const sy = this._u16();
+            const sw = this._u16();
+            const sh = this._u16();
+            const flags = this._u32();
+            screens.push({ id, x: sx, y: sy, width: sw, height: sh, flags });
+          }
+          this.screens = screens;
+          const firstInit = !this.supportsExtendedDesktopSize;
+          this.supportsExtendedDesktopSize = true;
+          this._resizeCanvas(this.curRect.w, this.curRect.h);
+          if (firstInit && this.cb.onExtendedResizeReady) {
+            this.cb.onExtendedResizeReady();
+          }
+          this._finishRect();
         } else if (this.state === 'rect_raw') {
           const r = this.curRect;
           const byteLen = r.w * r.h * 4;
@@ -2691,8 +3524,46 @@
         } else if (this.state === 'cut_header') {
           if (this._avail() < 7) return;
           this._take(3);
-          this.skipBytes = this._u32();
-          this.state = 'skip_bytes';
+          this.cutLen = this._u32();
+          this.state = 'cut_body';
+        } else if (this.state === 'cut_body') {
+          if (this._avail() < this.cutLen) return;
+          const raw = this._take(this.cutLen);
+          let txt = '';
+          for (let i = 0; i < raw.length; i++) {
+            txt += String.fromCharCode(raw[i]);
+          }
+          if (this.cb.onClipboard) this.cb.onClipboard(txt);
+          this.state = 'msg_type';
+        } else if (this.state === 'qemu_msg_header') {
+          if (this._avail() < 3) return;
+          this.qemuSubType = this._u8();
+          this.qemuAudioOp = this._u16();
+          if (this.qemuSubType === 1) {
+            if (this.qemuAudioOp === 0) {
+              if (this.cb.onAudioEnd) this.cb.onAudioEnd();
+              this.state = 'msg_type';
+            } else if (this.qemuAudioOp === 1) {
+              if (this.cb.onAudioBegin) this.cb.onAudioBegin();
+              this.state = 'msg_type';
+            } else if (this.qemuAudioOp === 2) {
+              this.state = 'qemu_audio_len';
+            } else {
+              this.state = 'msg_type';
+            }
+          } else {
+            this.disconnect(false);
+            return;
+          }
+        } else if (this.state === 'qemu_audio_len') {
+          if (this._avail() < 4) return;
+          this.qemuAudioLen = this._u32();
+          this.state = 'qemu_audio_data';
+        } else if (this.state === 'qemu_audio_data') {
+          if (this._avail() < this.qemuAudioLen) return;
+          const pcm = this._take(this.qemuAudioLen);
+          if (this.cb.onAudioPcm) this.cb.onAudioPcm(pcm);
+          this.state = 'msg_type';
         } else if (this.state === 'skip_bytes') {
           if (this._avail() < this.skipBytes) return;
           this._take(this.skipBytes);
@@ -2757,13 +3628,40 @@
     onReady(w, h) {
       dom.gpuOverlay.classList.add('hidden');
       dom.gpuResMeta.textContent = `${w}×${h} · x86_64 VNC`;
+      updateCanvasDisplaySize();
     },
     onResize(w, h) {
       dom.gpuResMeta.textContent = `${w}×${h} · x86_64 VNC`;
+      updateCanvasDisplaySize();
+    },
+    onExtendedResizeReady() {
+      scheduleDynamicResize(250);
     },
     onFrame(count, w, h) {
+      fpsFrameAccum++;
       dom.gpuOverlay.classList.add('hidden');
       dom.gpuResMeta.textContent = `${w}×${h} · kehys #${count}`;
+    },
+    onClipboard(txt) {
+      guestClipboardText = txt;
+      if (dom.clipTextarea && !dom.modalClipboard.classList.contains('hidden')) {
+        dom.clipTextarea.value = txt;
+      }
+      if (txt && navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(txt).catch(() => {});
+      }
+      if (txt) {
+        showToast(`Vieraskoneen leikepöytä päivitetty (${txt.length} merkkiä).`, 'info', 2200);
+      }
+    },
+    onAudioBegin() {
+      webAudioPlayer.resetTiming();
+    },
+    onAudioEnd() {
+      webAudioPlayer.resetTiming();
+    },
+    onAudioPcm(pcm) {
+      webAudioPlayer.pushPcmS16Le(pcm);
     },
     onDisconnect() {
       if (isX86Mode() && !x86State.running) {
@@ -2788,10 +3686,12 @@
     const h = wasmExports.isovm_fb_height() >>> 0;
     if (w === 0 || h === 0 || len < w * h * 4) return;
 
-    if (dom.gpuCanvas.width !== w || dom.gpuCanvas.height !== h || !cachedImgData) {
+    const sizeChanged = dom.gpuCanvas.width !== w || dom.gpuCanvas.height !== h || !cachedImgData;
+    if (sizeChanged) {
       dom.gpuCanvas.width = w;
       dom.gpuCanvas.height = h;
       cachedImgData = gpuCtx.createImageData(w, h);
+      updateCanvasDisplaySize();
     }
 
     const ptr = wasmExports.isovm_fb_ptr() >>> 0;
@@ -2800,6 +3700,7 @@
     gpuCtx.putImageData(cachedImgData, 0, 0);
 
     lastFbGen = gen;
+    fpsFrameAccum++;
     dom.gpuResMeta.textContent = `${w}×${h} · kehys #${gen}`;
     if (gen > 0) dom.gpuOverlay.classList.add('hidden');
   }
@@ -2898,12 +3799,20 @@
 
     const now = performance.now();
     if (now - statLastTime >= 400) {
+      const fpsDt = (now - fpsWindowStart) / 1000;
+      if (fpsDt > 0) {
+        currentFps = fpsFrameAccum / fpsDt;
+        fpsFrameAccum = 0;
+        fpsWindowStart = now;
+      }
+
       if (!isX86Mode()) {
         const insns = getTotalInstructions();
         const dtSec = (now - statLastTime) / 1000;
         const mips = vmRunning && !vmPaused && dtSec > 0
           ? Math.max(0, (insns - statLastInsns) / dtSec / 1e6)
           : 0;
+        currentMipsVal = mips;
         statLastTime = now;
         statLastInsns = insns;
 
@@ -2927,6 +3836,10 @@
           : 'Pysäytetty';
         const dBytes = x86State.running ? (x86State.disk_bytes || 0) : (prof.disk_bytes || 0);
         dom.statDisk.textContent = `${formatBytes(dBytes)} / ${prof.disk_gb || 32} GiB`;
+      }
+
+      if (displayPrefs.showHud) {
+        updatePerfHud();
       }
     }
 
@@ -3104,6 +4017,9 @@
     dom.btnSnapUp.classList.toggle('hidden', x86);
     dom.tbWasmDisk.classList.toggle('hidden', x86);
     dom.tbX86Media.classList.toggle('hidden', !x86);
+    dom.selResMode.classList.toggle('hidden', !x86);
+    dom.btnAudioMute.classList.toggle('hidden', !x86);
+    dom.fsBtnAudio.classList.toggle('hidden', !x86);
     dom.drawerWasmPanel.classList.toggle('hidden', x86);
     dom.drawerX86Panel.classList.toggle('hidden', !x86);
     dom.x86DrvCard.classList.toggle('hidden', activeOsId !== 'windows');
@@ -3163,6 +4079,7 @@
     updateNetworkUi();
     updateOsTabsUi();
     updateOverlayForActiveOs();
+    syncDisplayControlsUi();
   }
 
   /* =========================================================================
@@ -3247,7 +4164,10 @@
     const p = currentProfile();
     renderX86CapsAndBanner();
 
-    dom.selX86Ram.value = String(p.ram_mb || (activeOsId === 'windows' ? 4096 : 2048));
+    setSelectRamValue(
+      dom.selX86Ram,
+      p.ram_mb || defaultHostHalfRamMb || (activeOsId === 'windows' ? 4096 : 2048)
+    );
     dom.selX86Cpus.value = String(p.cpus || 2);
     if (activeOsId === 'windows') {
       dom.selWinPreset.value = p.preset || 'win11';
@@ -3272,6 +4192,8 @@
     dom.x86BootOrder.value = p.boot_order || 'auto';
     dom.x86DiskBus.value = p.disk_bus || (activeOsId === 'windows' ? 'sata' : 'virtio');
     dom.x86NicModel.value = p.nic_model || (activeOsId === 'windows' ? 'e1000e' : 'virtio');
+    if (dom.x86AudioMode) dom.x86AudioMode.value = p.audio_mode || 'browser';
+    if (dom.x86VgaModel) dom.x86VgaModel.value = p.vga_model || (activeOsId === 'windows' ? 'std' : 'virtio');
     dom.x86NetChk.checked = p.net_enabled !== false;
     dom.x86TpmChk.checked = Boolean(p.tpm_enabled);
 
@@ -3297,6 +4219,8 @@
       boot_order: dom.x86BootOrder.value,
       disk_bus: dom.x86DiskBus.value,
       nic_model: dom.x86NicModel.value,
+      audio_mode: dom.x86AudioMode ? dom.x86AudioMode.value : 'browser',
+      vga_model: dom.x86VgaModel ? dom.x86VgaModel.value : (activeOsId === 'windows' ? 'std' : 'virtio'),
       net_enabled: dom.x86NetChk.checked,
       tpm_enabled: dom.x86TpmChk.checked
     };
@@ -3576,7 +4500,7 @@
         }
       }
 
-      const ramMb = parseInt(dom.selRam.value, 10) || 256;
+      const ramMb = parseInt(dom.selRam.value, 10) || defaultWasmRamMb;
       const cpuMode = parseInt(dom.selCpu.value, 10) || 0;
       const [seedLo, seedHi] = generateSeed64();
 
@@ -3607,8 +4531,13 @@
       dom.gpuOverlay.classList.remove('hidden');
       dom.gpuResMeta.textContent = `${wasmExports.isovm_fb_width() >>> 0}×${wasmExports.isovm_fb_height() >>> 0}`;
 
+      const hostRamNote = detectedHostRamMb
+        ? (defaultHostHalfRamMb && defaultHostHalfRamMb > WASM_MAX_AUTO_RAM_MB && ramMb === WASM_MAX_AUTO_RAM_MB
+          ? ` (isäntä ${detectedHostRamMb} MiB, puolet ${defaultHostHalfRamMb} MiB -> Wasm32-raja ${WASM_MAX_AUTO_RAM_MB} MiB)`
+          : ` (isäntä ${detectedHostRamMb} MiB)`)
+        : '';
       terminal.writeSystemLine(
-        `[IsoVM] Käynnistetty: RV64GC · ${ramMb} MiB RAM · ${cpuMode ? 'BlockCache' : 'Interpreter'} · ${DEFAULT_DISK_GB} GiB sparse .isodisk`
+        `[IsoVM] Käynnistetty: RV64GC · ${ramMb} MiB RAM${hostRamNote} · ${cpuMode ? 'BlockCache' : 'Interpreter'} · ${DEFAULT_DISK_GB} GiB sparse .isodisk`
       );
 
       setProgress('');
@@ -3934,7 +4863,7 @@
   });
 
   dom.serialTerm.addEventListener('keydown', (e) => {
-    if (e.key === 'F5' || e.key === 'F6' || e.key === 'F7' || e.key === 'F8') return;
+    if (e.key === 'F5' || e.key === 'F6' || e.key === 'F7' || e.key === 'F8' || e.key === 'F11' || e.key === 'F12') return;
     if (e.metaKey) return;
 
     // Allow Ctrl+Shift+C / Ctrl+Shift+V for browser copy/paste
@@ -4028,7 +4957,11 @@
   });
 
   dom.gpuCanvas.addEventListener('keydown', (e) => {
-    if (e.key === 'F5' || e.key === 'F6' || e.key === 'F7' || e.key === 'F8') return;
+    // Ctrl+Shift+G always toggles keyboard capture; Ctrl+Shift+H toggles perf HUD.
+    if (e.ctrlKey && e.shiftKey && (e.code === 'KeyG' || e.code === 'KeyH')) return;
+    if (!keyboardCaptureEnabled && (e.key === 'F5' || e.key === 'F6' || e.key === 'F7' || e.key === 'F8' || e.key === 'F11' || e.key === 'F12')) {
+      return;
+    }
     if (isX86Mode()) {
       if (!vncClient.ready) return;
       const ks = domEventToX11Keysym(e);
@@ -4048,7 +4981,10 @@
   });
 
   dom.gpuCanvas.addEventListener('keyup', (e) => {
-    if (e.key === 'F5' || e.key === 'F6' || e.key === 'F7' || e.key === 'F8') return;
+    if (e.ctrlKey && e.shiftKey && (e.code === 'KeyG' || e.code === 'KeyH')) return;
+    if (!keyboardCaptureEnabled && (e.key === 'F5' || e.key === 'F6' || e.key === 'F7' || e.key === 'F8' || e.key === 'F11' || e.key === 'F12')) {
+      return;
+    }
     if (isX86Mode()) {
       if (!vncClient.ready) return;
       const ks = domEventToX11Keysym(e);
@@ -4067,17 +5003,29 @@
     }
   });
 
-  function canvasCoords(e) {
-    const rect = dom.gpuCanvas.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return null;
+  function currentFbDims() {
     const fbW = isX86Mode()
       ? (vncClient.fbW || dom.gpuCanvas.width || DEFAULT_FB_W)
       : ((wasmExports && vmInitialized ? (wasmExports.isovm_fb_width() >>> 0) : 0) || dom.gpuCanvas.width || DEFAULT_FB_W);
     const fbH = isX86Mode()
       ? (vncClient.fbH || dom.gpuCanvas.height || DEFAULT_FB_H)
       : ((wasmExports && vmInitialized ? (wasmExports.isovm_fb_height() >>> 0) : 0) || dom.gpuCanvas.height || DEFAULT_FB_H);
+    return { fbW, fbH };
+  }
+
+  function canvasCoords(e) {
+    const { fbW, fbH } = currentFbDims();
+    if (pointerLocked) {
+      virtualPtrX = Math.max(0, Math.min(fbW - 1, virtualPtrX + (e.movementX || 0)));
+      virtualPtrY = Math.max(0, Math.min(fbH - 1, virtualPtrY + (e.movementY || 0)));
+      return { x: Math.round(virtualPtrX), y: Math.round(virtualPtrY), fbW, fbH };
+    }
+    const rect = dom.gpuCanvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
     const x = Math.max(0, Math.min(fbW - 1, Math.round(((e.clientX - rect.left) / rect.width) * fbW)));
     const y = Math.max(0, Math.min(fbH - 1, Math.round(((e.clientY - rect.top) / rect.height) * fbH)));
+    virtualPtrX = x;
+    virtualPtrY = y;
     return { x, y, fbW, fbH };
   }
 
@@ -4100,6 +5048,10 @@
 
   dom.gpuCanvas.addEventListener('mousedown', (e) => {
     dom.gpuCanvas.focus();
+    // Unlock WebAudio context on first user click inside VM canvas
+    if (isX86Mode() && x86State.audio_mode === 'browser' && !displayPrefs.audioMuted) {
+      webAudioPlayer.ensureContext();
+    }
     const pt = canvasCoords(e);
     if (isX86Mode()) {
       if (pt && vncClient.ready) {
@@ -4147,8 +5099,21 @@
     e.preventDefault();
   });
 
-  // Global VM Hotkeys: F5, F6, F7, F8
+  // Global VM Hotkeys: Ctrl+Shift+G (capture), Ctrl+Shift+H (HUD), F5..F8, F11 (fullscreen), F12 (screenshot)
   window.addEventListener('keydown', (e) => {
+    if (e.ctrlKey && e.shiftKey && e.code === 'KeyG') {
+      e.preventDefault();
+      setKeyboardCapture(!keyboardCaptureEnabled);
+      return;
+    }
+    if (e.ctrlKey && e.shiftKey && e.code === 'KeyH') {
+      e.preventDefault();
+      togglePerfHud();
+      return;
+    }
+    if (keyboardCaptureEnabled && document.activeElement === dom.gpuCanvas) {
+      return;
+    }
     const activeReady = isX86Mode() ? x86State.running : vmInitialized;
     if (e.key === 'F5') {
       e.preventDefault();
@@ -4162,17 +5127,639 @@
     } else if (e.key === 'F8') {
       e.preventDefault();
       if (activeReady) resetVm();
+    } else if (e.key === 'F11') {
+      e.preventDefault();
+      toggleFullscreen();
+    } else if (e.key === 'F12') {
+      e.preventDefault();
+      takeScreenshot();
     }
+  });
+
+  /* =========================================================================
+   * 10b. Fullscreen, Auto-Hide HUD, Scaling, Dynamic Resize, Capture,
+   *      Key Combos, Screenshot, Performance HUD, Clipboard & Drag-and-Drop
+   * ========================================================================= */
+  const SCALE_LABELS = { fit: 'Sovita', fill: 'Täytä', native: '1:1' };
+  const SCALE_ORDER = ['fit', 'fill', 'native'];
+
+  function updateCanvasDisplaySize() {
+    const stage = dom.gpuStage;
+    const canvas = dom.gpuCanvas;
+    if (!stage || !canvas) return;
+    const pad = isFullscreen ? 0 : 20;
+    const availW = Math.max(64, stage.clientWidth - pad);
+    const availH = Math.max(64, stage.clientHeight - pad);
+    const fbW = Math.max(1, canvas.width || DEFAULT_FB_W);
+    const fbH = Math.max(1, canvas.height || DEFAULT_FB_H);
+
+    let cssW = availW;
+    let cssH = availH;
+    if (displayPrefs.scaleMode === 'fill') {
+      cssW = availW;
+      cssH = availH;
+    } else if (displayPrefs.scaleMode === 'native' && fbW <= availW && fbH <= availH) {
+      cssW = fbW;
+      cssH = fbH;
+    } else {
+      const scale = Math.min(availW / fbW, availH / fbH);
+      cssW = Math.max(1, Math.floor(fbW * scale));
+      cssH = Math.max(1, Math.floor(fbH * scale));
+    }
+    canvas.style.width = cssW + 'px';
+    canvas.style.height = cssH + 'px';
+    canvas.classList.toggle('render-smooth', displayPrefs.renderMode === 'smooth');
+  }
+
+  function scheduleDynamicResize(delayMs = 350) {
+    if (!isX86Mode() || !x86State.running || !vncClient.ready || !vncClient.supportsExtendedDesktopSize) {
+      return;
+    }
+    if (dynamicResizeTimer) clearTimeout(dynamicResizeTimer);
+    dynamicResizeTimer = setTimeout(() => {
+      dynamicResizeTimer = null;
+      if (!isX86Mode() || !x86State.running || !vncClient.ready) return;
+      if (displayPrefs.resMode === 'auto') {
+        const stage = dom.gpuStage;
+        if (!stage || stage.clientWidth < 320 || stage.clientHeight < 240) return;
+        const pad = isFullscreen ? 0 : 20;
+        const targetW = Math.max(640, stage.clientWidth - pad);
+        const targetH = Math.max(480, stage.clientHeight - pad);
+        vncClient.setDesktopSize(targetW, targetH);
+      } else {
+        const m = /^(\d+)x(\d+)$/.exec(displayPrefs.resMode);
+        if (m) {
+          vncClient.setDesktopSize(parseInt(m[1], 10), parseInt(m[2], 10));
+        }
+      }
+    }, delayMs);
+  }
+
+  function updatePerfHud() {
+    if (!displayPrefs.showHud) return;
+    const { fbW, fbH } = currentFbDims();
+    dom.phudFps.textContent = `${Math.round(currentFps)} FPS`;
+    dom.phudSpeed.textContent = isX86Mode()
+      ? `QEMU ${(x86State.accel || x86Caps.recommended_accel || 'tcg').toUpperCase()}`
+      : `${currentMipsVal.toFixed(2)} MIPS`;
+    dom.phudRes.textContent = `${fbW}×${fbH}`;
+    dom.phudScale.textContent = `${SCALE_LABELS[displayPrefs.scaleMode] || 'Sovita'} · ${displayPrefs.renderMode === 'smooth' ? 'Pehmeä' : 'Terävä'}`;
+    dom.phudNet.textContent = dom.statNet.textContent;
+    const flags = [];
+    if (isFullscreen) flags.push('FULL');
+    if (keyboardCaptureEnabled) flags.push('KBD');
+    if (pointerLocked) flags.push('PTR');
+    if (isX86Mode()) {
+      const am = x86State.audio_mode || currentProfile().audio_mode || 'browser';
+      flags.push(am === 'off' ? 'Ääni:OFF' : (displayPrefs.audioMuted ? 'Mykistetty' : (am === 'host' ? 'Ääni:Host' : 'Ääni:Web')));
+    }
+    dom.phudFlags.textContent = flags.join(' · ');
+  }
+
+  function syncDisplayControlsUi() {
+    const scaleLbl = SCALE_LABELS[displayPrefs.scaleMode] || 'Sovita';
+    const renderLbl = displayPrefs.renderMode === 'smooth' ? 'Pehmeä' : 'Terävä';
+    dom.selScaleMode.value = displayPrefs.scaleMode;
+    dom.btnRenderMode.textContent = renderLbl;
+    dom.selResMode.value = displayPrefs.resMode || 'auto';
+
+    dom.btnKbdCapture.className = keyboardCaptureEnabled ? 'btn btn-sm btn-warn' : 'btn btn-sm';
+    dom.btnKbdCapture.textContent = keyboardCaptureEnabled ? 'Kaapattu ✓' : 'Kaappaa';
+    dom.btnPtrLock.className = pointerLocked ? 'btn btn-sm btn-primary' : 'btn btn-sm';
+    dom.btnPtrLock.textContent = pointerLocked ? 'Lukittu ✓' : 'Hiirilukko';
+
+    dom.btnHudToggle.className = displayPrefs.showHud ? 'btn btn-primary' : 'btn';
+    dom.perfHud.classList.toggle('hidden', !displayPrefs.showHud);
+
+    const fsLabel = isFullscreen ? '⛶ Poistu <span class="kbd">F11</span>' : '⛶ Koko näyttö <span class="kbd">F11</span>';
+    dom.btnFullscreen.innerHTML = fsLabel;
+    dom.fsHudOsText.textContent = activeOsId === 'windows' ? 'Windows' : (activeOsId === 'ubuntu' ? 'Ubuntu' : 'Alpine');
+    dom.fsViewGpu.classList.toggle('active', currentViewMode === 'gpu');
+    dom.fsViewConsole.classList.toggle('active', currentViewMode === 'console');
+    dom.fsViewSplit.classList.toggle('active', currentViewMode === 'split');
+    dom.fsBtnScale.textContent = scaleLbl;
+    dom.fsBtnRender.textContent = renderLbl;
+    dom.fsBtnCapture.className = keyboardCaptureEnabled ? 'btn btn-sm btn-warn' : 'btn btn-sm';
+    dom.fsBtnCapture.textContent = keyboardCaptureEnabled ? 'Kaapattu ✓' : 'Kaappaa';
+    dom.fsBtnPtrLock.className = pointerLocked ? 'btn btn-sm btn-primary' : 'btn btn-sm';
+    dom.fsBtnHud.className = displayPrefs.showHud ? 'btn btn-sm btn-primary' : 'btn btn-sm';
+    dom.fsBtnPin.className = fsHudPinned ? 'btn btn-sm btn-primary' : 'btn btn-sm';
+    dom.fsBtnPin.textContent = fsHudPinned ? 'Kiinnitetty' : 'Kiinnitä';
+
+    const audioMode = (x86State.running && x86State.audio_mode) || currentProfile().audio_mode || 'browser';
+    if (audioMode === 'off') {
+      dom.btnAudioMute.textContent = 'Ääni: Pois';
+      dom.btnAudioMute.className = 'btn';
+      dom.fsBtnAudio.textContent = 'Ääni: Pois';
+      dom.fsBtnAudio.className = 'btn btn-sm';
+    } else if (audioMode === 'host') {
+      dom.btnAudioMute.textContent = 'Ääni: Isäntä';
+      dom.btnAudioMute.className = 'btn btn-success';
+      dom.fsBtnAudio.textContent = 'Ääni: Host';
+      dom.fsBtnAudio.className = 'btn btn-sm btn-success';
+    } else {
+      dom.btnAudioMute.textContent = displayPrefs.audioMuted ? 'Ääni: Mykistetty' : 'Ääni: Selain';
+      dom.btnAudioMute.className = displayPrefs.audioMuted ? 'btn btn-warn' : 'btn btn-success';
+      dom.fsBtnAudio.textContent = displayPrefs.audioMuted ? 'Mykistetty' : 'Ääni';
+      dom.fsBtnAudio.className = displayPrefs.audioMuted ? 'btn btn-sm btn-warn' : 'btn btn-sm btn-success';
+    }
+
+    const netEnabled = isX86Mode()
+      ? (x86State.running ? Boolean(x86State.net_enabled) : Boolean(currentProfile().net_enabled !== false))
+      : Boolean(wasmExports && vmInitialized && (wasmExports.isovm_is_network_enabled() >>> 0) !== 0);
+    dom.fsBtnNet.className = netEnabled ? 'btn btn-sm btn-success' : 'btn btn-sm';
+
+    updateCanvasDisplaySize();
+    if (displayPrefs.showHud) updatePerfHud();
+  }
+
+  function showFsHud() {
+    if (!isFullscreen) return;
+    if (fsHudHideTimer) { clearTimeout(fsHudHideTimer); fsHudHideTimer = null; }
+    dom.fsHud.classList.add('visible');
+  }
+
+  function scheduleHideFsHud() {
+    if (fsHudPinned || !dom.keysDropdown.classList.contains('hidden')) return;
+    if (fsHudHideTimer) clearTimeout(fsHudHideTimer);
+    fsHudHideTimer = setTimeout(() => {
+      if (!fsHudPinned && dom.keysDropdown.classList.contains('hidden')) {
+        dom.fsHud.classList.remove('visible');
+      }
+    }, 320);
+  }
+
+  async function applyKeyboardLock(enable) {
+    if (navigator.keyboard && typeof navigator.keyboard.lock === 'function') {
+      try {
+        if (enable && isFullscreen) {
+          await navigator.keyboard.lock([
+            'Escape', 'F11', 'F5', 'F6', 'F7', 'F8', 'F12',
+            'Tab', 'MetaLeft', 'MetaRight', 'AltLeft', 'AltRight'
+          ]);
+        } else if (typeof navigator.keyboard.unlock === 'function') {
+          navigator.keyboard.unlock();
+        }
+      } catch (_) {
+        // Keyboard Lock requires fullscreen + supported Chromium browser
+      }
+    }
+  }
+
+  function setKeyboardCapture(enabled) {
+    keyboardCaptureEnabled = Boolean(enabled);
+    applyKeyboardLock(keyboardCaptureEnabled);
+    syncDisplayControlsUi();
+    if (keyboardCaptureEnabled) {
+      dom.gpuCanvas.focus();
+      showToast('Näppäimistö kaapattu vieraalle (F11/Win/Alt+Tab → vieras). Vapauta: Ctrl+Shift+G.', 'warn', 3600);
+    } else {
+      showToast('Näppäimistökaappaus vapautettu.', 'info', 2200);
+    }
+  }
+
+  function togglePointerLock() {
+    if (document.pointerLockElement === dom.gpuCanvas) {
+      document.exitPointerLock();
+    } else if (dom.gpuCanvas.requestPointerLock) {
+      dom.gpuCanvas.focus();
+      const res = dom.gpuCanvas.requestPointerLock();
+      if (res && typeof res.catch === 'function') {
+        res.catch(() => showToast('Hiirilukitus ei onnistunut selaimessa.', 'warn', 2400));
+      }
+    }
+  }
+
+  async function toggleFullscreen(forceViewMode = null) {
+    if (forceViewMode) {
+      setViewMode(forceViewMode);
+    }
+    const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+    if (!fsEl) {
+      const target = dom.appRoot;
+      try {
+        if (target.requestFullscreen) {
+          await target.requestFullscreen({ navigationUI: 'hide' });
+        } else if (target.webkitRequestFullscreen) {
+          target.webkitRequestFullscreen();
+        } else {
+          showToast('Selain ei tue Fullscreen-rajapintaa.', 'warn');
+          return;
+        }
+      } catch (err) {
+        showToast('Koko näytön tila estettiin: ' + (err.message || err), 'warn', 3200);
+      }
+    } else {
+      try {
+        if (document.exitFullscreen) await document.exitFullscreen();
+        else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
+      } catch (_) {}
+    }
+  }
+
+  function onFullscreenChange() {
+    const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+    isFullscreen = Boolean(fsEl);
+    dom.appRoot.classList.toggle('is-fullscreen', isFullscreen);
+    dom.fsHud.classList.remove('visible');
+    if (isFullscreen) {
+      if (keyboardCaptureEnabled) applyKeyboardLock(true);
+      if (currentViewMode === 'console') dom.serialTerm.focus();
+      else dom.gpuCanvas.focus();
+      showToast('Koko näyttö päällä — vie hiiri yläreunaan pikapalkkia varten tai paina F11.', 'info', 3000);
+    } else {
+      applyKeyboardLock(false);
+    }
+    syncDisplayControlsUi();
+    scheduleDynamicResize(250);
+  }
+
+  document.addEventListener('fullscreenchange', onFullscreenChange);
+  document.addEventListener('webkitfullscreenchange', onFullscreenChange);
+
+  document.addEventListener('pointerlockchange', () => {
+    pointerLocked = document.pointerLockElement === dom.gpuCanvas;
+    syncDisplayControlsUi();
+    if (pointerLocked) {
+      showToast('Hiiri lukittu näyttöön (Esc vapauttaa).', 'info', 2200);
+    }
+  });
+
+  function togglePerfHud() {
+    displayPrefs.showHud = !displayPrefs.showHud;
+    saveDisplayPrefs();
+    syncDisplayControlsUi();
+  }
+
+  function toggleAudioMute() {
+    const audioMode = (x86State.running && x86State.audio_mode) || currentProfile().audio_mode || 'browser';
+    if (audioMode === 'off') {
+      showToast('Ääni on pois päältä. Valitse "Selain (WebAudio)" tai "Isäntäkone" OS-asetuksista.', 'info', 3400);
+      return;
+    }
+    if (audioMode === 'host') {
+      showToast('Ääni toistuu suoraan isäntäkoneen kaiuttimista (säädä käyttöjärjestelmän äänenvoimakkuudesta).', 'info', 3400);
+      return;
+    }
+    displayPrefs.audioMuted = !displayPrefs.audioMuted;
+    saveDisplayPrefs();
+    webAudioPlayer.setMuted(displayPrefs.audioMuted);
+    if (!displayPrefs.audioMuted) {
+      webAudioPlayer.ensureContext();
+    }
+    if (vncClient.ready) {
+      vncClient.enableAudio(!displayPrefs.audioMuted);
+    }
+    syncDisplayControlsUi();
+    showToast(displayPrefs.audioMuted ? 'Selaimen VM-ääni mykistetty.' : 'Selaimen VM-ääni päällä.', 'info', 2000);
+  }
+
+  // Key combos: works in both x86 QEMU (via HMP sendkey / RFB) and Alpine Wasm (evdev keycodes)
+  const COMBO_TO_EVDEV = {
+    'ctrl-alt-delete': [29, 56, 111],
+    'meta_l': [125],
+    'alt-tab': [56, 15],
+    'alt-f4': [56, 62],
+    'f11': [87],
+    'print': [99],
+    'esc': [1],
+    'ctrl-alt-f1': [29, 56, 59],
+    'ctrl-alt-f2': [29, 56, 60],
+    'ctrl-alt-f3': [29, 56, 61]
+  };
+
+  async function sendKeyCombo(combo) {
+    dom.keysDropdown.classList.add('hidden');
+    if (isX86Mode()) {
+      if (!x86State.running) {
+        showToast('Käynnistä virtuaalikone ensin.', 'warn', 2200);
+        return;
+      }
+      const res = await apiPostJson('/api/x86/sendkey', { keys: combo });
+      if (res && res.ok) {
+        showToast(`Lähetetty: ${combo}`, 'info', 1800);
+      } else {
+        showToast(`Näppäinyhdistelmä epäonnistui: ${combo}`, 'err', 2600);
+      }
+      return;
+    }
+    if (!wasmExports || !vmInitialized) {
+      showToast('Käynnistä Alpine VM ensin.', 'warn', 2200);
+      return;
+    }
+    const codes = COMBO_TO_EVDEV[combo];
+    if (!codes) return;
+    for (const c of codes) wasmExports.isovm_push_key(c, 1);
+    setTimeout(() => {
+      if (!wasmExports || !vmInitialized) return;
+      for (let i = codes.length - 1; i >= 0; i--) {
+        wasmExports.isovm_push_key(codes[i], 0);
+      }
+    }, 60);
+    showToast(`Lähetetty: ${combo}`, 'info', 1800);
+  }
+
+  function openKeysDropdown(anchorEl) {
+    const menu = dom.keysDropdown;
+    if (!menu.classList.contains('hidden')) {
+      menu.classList.add('hidden');
+      return;
+    }
+    const rect = anchorEl.getBoundingClientRect();
+    menu.classList.remove('hidden');
+    const mw = menu.offsetWidth || 195;
+    const left = Math.max(8, Math.min(window.innerWidth - mw - 8, rect.left));
+    const top = Math.min(window.innerHeight - 280, rect.bottom + 6);
+    menu.style.left = left + 'px';
+    menu.style.top = Math.max(8, top) + 'px';
+  }
+
+  function takeScreenshot() {
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const filename = `hypermachine-${activeOsId}-${stamp}.png`;
+
+    if (currentViewMode === 'console') {
+      // Render terminal text cleanly to an offscreen canvas PNG
+      const lines = terminal.getPlainText().split('\n').slice(-48);
+      const off = document.createElement('canvas');
+      off.width = 1024;
+      off.height = Math.max(360, lines.length * 18 + 32);
+      const ctx = off.getContext('2d');
+      ctx.fillStyle = '#06090f';
+      ctx.fillRect(0, 0, off.width, off.height);
+      ctx.font = '13px monospace';
+      ctx.fillStyle = '#dbe7f6';
+      for (let i = 0; i < lines.length; i++) {
+        ctx.fillText(lines[i], 14, 24 + i * 18);
+      }
+      off.toBlob((blob) => {
+        if (!blob) return;
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 4000);
+        showToast(`Kuvakaappaus tallennettu: ${filename}`, 'ok', 2800);
+      }, 'image/png');
+      return;
+    }
+
+    dom.gpuCanvas.toBlob((blob) => {
+      if (!blob) {
+        showToast('Kuvakaappauksen luonti epäonnistui.', 'err');
+        return;
+      }
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 4000);
+      showToast(`Kuvakaappaus tallennettu: ${filename}`, 'ok', 2800);
+    }, 'image/png');
+  }
+
+  // Type arbitrary text as keystrokes (works in VNC, Wasm VirtIO-Input, and Serial UART!)
+  function typeTextToGuest(text) {
+    if (!text) return;
+    if (!isX86Mode() && currentViewMode === 'console') {
+      sendSerialText(text.replace(/\r?\n/g, '\r'));
+      showToast(`Lähetetty ${text.length} merkkiä sarjakonsoliin.`, 'ok', 2200);
+      return;
+    }
+    if (isX86Mode()) {
+      if (!vncClient.ready) {
+        showToast('VNC-näyttö ei ole vielä yhdistetty.', 'warn', 2400);
+        return;
+      }
+      let idx = 0;
+      const step = () => {
+        const batchEnd = Math.min(text.length, idx + 8);
+        for (; idx < batchEnd; idx++) {
+          const ch = text[idx];
+          let ks = null;
+          if (ch === '\n' || ch === '\r') ks = 0xff0d;
+          else if (ch === '\t') ks = 0xff09;
+          else {
+            const cp = ch.codePointAt(0);
+            if (cp >= 0x20 && cp <= 0xff) ks = cp;
+            else if (cp > 0xff) ks = 0x01000000 | cp;
+          }
+          if (ks !== null) {
+            vncClient.sendKey(ks, true);
+            vncClient.sendKey(ks, false);
+          }
+        }
+        if (idx < text.length) setTimeout(step, 18);
+      };
+      step();
+      showToast(`Kirjoitetaan ${text.length} merkkiä vieraskoneelle...`, 'ok', 2400);
+      return;
+    }
+    // Alpine Wasm fallback: send directly to UART serial (always active!)
+    sendSerialText(text.replace(/\r?\n/g, '\r'));
+    showToast(`Lähetetty ${text.length} merkkiä Alpinen konsoliin.`, 'ok', 2200);
+  }
+
+  function openClipboardModal() {
+    if (guestClipboardText && !dom.clipTextarea.value) {
+      dom.clipTextarea.value = guestClipboardText;
+    }
+    dom.modalClipboard.classList.remove('hidden');
+    dom.clipTextarea.focus();
+  }
+
+  function renderSharedFilesList() {
+    const online = pythonApiAvailable;
+    dom.sharedOfflineNote.classList.toggle('hidden', online);
+    dom.sharedOnlineBox.classList.toggle('hidden', !online);
+    if (!online) return;
+
+    dom.sharedGuestUrl.value = sharedState.guest_url || 'http://10.0.2.2/shared/';
+    const files = sharedState.files || [];
+    dom.sharedFileList.innerHTML = '';
+    if (files.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'drawer-note';
+      empty.style.padding = '8px 4px';
+      empty.textContent = 'Ei jaettuja tiedostoja vielä. Pudota tiedostoja ikkunaan tai klikkaa "+ Lisää tiedostoja".';
+      dom.sharedFileList.appendChild(empty);
+      return;
+    }
+    for (const f of files) {
+      const row = document.createElement('div');
+      row.className = 'shared-item';
+
+      const nameSpan = document.createElement('span');
+      nameSpan.className = 'shared-item-name';
+      nameSpan.textContent = `${f.name} (${formatBytes(f.size || 0)})`;
+
+      const actions = document.createElement('div');
+      actions.className = 'field-row';
+
+      const dlLink = document.createElement('a');
+      dlLink.className = 'btn btn-sm';
+      dlLink.href = f.url || `/shared/${encodeURIComponent(f.name)}`;
+      dlLink.download = f.name;
+      dlLink.style.textDecoration = 'none';
+      dlLink.textContent = 'Lataa';
+
+      const delBtn = document.createElement('button');
+      delBtn.className = 'btn btn-sm btn-danger';
+      delBtn.type = 'button';
+      delBtn.textContent = 'Poista';
+      delBtn.addEventListener('click', async () => {
+        const res = await apiPostJson('/api/shared/delete', { name: f.name });
+        if (res && res.ok) {
+          sharedState.files = res.files || [];
+          renderSharedFilesList();
+          showToast(`Poistettu: ${f.name}`, 'info', 2000);
+        }
+      });
+
+      actions.appendChild(dlLink);
+      actions.appendChild(delBtn);
+      row.appendChild(nameSpan);
+      row.appendChild(actions);
+      dom.sharedFileList.appendChild(row);
+    }
+  }
+
+  async function refreshSharedFiles(silent = true) {
+    if (!pythonApiAvailable) {
+      renderSharedFilesList();
+      return;
+    }
+    const res = await apiGetJson('/api/shared/files');
+    if (res && res.ok) {
+      sharedState = {
+        files: res.files || [],
+        guest_url: res.guest_url || '',
+        host_url: res.host_url || '',
+        shared_dir: res.shared_dir || ''
+      };
+      renderSharedFilesList();
+      if (!silent) showToast(`Jaettu kansio päivitetty (${sharedState.files.length} tiedostoa).`, 'info', 2000);
+    }
+  }
+
+  async function uploadSharedFiles(fileList) {
+    if (!fileList || fileList.length === 0) return;
+    if (!pythonApiAvailable) {
+      showToast('Live-jakokansio vaatii paikallisen "python3 portable/isovm.py" -palvelimen.', 'warn', 4200);
+      return;
+    }
+    let uploaded = 0;
+    for (const file of fileList) {
+      setProgress(`Jaetaan tiedostoa vieraskoneelle: ${file.name} (${formatBytes(file.size)})...`);
+      try {
+        const qs = new URLSearchParams({ name: file.name });
+        const res = await fetch(`/api/shared/upload?${qs.toString()}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/octet-stream' },
+          body: file
+        });
+        const data = await res.json().catch(() => null);
+        if (res.ok && data && data.ok) {
+          sharedState.files = data.files || sharedState.files;
+          sharedState.guest_url = data.guest_url || sharedState.guest_url;
+          uploaded++;
+        } else {
+          showToast(`Tiedoston ${file.name} jako epäonnistui: ${(data && data.error) || res.status}`, 'err', 4000);
+        }
+      } catch (err) {
+        showToast(`Jako epäonnistui: ${err.message || err}`, 'err', 4000);
+      }
+    }
+    setProgress('');
+    renderSharedFilesList();
+    if (uploaded > 0) {
+      showToast(
+        `Jaettu ${uploaded} tiedosto(a)! Avaa vieraassa: ${sharedState.guest_url || 'http://10.0.2.2/shared/'}`,
+        'ok',
+        5000
+      );
+    }
+  }
+
+  async function handleDroppedFiles(fileList) {
+    if (!fileList || fileList.length === 0) return;
+    const regularFiles = [];
+    for (const file of fileList) {
+      const lower = (file.name || '').toLowerCase();
+      if (lower.endsWith('.isosnap')) {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        await restoreSnapshotBytes(bytes, file.name);
+      } else if (lower.endsWith('.isodisk')) {
+        await importDiskFile(file);
+      } else if (lower.endsWith('.iso') && isX86Mode() && pythonApiAvailable) {
+        await uploadX86MediaFile(file, 'iso');
+      } else {
+        regularFiles.push(file);
+      }
+    }
+    if (regularFiles.length > 0) {
+      await uploadSharedFiles(regularFiles);
+      if (pythonApiAvailable) {
+        dom.modalShared.classList.remove('hidden');
+      }
+    }
+  }
+
+  // Smart Drag & Drop listeners on the whole window
+  let dragDepth = 0;
+  window.addEventListener('dragenter', (e) => {
+    if (!e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes('Files')) return;
+    e.preventDefault();
+    dragDepth++;
+    dom.dropOverlay.classList.remove('hidden');
+  });
+  window.addEventListener('dragover', (e) => {
+    if (!e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes('Files')) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+  });
+  window.addEventListener('dragleave', (e) => {
+    if (!e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes('Files')) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) dom.dropOverlay.classList.add('hidden');
+  });
+  window.addEventListener('drop', async (e) => {
+    dragDepth = 0;
+    dom.dropOverlay.classList.add('hidden');
+    if (!e.dataTransfer || !e.dataTransfer.files || e.dataTransfer.files.length === 0) return;
+    e.preventDefault();
+    await handleDroppedFiles(Array.from(e.dataTransfer.files));
+  });
+
+  if (typeof ResizeObserver !== 'undefined') {
+    const stageObserver = new ResizeObserver(() => {
+      updateCanvasDisplaySize();
+      scheduleDynamicResize(350);
+    });
+    stageObserver.observe(dom.gpuStage);
+  }
+  window.addEventListener('resize', () => {
+    updateCanvasDisplaySize();
+    scheduleDynamicResize(350);
   });
 
   /* =========================================================================
    * 11. UI Event Bindings
    * ========================================================================= */
   function setViewMode(mode) {
+    currentViewMode = mode;
     dom.workspace.className = 'workspace mode-' + mode;
     dom.viewSplit.classList.toggle('active', mode === 'split');
     dom.viewConsole.classList.toggle('active', mode === 'console');
     dom.viewGpu.classList.toggle('active', mode === 'gpu');
+    syncDisplayControlsUi();
+    scheduleDynamicResize(300);
   }
 
   dom.osTabAlpine.addEventListener('click', () => switchOsProfile('alpine'));
@@ -4182,6 +5769,167 @@
   dom.viewSplit.addEventListener('click', () => setViewMode('split'));
   dom.viewConsole.addEventListener('click', () => setViewMode('console'));
   dom.viewGpu.addEventListener('click', () => setViewMode('gpu'));
+
+  // Fullscreen, HUD, Scaling, Render, Capture, Key Combos, Clipboard, Shared Files & Audio bindings
+  dom.btnFullscreen.addEventListener('click', () => toggleFullscreen());
+  dom.btnGpuFs.addEventListener('click', () => toggleFullscreen('gpu'));
+  dom.btnConsoleFs.addEventListener('click', () => toggleFullscreen('console'));
+  dom.fsBtnExit.addEventListener('click', () => toggleFullscreen());
+
+  dom.fsHudTrigger.addEventListener('mouseenter', showFsHud);
+  dom.fsHud.addEventListener('mouseenter', showFsHud);
+  dom.fsHud.addEventListener('mouseleave', scheduleHideFsHud);
+
+  dom.fsViewGpu.addEventListener('click', () => setViewMode('gpu'));
+  dom.fsViewConsole.addEventListener('click', () => setViewMode('console'));
+  dom.fsViewSplit.addEventListener('click', () => setViewMode('split'));
+
+  dom.selScaleMode.addEventListener('change', () => {
+    displayPrefs.scaleMode = dom.selScaleMode.value;
+    saveDisplayPrefs();
+    syncDisplayControlsUi();
+  });
+  dom.fsBtnScale.addEventListener('click', () => {
+    const idx = (SCALE_ORDER.indexOf(displayPrefs.scaleMode) + 1) % SCALE_ORDER.length;
+    displayPrefs.scaleMode = SCALE_ORDER[idx];
+    saveDisplayPrefs();
+    syncDisplayControlsUi();
+  });
+
+  function toggleRenderMode() {
+    displayPrefs.renderMode = displayPrefs.renderMode === 'smooth' ? 'pixelated' : 'smooth';
+    saveDisplayPrefs();
+    syncDisplayControlsUi();
+  }
+  dom.btnRenderMode.addEventListener('click', toggleRenderMode);
+  dom.fsBtnRender.addEventListener('click', toggleRenderMode);
+
+  dom.selResMode.addEventListener('change', () => {
+    displayPrefs.resMode = dom.selResMode.value;
+    saveDisplayPrefs();
+    scheduleDynamicResize(50);
+  });
+
+  dom.btnKbdCapture.addEventListener('click', () => setKeyboardCapture(!keyboardCaptureEnabled));
+  dom.fsBtnCapture.addEventListener('click', () => setKeyboardCapture(!keyboardCaptureEnabled));
+  dom.btnPtrLock.addEventListener('click', togglePointerLock);
+  dom.fsBtnPtrLock.addEventListener('click', togglePointerLock);
+
+  dom.btnKeysMenu.addEventListener('click', (e) => {
+    e.stopPropagation();
+    openKeysDropdown(dom.btnKeysMenu);
+  });
+  dom.fsBtnKeys.addEventListener('click', (e) => {
+    e.stopPropagation();
+    openKeysDropdown(dom.fsBtnKeys);
+  });
+  dom.keysDropdown.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-combo]');
+    if (btn) sendKeyCombo(btn.getAttribute('data-combo'));
+  });
+  document.addEventListener('click', (e) => {
+    if (!dom.keysDropdown.classList.contains('hidden') && !dom.keysDropdown.contains(e.target)) {
+      dom.keysDropdown.classList.add('hidden');
+    }
+  });
+
+  dom.btnScreenshot.addEventListener('click', takeScreenshot);
+  dom.fsBtnShot.addEventListener('click', takeScreenshot);
+  dom.btnHudToggle.addEventListener('click', togglePerfHud);
+  dom.fsBtnHud.addEventListener('click', togglePerfHud);
+  dom.btnAudioMute.addEventListener('click', toggleAudioMute);
+  dom.fsBtnAudio.addEventListener('click', toggleAudioMute);
+
+  dom.fsBtnSnapSave.addEventListener('click', saveSnapshot);
+  dom.fsBtnSnapLoad.addEventListener('click', restoreLatestSnapshot);
+  dom.fsBtnNet.addEventListener('click', toggleNetwork);
+  dom.fsBtnReset.addEventListener('click', resetVm);
+  dom.fsBtnPin.addEventListener('click', () => {
+    fsHudPinned = !fsHudPinned;
+    dom.fsHud.classList.toggle('pinned', fsHudPinned);
+    if (fsHudPinned) dom.fsHud.classList.add('visible');
+    syncDisplayControlsUi();
+  });
+
+  // Clipboard modal bindings
+  dom.btnClipboard.addEventListener('click', openClipboardModal);
+  dom.fsBtnClip.addEventListener('click', openClipboardModal);
+  dom.btnClipClose.addEventListener('click', () => dom.modalClipboard.classList.add('hidden'));
+  dom.modalClipboard.addEventListener('click', (e) => {
+    if (e.target === dom.modalClipboard) dom.modalClipboard.classList.add('hidden');
+  });
+  dom.btnClipSendVnc.addEventListener('click', () => {
+    const txt = dom.clipTextarea.value;
+    if (!isX86Mode() || !vncClient.ready) {
+      showToast('VNC-leikepöytä on käytettävissä vain x86_64 VNC -tilassa. Käytä "Kirjoita näppäimillä".', 'warn', 3400);
+      return;
+    }
+    vncClient.sendClientCutText(txt);
+    showToast(`Leikepöytä lähetetty vieraalle (${txt.length} merkkiä).`, 'ok', 2200);
+  });
+  dom.btnClipType.addEventListener('click', () => {
+    const txt = dom.clipTextarea.value;
+    dom.modalClipboard.classList.add('hidden');
+    if (txt) typeTextToGuest(txt);
+  });
+  dom.btnClipReadHost.addEventListener('click', async () => {
+    try {
+      if (navigator.clipboard && navigator.clipboard.readText) {
+        dom.clipTextarea.value = await navigator.clipboard.readText();
+        showToast('Luettu isännän leikepöytä.', 'ok', 1800);
+      } else {
+        showToast('Liitä teksti suoraan kenttään (Ctrl+V).', 'info', 2200);
+      }
+    } catch (_) {
+      showToast('Selain esti automaattisen luvun — paina Ctrl+V tekstikentässä.', 'warn', 2800);
+    }
+  });
+  dom.btnClipCopyHost.addEventListener('click', async () => {
+    const txt = dom.clipTextarea.value;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(txt);
+        showToast('Kopioitu isännän leikepöydälle.', 'ok', 1800);
+      }
+    } catch (_) {
+      showToast('Kopiointi epäonnistui.', 'err', 2200);
+    }
+  });
+
+  // Shared files modal bindings
+  async function openSharedModal() {
+    dom.modalShared.classList.remove('hidden');
+    await refreshSharedFiles(true);
+  }
+  dom.btnShared.addEventListener('click', openSharedModal);
+  dom.fsBtnShared.addEventListener('click', openSharedModal);
+  dom.btnSharedClose.addEventListener('click', () => dom.modalShared.classList.add('hidden'));
+  dom.modalShared.addEventListener('click', (e) => {
+    if (e.target === dom.modalShared) dom.modalShared.classList.add('hidden');
+  });
+  dom.btnSharedRefresh.addEventListener('click', () => refreshSharedFiles(false));
+  dom.btnSharedUpload.addEventListener('click', () => dom.fileSharedUp.click());
+  dom.fileSharedUp.addEventListener('change', async (e) => {
+    const files = e.target.files ? Array.from(e.target.files) : [];
+    e.target.value = '';
+    await uploadSharedFiles(files);
+  });
+  dom.btnSharedCopyUrl.addEventListener('click', async () => {
+    const url = dom.sharedGuestUrl.value;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(url);
+        showToast(`Kopioitu vierasosoite: ${url}`, 'ok', 2200);
+      }
+    } catch (_) {
+      dom.sharedGuestUrl.select();
+    }
+  });
+  dom.btnSharedTypeUrl.addEventListener('click', () => {
+    const url = dom.sharedGuestUrl.value;
+    dom.modalShared.classList.add('hidden');
+    if (url) typeTextToGuest(url + '\n');
+  });
 
   dom.btnDrawer.addEventListener('click', () => dom.drawer.classList.toggle('open'));
   dom.btnDrawerClose.addEventListener('click', () => dom.drawer.classList.remove('open'));
@@ -4224,6 +5972,12 @@
 
   dom.selX86Ram.addEventListener('change', () => { saveCurrentX86Profile(true); });
   dom.selX86Cpus.addEventListener('change', () => { saveCurrentX86Profile(true); });
+  if (dom.x86AudioMode) {
+    dom.x86AudioMode.addEventListener('change', () => { saveCurrentX86Profile(true); });
+  }
+  if (dom.x86VgaModel) {
+    dom.x86VgaModel.addEventListener('change', () => { saveCurrentX86Profile(true); });
+  }
   dom.x86NetChk.addEventListener('change', () => {
     if (isX86Mode()) {
       osProfiles[activeOsId].net_enabled = dom.x86NetChk.checked;
@@ -4306,7 +6060,7 @@
   });
 
   dom.selRam.addEventListener('change', () => {
-    const ram = parseInt(dom.selRam.value, 10) || 256;
+    const ram = parseInt(dom.selRam.value, 10) || defaultWasmRamMb;
     if (vmInitialized && ram !== activeRamMb) {
       showToast(`RAM ${ram} MiB tulee voimaan painamalla "Käynnistä uudelleen".`, 'info', 3400);
     }
@@ -4410,6 +6164,9 @@
         probePythonApi(),
         loadEmbeddedPayloads()
       ]);
+      if (!apiOk) {
+        applyHostRamDefaults(null, null, null);
+      }
 
       // Auto-load persisted .isodisk from Python local server (if available) or IndexedDB
       setProgress('Tarkistetaan tallennettua virtuaalilevyä...');

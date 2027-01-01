@@ -91,7 +91,7 @@ write_default_vm_toml() {
   cat << 'EOF' > "${target}"
 [vm]
 name = "default"
-ram_mb = 512
+ram_mb = "auto"
 cpu_mode = "jit"
 backend = "rv64"
 
@@ -136,40 +136,62 @@ ensure_data_dir() {
   fi
 }
 
+detect_host_half_ram_mb() {
+  local kb=""
+  if [ -r /proc/meminfo ]; then
+    kb="$(awk '/^MemTotal:/{print $2; exit}' /proc/meminfo 2>/dev/null || true)"
+  fi
+  if [[ "${kb}" =~ ^[0-9]+$ ]] && [ "${kb}" -gt 0 ]; then
+    local mb=$(( kb / 2048 ))
+    if [ "${mb}" -lt 64 ]; then mb=64; fi
+    if [ "${mb}" -gt 32768 ]; then mb=32768; fi
+    echo "${mb}"
+    return 0
+  fi
+  echo "512"
+}
+
 get_vm_ram_mb() {
   if [ -f "${VM_CONFIG}" ]; then
-    local val
-    val="$(awk -F= '/^[[:space:]]*ram_mb[[:space:]]*=/{gsub(/[^0-9]/,"",$2); print $2; exit}' "${VM_CONFIG}" 2>/dev/null || true)"
-    if [ -n "${val}" ]; then
-      echo "${val}"
+    local raw
+    raw="$(awk -F= '/^[[:space:]]*ram_mb[[:space:]]*=/{gsub(/["'\''[:space:]]/,"",$2); print tolower($2); exit}' "${VM_CONFIG}" 2>/dev/null || true)"
+    if [[ "${raw}" =~ ^[0-9]+$ ]] && [ "${raw}" -gt 0 ]; then
+      echo "${raw}"
       return 0
     fi
   fi
-  echo "512"
+  detect_host_half_ram_mb
 }
 
 set_vm_ram_mb() {
   local raw="$1"
   local upper="${raw^^}"
   local mb=""
+  local is_auto=0
   upper="${upper// /}"
-  if [[ "${upper}" =~ ^([0-9]+)(GB|G)$ ]]; then
+  if [ "${upper}" = "AUTO" ]; then
+    is_auto=1
+  elif [[ "${upper}" =~ ^([0-9]+)(GB|G)$ ]]; then
     mb=$(( ${BASH_REMATCH[1]} * 1024 ))
   elif [[ "${upper}" =~ ^([0-9]+)(MB|M)?$ ]]; then
     mb="${BASH_REMATCH[1]}"
   else
-    echo "Virheellinen RAM-arvo: '${raw}'. Anna esim. 512, 1024, 2G tai 4096." >&2
+    echo "Virheellinen RAM-arvo: '${raw}'. Anna esim. auto, 512, 1024, 2G tai 4096." >&2
     return 1
   fi
-  if [ "${mb}" -lt 64 ] || [ "${mb}" -gt 32768 ]; then
+  if [ "${is_auto}" -eq 0 ] && { [ "${mb}" -lt 64 ] || [ "${mb}" -gt 32768 ]; }; then
     echo "RAM-maaran taytyy olla valilla 64 - 32768 MiB (annettiin ${mb} MiB)." >&2
     return 1
+  fi
+  local toml_val="${mb}"
+  if [ "${is_auto}" -eq 1 ]; then
+    toml_val='"auto"'
   fi
   ensure_data_dir
   local tmp_cfg
   tmp_cfg="$(mktemp "${VM_DIR}/.vm.toml.XXXXXX")"
   if grep -qE '^[[:space:]]*ram_mb[[:space:]]*=' "${VM_CONFIG}"; then
-    awk -v ram="${mb}" '
+    awk -v ram="${toml_val}" '
       /^[[:space:]]*ram_mb[[:space:]]*=/ && !done {
         print "ram_mb = " ram
         done = 1
@@ -178,7 +200,7 @@ set_vm_ram_mb() {
       { print }
     ' "${VM_CONFIG}" > "${tmp_cfg}"
   else
-    awk -v ram="${mb}" '
+    awk -v ram="${toml_val}" '
       /^\[vm\]/ {
         print
         print "ram_mb = " ram
@@ -195,7 +217,11 @@ set_vm_ram_mb() {
     ' "${VM_CONFIG}" > "${tmp_cfg}"
   fi
   mv -f "${tmp_cfg}" "${VM_CONFIG}"
-  echo "RAM paivitetty: ${mb} MiB (${VM_CONFIG})"
+  if [ "${is_auto}" -eq 1 ]; then
+    echo "RAM paivitetty: auto ($(detect_host_half_ram_mb) MiB, puolet koneen muistista) (${VM_CONFIG})"
+  else
+    echo "RAM paivitetty: ${mb} MiB (${VM_CONFIG})"
+  fi
 }
 
 format_file_size() {

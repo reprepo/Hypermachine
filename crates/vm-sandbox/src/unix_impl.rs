@@ -329,7 +329,15 @@ pub(crate) mod seccomp {
     const SECCOMP_SET_MODE_FILTER: libc::c_ulong = 1;
     const SECCOMP_FILTER_FLAG_TSYNC: libc::c_ulong = 1;
 
-    /// Linux x86_64 syscall numbers denied by the sandbox filter.
+    /// Linux x86_64 syscalls denied with `ENOSYS` instead of `EPERM` so glibc gracefully
+    /// falls back to the legacy syscall (e.g. `clone` 56) instead of failing thread creation.
+    pub(crate) const ENOSYS_X86_64_SYSCALLS: &[u32] = &[
+        // glibc >= 2.34's pthread_create tries clone3 first and only falls back to clone(56)
+        // when clone3 returns ENOSYS; returning EPERM causes std::thread::spawn to fail.
+        435, // clone3
+    ];
+
+    /// Linux x86_64 syscall numbers denied with `EPERM` by the sandbox filter.
     /// Note: `clone` (56) is intentionally kept allowed so Rust threads continue to function.
     pub(crate) const BLOCKED_X86_64_SYSCALLS: &[u32] = &[
         // Execution & process creation escapes
@@ -337,7 +345,6 @@ pub(crate) mod seccomp {
         322, // execveat
         57,  // fork
         58,  // vfork
-        435, // clone3
         // Cross-process inspection & memory access
         101, // ptrace
         310, // process_vm_readv
@@ -378,19 +385,26 @@ pub(crate) mod seccomp {
         SECCOMP_RET_ERRNO | (libc::EPERM as u32 & 0x0000_ffff)
     }
 
+    pub(crate) fn deny_enosys_action() -> u32 {
+        SECCOMP_RET_ERRNO | (libc::ENOSYS as u32 & 0x0000_ffff)
+    }
+
     /// Build a seccomp-bpf program that:
     /// 1. Validates `arch == AUDIT_ARCH_X86_64` (denies i386 / compat ABIs).
     /// 2. Rejects x32 ABI syscalls (`nr >= 0x4000_0000`).
-    /// 3. Denies all listed dangerous x86_64 syscalls with `EPERM`.
-    /// 4. Allows remaining syscalls required by Rust std/threads/sockets.
+    /// 3. Returns `ENOSYS` for `ENOSYS_X86_64_SYSCALLS` (e.g. `clone3`) so glibc falls back cleanly.
+    /// 4. Denies all listed dangerous x86_64 syscalls with `EPERM`.
+    /// 5. Allows remaining syscalls required by Rust std/threads/sockets.
     pub(crate) fn build_x86_64_filter() -> Vec<SockFilter> {
-        let deny = deny_eperm_action();
-        let count = BLOCKED_X86_64_SYSCALLS.len();
+        let deny_eperm = deny_eperm_action();
+        let deny_enosys = deny_enosys_action();
+        let enosys_count = ENOSYS_X86_64_SYSCALLS.len();
+        let eperm_count = BLOCKED_X86_64_SYSCALLS.len();
         assert!(
-            count <= usize::from(u8::MAX),
-            "BLOCKED_X86_64_SYSCALLS exceeds single-byte BPF jump offset"
+            enosys_count + eperm_count + 1 <= usize::from(u8::MAX),
+            "seccomp denylist exceeds single-byte BPF jump offset"
         );
-        let mut prog = Vec::with_capacity(count + 8);
+        let mut prog = Vec::with_capacity(enosys_count + eperm_count + 9);
 
         // 0: Load `seccomp_data.arch` (offset 4)
         prog.push(SockFilter {
@@ -411,7 +425,7 @@ pub(crate) mod seccomp {
             code: BPF_RET_K,
             jt: 0,
             jf: 0,
-            k: deny,
+            k: deny_eperm,
         });
         // 3: Load `seccomp_data.nr` (offset 0)
         prog.push(SockFilter {
@@ -433,11 +447,11 @@ pub(crate) mod seccomp {
             code: BPF_RET_K,
             jt: 0,
             jf: 0,
-            k: deny,
+            k: deny_eperm,
         });
-        // 6..6+count: Jump to deny instruction at index `6 + count + 1` if syscall matches.
-        for (i, &nr) in BLOCKED_X86_64_SYSCALLS.iter().enumerate() {
-            let jt = (count - i) as u8;
+        // 6..6+enosys_count: Jump to ENOSYS instruction at `6 + enosys_count + eperm_count + 2`.
+        for (i, &nr) in ENOSYS_X86_64_SYSCALLS.iter().enumerate() {
+            let jt = (enosys_count + eperm_count + 1 - i) as u8;
             prog.push(SockFilter {
                 code: BPF_JMP_JEQ_K,
                 jt,
@@ -445,19 +459,37 @@ pub(crate) mod seccomp {
                 k: nr,
             });
         }
-        // 6+count: Default allow
+        // 6+enosys_count..6+enosys_count+eperm_count: Jump to EPERM instruction at
+        // `6 + enosys_count + eperm_count + 1`.
+        for (i, &nr) in BLOCKED_X86_64_SYSCALLS.iter().enumerate() {
+            let jt = (eperm_count - i) as u8;
+            prog.push(SockFilter {
+                code: BPF_JMP_JEQ_K,
+                jt,
+                jf: 0,
+                k: nr,
+            });
+        }
+        // 6+enosys_count+eperm_count: Default allow
         prog.push(SockFilter {
             code: BPF_RET_K,
             jt: 0,
             jf: 0,
             k: SECCOMP_RET_ALLOW,
         });
-        // 6+count+1: Deny with EPERM
+        // 6+enosys_count+eperm_count+1: Deny with EPERM
         prog.push(SockFilter {
             code: BPF_RET_K,
             jt: 0,
             jf: 0,
-            k: deny,
+            k: deny_eperm,
+        });
+        // 6+enosys_count+eperm_count+2: Deny with ENOSYS
+        prog.push(SockFilter {
+            code: BPF_RET_K,
+            jt: 0,
+            jf: 0,
+            k: deny_enosys,
         });
 
         prog

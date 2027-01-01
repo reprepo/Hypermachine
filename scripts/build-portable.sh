@@ -109,7 +109,7 @@ else
   cat << 'EOF' > "${DIST_DIR}/vms/default/vm.toml"
 [vm]
 name = "default"
-ram_mb = 512
+ram_mb = "auto"
 cpu_mode = "jit"
 backend = "rv64"
 

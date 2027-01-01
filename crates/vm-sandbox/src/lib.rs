@@ -573,9 +573,9 @@ mod tests {
     #[test]
     fn linux_x86_64_seccomp_bpf_program_blocks_and_allows_expected_syscalls() {
         use crate::unix_impl::seccomp::{
-            build_x86_64_filter, deny_eperm_action, AUDIT_ARCH_X86_64, BLOCKED_X86_64_SYSCALLS,
-            BPF_JMP_JEQ_K, BPF_JMP_JGE_K, BPF_LD_W_ABS, BPF_RET_K, SECCOMP_RET_ALLOW,
-            X32_SYSCALL_BIT,
+            build_x86_64_filter, deny_enosys_action, deny_eperm_action, AUDIT_ARCH_X86_64,
+            BLOCKED_X86_64_SYSCALLS, BPF_JMP_JEQ_K, BPF_JMP_JGE_K, BPF_LD_W_ABS, BPF_RET_K,
+            ENOSYS_X86_64_SYSCALLS, SECCOMP_RET_ALLOW, X32_SYSCALL_BIT,
         };
 
         let prog = build_x86_64_filter();
@@ -611,6 +611,18 @@ mod tests {
         };
 
         let deny = deny_eperm_action();
+        let deny_enosys = deny_enosys_action();
+
+        // Syscalls in ENOSYS_X86_64_SYSCALLS (like clone3=435) must return ENOSYS so glibc
+        // gracefully falls back to clone(56) instead of failing thread creation with EPERM.
+        for &nr in ENOSYS_X86_64_SYSCALLS {
+            assert_eq!(
+                eval(AUDIT_ARCH_X86_64, nr),
+                deny_enosys,
+                "expected syscall {nr} to return ENOSYS"
+            );
+        }
+        assert_eq!(eval(AUDIT_ARCH_X86_64, 435), deny_enosys); // clone3
 
         // Every listed dangerous syscall must be denied with EPERM on x86_64.
         for &nr in BLOCKED_X86_64_SYSCALLS {
@@ -621,11 +633,10 @@ mod tests {
             );
         }
 
-        // Explicitly verify newly hardened syscalls are denied.
+        // Explicitly verify newly hardened syscalls are denied with EPERM.
         for &nr in &[
             57u32, // fork
             58,    // vfork
-            435,   // clone3
             310,   // process_vm_readv
             311,   // process_vm_writev
             425,   // io_uring_setup

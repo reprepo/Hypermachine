@@ -155,7 +155,12 @@ isovm snapshot inspect vms/default/snapshots/live.isosnap
 ```
 
 ### Pikanäppäimet ajon aikana
-- **Graafinen ikkuna:** `F5` Tallenna live-snapshot, `F6` Palauta snapshot, `F7` Verkko On/Off, `F8` Reset (myös klikattavat painikkeet yläpalkissa).
+- **Selain (Web UI) & Graafinen ikkuna (`winit` / Tkinter):**
+  - `F11` — Koko näytön tila (puhdas virtuaalinäyttö + hiirellä yläreunasta esiin liukuva HUD-pikapalkki; käynnistys suoraan koko näytölle valitsimella `--fullscreen` tai `vm.toml`:n `[display] fullscreen = true`)
+  - `F5` — Tallenna live-snapshot, `F6` — Palauta snapshot, `F7` — Verkko On/Off, `F8` — Reset, `F12` — Kuvakaappaus (PNG)
+  - `Ctrl+Shift+G` (selain / natiivi) tai `Right Ctrl` (natiivi / Tk) — Näppäimistökaappaus (kun päällä, `F11` ja funktiopainikkeet välittyvät suoraan vieraskoneelle)
+  - `Ctrl+Shift+H` — Suorituskyky-HUD (FPS / MIPS / resoluutio / skaalaustila)
+  - **Lisätoiminnot selaimessa:** Skaalaustilat (`Sovita` / `Täytä` / `1:1`) & terävä/pehmeä renderöinti, hiirilukko (Pointer Lock), pikanäppäinvalikko (`Ctrl+Alt+Del`, `Win`, `Alt+Tab`, `Alt+F4`, `F11`), leikepöydän synkronointi, älykäs Drag & Drop + kaksisuuntainen live-jakokansio (`http://10.0.2.2:<port>/shared/`), dynaaminen VNC-resoluutio (`VirtIO-VGA`) ja Intel HDA -äänituki (selaimen WebAudio-striimi tai isännän kaiuttimet).
 - **Headless-sarjakonsoli:** `Ctrl+A` ja sen jälkeen `x` (Lopeta), `s` (Tallenna snapshot), `r` (Palauta snapshot), `n` (Verkko On/Off), `a` (Välitä `Ctrl+A` vieraalle).
 
 ---

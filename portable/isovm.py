@@ -98,8 +98,95 @@ def default_data_dir() -> Path:
     return Path.home() / ".local" / "share" / "isovm"
 
 
-def parse_ram_mb(raw: str) -> int:
+def detect_host_ram_mb() -> Optional[int]:
+    """Detect total physical host RAM in MiB using Python stdlib only."""
+    # Linux: /proc/meminfo
+    try:
+        if os.path.isfile("/proc/meminfo"):
+            with open("/proc/meminfo", "r", encoding="utf-8", errors="ignore") as fh:
+                for line in fh:
+                    if line.startswith("MemTotal:"):
+                        parts = line.split()
+                        if len(parts) >= 2:
+                            kb = int(parts[1])
+                            mb = kb // 1024
+                            if mb > 0:
+                                return mb
+    except OSError:
+        pass
+
+    # Windows: GlobalMemoryStatusEx via kernel32
+    if sys.platform == "win32":
+        try:
+            class _MemoryStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_uint32),
+                    ("dwMemoryLoad", ctypes.c_uint32),
+                    ("ullTotalPhys", ctypes.c_uint64),
+                    ("ullAvailPhys", ctypes.c_uint64),
+                    ("ullTotalPageFile", ctypes.c_uint64),
+                    ("ullAvailPageFile", ctypes.c_uint64),
+                    ("ullTotalVirtual", ctypes.c_uint64),
+                    ("ullAvailVirtual", ctypes.c_uint64),
+                    ("ullAvailExtendedVirtual", ctypes.c_uint64),
+                ]
+
+            st = _MemoryStatusEx()
+            st.dwLength = ctypes.sizeof(_MemoryStatusEx)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+                mb = int(st.ullTotalPhys // (1024 * 1024))
+                if mb > 0:
+                    return mb
+        except Exception:
+            pass
+
+    # macOS: sysctl -n hw.memsize
+    if sys.platform == "darwin":
+        try:
+            out = subprocess.check_output(["sysctl", "-n", "hw.memsize"], timeout=2)
+            mb = int(out.decode("ascii").strip()) // (1024 * 1024)
+            if mb > 0:
+                return mb
+        except Exception:
+            pass
+
+    # POSIX fallback: os.sysconf
+    try:
+        if hasattr(os, "sysconf"):
+            pages = os.sysconf("SC_PHYS_PAGES")
+            page_size = os.sysconf("SC_PAGE_SIZE")
+            if isinstance(pages, int) and isinstance(page_size, int) and pages > 0 and page_size > 0:
+                mb = (pages * page_size) // (1024 * 1024)
+                if mb > 0:
+                    return mb
+    except Exception:
+        pass
+
+    return None
+
+
+def default_host_half_ram_mb(
+    min_mb: int = 64,
+    max_mb: int = 32768,
+    fallback_mb: int = 512,
+) -> int:
+    """Return half of the host machine's physical RAM in MiB, clamped to [min_mb, max_mb]."""
+    total_mb = detect_host_ram_mb()
+    if total_mb is None or total_mb <= 0:
+        return fallback_mb
+    half_mb = total_mb // 2
+    return max(min_mb, min(max_mb, half_mb))
+
+
+def default_wasm_ram_mb() -> int:
+    """Return half of host RAM clamped to a safe 32-bit WebAssembly linear memory ceiling (1024 MiB)."""
+    return default_host_half_ram_mb(min_mb=128, max_mb=1024, fallback_mb=512)
+
+
+def parse_ram_mb(raw: str, *, wasm: bool = False) -> int:
     text = str(raw).strip().upper()
+    if text in ("AUTO", ""):
+        return default_wasm_ram_mb() if wasm else default_host_half_ram_mb()
     if text.endswith("GIB"):
         mb = int(float(text[:-3]) * 1024)
     elif text.endswith("GB"):
@@ -233,6 +320,65 @@ def sanitize_snapshot_name(raw_name: str) -> Optional[str]:
     if not SAFE_SNAPSHOT_NAME_RE.match(name):
         return None
     return name
+
+
+def sanitize_shared_filename(raw_name: str) -> Optional[str]:
+    """Sanitize a user-uploaded filename for the shared transfer folder."""
+    name = urllib.parse.unquote(raw_name).strip()
+    name = name.replace("\\", "/").split("/")[-1].strip()
+    if not name or name in (".", ".."):
+        return None
+    cleaned = "".join(
+        ch if (32 <= ord(ch) < 127 and ch not in '<>:"/\\|?*') else "_"
+        for ch in name
+    ).strip(". ")
+    if not cleaned:
+        return None
+    return cleaned[:180]
+
+
+def detect_host_audio_driver() -> str:
+    """Detect the best native QEMU -audiodev driver for the host OS."""
+    if sys.platform.startswith("linux"):
+        xdg = os.environ.get("XDG_RUNTIME_DIR")
+        if xdg:
+            base = Path(xdg)
+            if (base / "pipewire-0").exists():
+                return "pipewire"
+            if (base / "pulse" / "native").exists():
+                return "pa"
+        return "alsa"
+    if os.name == "nt":
+        return "dsound"
+    if sys.platform == "darwin":
+        return "coreaudio"
+    return "none"
+
+
+def parse_multipart_single_file(content_type: str, body: bytes) -> Optional[Tuple[str, bytes]]:
+    """Minimal stdlib-only multipart/form-data parser for single file uploads (Python 3.8-3.13+)."""
+    m = re.search(r'boundary=(?:"([^"]+)"|([^\s;]+))', content_type, re.IGNORECASE)
+    if not m:
+        return None
+    boundary = (m.group(1) or m.group(2)).encode("latin-1")
+    delim = b"--" + boundary
+    parts = body.split(delim)
+    for part in parts[1:]:
+        if part.startswith(b"--"):
+            break
+        if part.startswith(b"\r\n"):
+            part = part[2:]
+        hdr_end = part.find(b"\r\n\r\n")
+        if hdr_end < 0:
+            continue
+        headers_raw = part[:hdr_end].decode("utf-8", errors="replace")
+        payload = part[hdr_end + 4 :]
+        if payload.endswith(b"\r\n"):
+            payload = payload[:-2]
+        fn_match = re.search(r'filename="([^"]+)"', headers_raw)
+        if fn_match:
+            return fn_match.group(1), payload
+    return None
 
 
 def resolve_inside(base_dir: Path, filename: str) -> Optional[Path]:
@@ -728,6 +874,9 @@ def _alloc_free_tcp_port(start: int = 0, end: int = 0) -> int:
 
 def default_os_profiles(data_dir: Path) -> Dict[str, Dict[str, object]]:
     profiles_root = data_dir / "profiles"
+    wasm_ram_mb = default_wasm_ram_mb()
+    ubuntu_ram_mb = default_host_half_ram_mb(min_mb=512, max_mb=32768, fallback_mb=2048)
+    windows_ram_mb = default_host_half_ram_mb(min_mb=1024, max_mb=32768, fallback_mb=4096)
     return {
         "alpine": {
             "id": "alpine",
@@ -735,7 +884,7 @@ def default_os_profiles(data_dir: Path) -> Dict[str, Dict[str, object]]:
             "engine": "wasm-rv64",
             "guest_os": "linux",
             "preset": "alpine-rv64",
-            "ram_mb": 256,
+            "ram_mb": wasm_ram_mb,
             "cpus": 1,
             "disk_gb": 16,
             "disk_path": str(data_dir / "disk.isodisk"),
@@ -755,7 +904,7 @@ def default_os_profiles(data_dir: Path) -> Dict[str, Dict[str, object]]:
             "engine": "qemu-x86_64",
             "guest_os": "linux",
             "preset": "ubuntu",
-            "ram_mb": 2048,
+            "ram_mb": ubuntu_ram_mb,
             "cpus": 2,
             "disk_gb": 32,
             "disk_path": str(profiles_root / "ubuntu" / "disk.qcow2"),
@@ -768,6 +917,8 @@ def default_os_profiles(data_dir: Path) -> Dict[str, Dict[str, object]]:
             "net_enabled": True,
             "accel": "auto",
             "boot_order": "auto",
+            "audio_mode": "browser",
+            "vga_model": "virtio",
         },
         "windows": {
             "id": "windows",
@@ -775,7 +926,7 @@ def default_os_profiles(data_dir: Path) -> Dict[str, Dict[str, object]]:
             "engine": "qemu-x86_64",
             "guest_os": "windows",
             "preset": "win11",
-            "ram_mb": 4096,
+            "ram_mb": windows_ram_mb,
             "cpus": 4,
             "disk_gb": 64,
             "disk_path": str(profiles_root / "windows" / "disk.qcow2"),
@@ -788,6 +939,8 @@ def default_os_profiles(data_dir: Path) -> Dict[str, Dict[str, object]]:
             "net_enabled": True,
             "accel": "auto",
             "boot_order": "auto",
+            "audio_mode": "browser",
+            "vga_model": "std",
         },
     }
 
@@ -867,6 +1020,8 @@ class QemuX86Manager:
         self.paused: bool = False
         self.net_enabled: bool = True
         self.accel_used: str = "tcg"
+        self.audio_mode_used: str = "browser"
+        self.vga_model_used: str = "std"
         self.last_error: str = ""
         self._serial_sock: Optional[socket.socket] = None
         self._log_buf = bytearray()
@@ -937,6 +1092,8 @@ class QemuX86Manager:
                 "vnc_ready": bool(running and self.vnc_port is not None),
                 "vnc_port": self.vnc_port if running else None,
                 "accel": self.accel_used if running else None,
+                "audio_mode": self.audio_mode_used if running else None,
+                "vga_model": self.vga_model_used if running else None,
                 "pid": self.proc.pid if (running and self.proc) else None,
                 "uptime_sec": round(time.time() - self.started_at, 1) if running else 0.0,
                 "disk_path": disk_path_str,
@@ -1265,13 +1422,45 @@ class QemuX86Manager:
             else:
                 args += ["-device", "e1000e,netdev=net0,id=nic0"]
 
-            # 8. Graphics (VNC loopback) + USB tablet absolute pointer + USB keyboard
+            # 8. Graphics (VNC loopback) + Audio (WebAudio via VNC or Host native) + USB input
+            audio_mode = str(profile.get("audio_mode") or "browser").lower()
+            if audio_mode not in ("browser", "host", "off"):
+                audio_mode = "browser"
+            vga_model = str(profile.get("vga_model") or ("std" if is_windows else "virtio")).lower()
+            if vga_model not in ("std", "virtio", "qxl"):
+                vga_model = "std"
+
+            if vga_model == "virtio":
+                args += ["-device", "virtio-vga"]
+            elif vga_model == "qxl":
+                args += ["-device", "qxl-vga"]
+            else:
+                args += ["-vga", "std"]
+
             args += [
-                "-vga", "std",
                 "-device", "qemu-xhci",
                 "-device", "usb-tablet",
                 "-device", "usb-kbd",
-                "-vnc", f"127.0.0.1:{vnc_disp}",
+            ]
+
+            vnc_target = f"127.0.0.1:{vnc_disp}"
+            if audio_mode == "browser":
+                args += [
+                    "-audiodev", "none,id=snd0",
+                    "-device", "ich9-intel-hda",
+                    "-device", "hda-duplex,audiodev=snd0",
+                ]
+                vnc_target = f"127.0.0.1:{vnc_disp},audiodev=snd0"
+            elif audio_mode == "host":
+                host_drv = detect_host_audio_driver()
+                args += [
+                    "-audiodev", f"{host_drv},id=snd0",
+                    "-device", "ich9-intel-hda",
+                    "-device", "hda-duplex,audiodev=snd0",
+                ]
+
+            args += [
+                "-vnc", vnc_target,
                 "-monitor", f"tcp:127.0.0.1:{mon_port},server=on,wait=off",
                 "-serial", f"tcp:127.0.0.1:{ser_port},server=on,wait=off",
             ]
@@ -1323,6 +1512,8 @@ class QemuX86Manager:
             self.paused = False
             self.net_enabled = net_enabled
             self.accel_used = effective_accel
+            self.audio_mode_used = audio_mode
+            self.vga_model_used = vga_model
             self._stop_threads.clear()
 
             # Wait briefly to detect immediate QEMU startup errors
@@ -1614,12 +1805,15 @@ class LocalWebState:
         self.disk_path = disk_path
         self.snapshots_dir = data_dir / "snapshots"
         self.isos_dir = data_dir / "isos"
+        self.shared_dir = data_dir / "shared"
         self.profiles_file = data_dir / "profiles.json"
         self.config_dict = config_dict
+        self.server_port: int = 0
         self.lock = threading.Lock()
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.snapshots_dir.mkdir(parents=True, exist_ok=True)
         self.isos_dir.mkdir(parents=True, exist_ok=True)
+        self.shared_dir.mkdir(parents=True, exist_ok=True)
         self.profiles: Dict[str, Dict[str, object]] = self._load_profiles()
         self.x86 = QemuX86Manager(data_dir)
 
@@ -1664,7 +1858,7 @@ class LocalWebState:
             "name", "preset", "ram_mb", "cpus", "disk_gb", "disk_path",
             "iso_path", "drivers_iso_path", "firmware", "disk_bus",
             "nic_model", "tpm_enabled", "net_enabled", "accel", "boot_order",
-            "cpu_mode",
+            "cpu_mode", "audio_mode", "vga_model",
         }
         prof = self.profiles[pid]
         for k, v in updates.items():
@@ -1681,6 +1875,31 @@ class LocalWebState:
             if entry.is_file() and entry.name.endswith(".isosnap"):
                 names.append(entry.name)
         return names
+
+    def list_shared_files(self) -> List[Dict[str, object]]:
+        if not self.shared_dir.is_dir():
+            return []
+        items: List[Dict[str, object]] = []
+        for entry in sorted(self.shared_dir.iterdir(), key=lambda p: p.name.lower()):
+            if entry.is_file() and not entry.name.startswith("."):
+                try:
+                    st = entry.stat()
+                    items.append({
+                        "name": entry.name,
+                        "size": st.st_size,
+                        "mtime": int(st.st_mtime),
+                        "url": f"/shared/{urllib.parse.quote(entry.name)}",
+                    })
+                except OSError:
+                    continue
+        return items
+
+    def shared_urls(self) -> Dict[str, str]:
+        port = self.server_port
+        return {
+            "guest_url": f"http://10.0.2.2:{port}/shared/" if port else "/shared/",
+            "host_url": f"http://127.0.0.1:{port}/shared/" if port else "/shared/",
+        }
 
 
 def make_web_handler(state: LocalWebState):
@@ -1713,18 +1932,71 @@ def make_web_handler(state: LocalWebState):
             self.end_headers()
             self.wfile.write(body)
 
-        def _send_file(self, path: Path) -> None:
+        def _send_file(self, path: Path, download_name: Optional[str] = None) -> None:
             if not path.is_file():
                 self._send_json(404, {"ok": False, "error": "not found"})
                 return
             size = path.stat().st_size
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
+            if download_name:
+                safe_disp = download_name.replace('"', "_")
+                self.send_header("Content-Disposition", f'attachment; filename="{safe_disp}"')
             self.send_header("Content-Length", str(size))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             with path.open("rb") as fh:
                 shutil.copyfileobj(fh, self.wfile, length=1024 * 1024)
+
+        def _render_shared_html(self) -> bytes:
+            import html as html_mod
+
+            with state.lock:
+                files = state.list_shared_files()
+                urls = state.shared_urls()
+            rows = []
+            for f in files:
+                name_esc = html_mod.escape(str(f["name"]))
+                href = html_mod.escape(str(f["url"]))
+                sz = html_mod.escape(format_bytes(int(f["size"])))
+                rows.append(
+                    f'<tr><td><a href="{href}">{name_esc}</a></td>'
+                    f'<td style="text-align:right;color:#94a3b8">{sz}</td></tr>'
+                )
+            table_body = (
+                "\n".join(rows)
+                if rows
+                else '<tr><td colspan="2" style="color:#94a3b8">Ei jaettuja tiedostoja vielä. Pudota tiedostoja Hypermachine-selainikkunaan tai lähetä alta.</td></tr>'
+            )
+            page = f"""<!DOCTYPE html>
+<html lang="fi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Hypermachine — Jaetut tiedostot</title>
+<style>
+body{{margin:0;padding:24px;background:#0a0e17;color:#e6eef9;font-family:system-ui,sans-serif;max-width:760px;margin:0 auto}}
+h1{{font-size:20px;margin:0 0 6px}}p{{color:#8fa1bc;font-size:13px}}
+.card{{background:#111827;border:1px solid #243046;border-radius:8px;padding:16px;margin:14px 0}}
+table{{width:100%;border-collapse:collapse}}th,td{{padding:8px 6px;border-bottom:1px solid #1e293b;font-size:13px}}
+a{{color:#38bdf8;text-decoration:none}}a:hover{{text-decoration:underline}}
+input[type=file]{{color:#cbd5e1;margin-right:8px}}
+button{{background:#0284c7;color:#fff;border:0;border-radius:6px;padding:7px 14px;font-weight:600;cursor:pointer}}
+</style></head><body>
+<h1>Hypermachine — Live-jakokansio</h1>
+<p>Kaksisuuntainen tiedostonsiirto isäntäkoneen ja virtuaalikoneen välillä (ei vaadi ajureita).<br>
+Vierasosoite (QEMU NAT): <code>{html_mod.escape(urls["guest_url"])}</code></p>
+<div class="card">
+<h2 style="font-size:15px;margin:0 0 10px">Lähetä tiedosto isäntäkoneelle</h2>
+<form method="POST" action="/shared/upload" enctype="multipart/form-data">
+<input type="file" name="file" required>
+<button type="submit">Lähetä</button>
+</form>
+</div>
+<div class="card">
+<h2 style="font-size:15px;margin:0 0 10px">Jaetut tiedostot ({len(files)})</h2>
+<table><thead><tr><th style="text-align:left">Tiedosto</th><th style="text-align:right">Koko</th></tr></thead>
+<tbody>{table_body}</tbody></table>
+</div>
+</body></html>"""
+            return page.encode("utf-8")
 
         def _read_json_body(self, max_bytes: int = 256 * 1024) -> Dict[str, object]:
             raw_len = self.headers.get("Content-Length")
@@ -1782,12 +2054,48 @@ def make_web_handler(state: LocalWebState):
                 self._send_bytes(200, "text/html; charset=utf-8", state.html_bytes)
                 return
 
+            if path in ("/shared", "/shared/"):
+                self._send_bytes(200, "text/html; charset=utf-8", self._render_shared_html())
+                return
+
+            if path.startswith("/shared/"):
+                raw_name = path[len("/shared/") :]
+                safe_name = sanitize_shared_filename(raw_name)
+                if not safe_name:
+                    self._send_json(400, {"ok": False, "error": "invalid shared filename"})
+                    return
+                target = resolve_inside(state.shared_dir, safe_name)
+                if target is None:
+                    self._send_json(400, {"ok": False, "error": "invalid shared path"})
+                    return
+                with state.lock:
+                    self._send_file(target, download_name=safe_name)
+                return
+
+            if path == "/api/shared/files":
+                with state.lock:
+                    files = state.list_shared_files()
+                    urls = state.shared_urls()
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "files": files,
+                        "guest_url": urls["guest_url"],
+                        "host_url": urls["host_url"],
+                        "shared_dir": str(state.shared_dir),
+                    },
+                )
+                return
+
             if path == "/api/status":
                 with state.lock:
                     disk_exists = state.disk_path.is_file()
                     disk_size = state.disk_path.stat().st_size if disk_exists else 0
                     snaps = state.list_snapshots()
                     profiles = state.profiles_with_runtime()
+                    shared_files = state.list_shared_files()
+                    shared_urls = state.shared_urls()
                 self._send_json(
                     200,
                     {
@@ -1798,9 +2106,18 @@ def make_web_handler(state: LocalWebState):
                         "disk_path": str(state.disk_path),
                         "snapshots": snaps,
                         "config": state.config_dict,
+                        "host_ram_mb": detect_host_ram_mb(),
+                        "default_ram_mb": default_host_half_ram_mb(),
+                        "default_wasm_ram_mb": default_wasm_ram_mb(),
                         "x86_caps": probe_x86_capabilities(state.data_dir),
                         "profiles": profiles,
                         "active_x86": state.x86.status_dict(),
+                        "shared": {
+                            "files": shared_files,
+                            "guest_url": shared_urls["guest_url"],
+                            "host_url": shared_urls["host_url"],
+                            "shared_dir": str(state.shared_dir),
+                        },
                     },
                 )
                 return
@@ -1874,6 +2191,109 @@ def make_web_handler(state: LocalWebState):
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
             qs = urllib.parse.parse_qs(parsed.query)
+
+            # Guest browser multipart upload to /shared/upload (bidirectional transfer)
+            if path == "/shared/upload":
+                raw_len = self.headers.get("Content-Length")
+                ctype = self.headers.get("Content-Type", "")
+                if raw_len is None:
+                    self._send_json(411, {"ok": False, "error": "Content-Length required"})
+                    return
+                try:
+                    content_length = int(raw_len)
+                except ValueError:
+                    self._send_json(400, {"ok": False, "error": "invalid Content-Length"})
+                    return
+                if content_length <= 0 or content_length > 512 * 1024 * 1024:
+                    self._send_json(413, {"ok": False, "error": "file too large (max 512 MiB via browser form)"})
+                    return
+                body = self.rfile.read(content_length)
+                parsed_file = parse_multipart_single_file(ctype, body)
+                if parsed_file is None:
+                    self._send_json(400, {"ok": False, "error": "invalid multipart upload"})
+                    return
+                orig_name, file_data = parsed_file
+                safe_name = sanitize_shared_filename(orig_name) or "upload.bin"
+                target = resolve_inside(state.shared_dir, safe_name)
+                if target is None:
+                    self._send_json(400, {"ok": False, "error": "invalid filename"})
+                    return
+                try:
+                    with state.lock:
+                        atomic_write_bytes(target, file_data)
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                    return
+                self.send_response(303)
+                self.send_header("Location", "/shared/")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+
+            # Host Web UI streaming upload to shared transfer folder (Drag & Drop)
+            if path == "/api/shared/upload":
+                raw_len = self.headers.get("Content-Length")
+                if raw_len is None:
+                    self._send_json(411, {"ok": False, "error": "Content-Length required"})
+                    return
+                try:
+                    content_length = int(raw_len)
+                except ValueError:
+                    self._send_json(400, {"ok": False, "error": "invalid Content-Length"})
+                    return
+                if content_length < 0 or content_length > MAX_UPLOAD_BYTES:
+                    self._send_json(413, {"ok": False, "error": "file too large"})
+                    return
+                raw_name = qs.get("name", ["shared-file.bin"])[0]
+                safe_name = sanitize_shared_filename(raw_name)
+                if not safe_name:
+                    self._send_json(400, {"ok": False, "error": "invalid filename"})
+                    return
+                target = resolve_inside(state.shared_dir, safe_name)
+                if target is None:
+                    self._send_json(400, {"ok": False, "error": "invalid path"})
+                    return
+                try:
+                    with state.lock:
+                        written = atomic_write_stream(target, self.rfile, content_length)
+                        files = state.list_shared_files()
+                        urls = state.shared_urls()
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                    return
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "name": safe_name,
+                        "bytes": written,
+                        "files": files,
+                        "guest_url": urls["guest_url"],
+                        "host_url": urls["host_url"],
+                    },
+                )
+                return
+
+            if path == "/api/shared/delete":
+                try:
+                    body = self._read_json_body()
+                    safe_name = sanitize_shared_filename(str(body.get("name") or ""))
+                except Exception as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                if not safe_name:
+                    self._send_json(400, {"ok": False, "error": "invalid filename"})
+                    return
+                target = resolve_inside(state.shared_dir, safe_name)
+                if target is None:
+                    self._send_json(400, {"ok": False, "error": "invalid path"})
+                    return
+                with state.lock:
+                    if target.is_file():
+                        target.unlink()
+                    files = state.list_shared_files()
+                self._send_json(200, {"ok": True, "files": files})
+                return
 
             # Streaming media upload endpoint (supports large ISO/disk files up to 16 GiB)
             if path == "/api/x86/upload-media":
@@ -2153,7 +2573,7 @@ def run_web_mode(args: argparse.Namespace, bundle: PayloadBundle) -> int:
     disk_path = (
         Path(args.disk).expanduser().resolve() if args.disk else (data_dir / "disk.isodisk")
     )
-    ram_mb = parse_ram_mb(args.ram)
+    ram_mb = parse_ram_mb(args.ram, wasm=True)
 
     state = LocalWebState(
         html_bytes=html_bytes,
@@ -2165,11 +2585,13 @@ def run_web_mode(args: argparse.Namespace, bundle: PayloadBundle) -> int:
             "cpu_mode": args.cpu_mode,
             "width": args.width,
             "height": args.height,
+            "fullscreen": bool(getattr(args, "fullscreen", False)),
         },
     )
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", args.port), make_web_handler(state))
     actual_port = server.server_address[1]
+    state.server_port = actual_port
     url = f"http://127.0.0.1:{actual_port}/"
 
     x86_caps = probe_x86_capabilities(data_dir)
@@ -2488,7 +2910,7 @@ def _boot_wasm_vm(
         kernel=bins["kernel"],
         initrd=bins["initrd"],
         disk_bytes=disk_bytes,
-        ram_mb=parse_ram_mb(args.ram),
+        ram_mb=parse_ram_mb(args.ram, wasm=True),
         disk_gb=args.disk_gb,
         width=args.width,
         height=args.height,
@@ -2807,6 +3229,16 @@ def run_tk_mode(args: argparse.Namespace, bundle: PayloadBundle) -> int:
 
     status_var = tk.StringVar(value="Running...")
     net_btn_text = tk.StringVar(value="Net: OFF (F7)")
+    fs_btn_text = tk.StringVar(value="Full (F11)")
+    grab_btn_text = tk.StringVar(value="Grab: OFF")
+    ui_state = {
+        "fullscreen": False,
+        "hud_visible": False,
+        "captured": False,
+        "last_rgba": None,
+        "last_w": fb_w,
+        "last_h": fb_h,
+    }
 
     def log_console(msg: str) -> None:
         console.configure(state=tk.NORMAL)
@@ -2856,6 +3288,71 @@ def run_tk_mode(args: argparse.Namespace, bundle: PayloadBundle) -> int:
         except Exception as exc:
             log_console(f"\n[IsoVM] Reset failed: {exc}\n")
 
+    def do_toggle_capture(_event=None) -> None:
+        ui_state["captured"] = not ui_state["captured"]
+        grab_btn_text.set("Grab: ON" if ui_state["captured"] else "Grab: OFF")
+        log_console(
+            f"\n[IsoVM] Keyboard capture: {'ON (R-Ctrl to release)' if ui_state['captured'] else 'OFF'}\n"
+        )
+
+    def do_screenshot(_event=None) -> None:
+        try:
+            shots_dir = Path(args.data_dir).expanduser().resolve() / "screenshots"
+            shots_dir.mkdir(parents=True, exist_ok=True)
+            shot_path = shots_dir / f"isovm-{int(time.time())}.ppm"
+            rgba = ui_state["last_rgba"]
+            w, h = ui_state["last_w"], ui_state["last_h"]
+            if rgba:
+                atomic_write_bytes(shot_path, rgba_to_ppm(w, h, rgba))
+                log_console(f"\n[IsoVM] Screenshot saved -> {shot_path}\n")
+            else:
+                log_console("\n[IsoVM] No framebuffer frame yet to capture.\n")
+        except Exception as exc:
+            log_console(f"\n[IsoVM] Screenshot failed: {exc}\n")
+
+    def set_fullscreen(enabled: bool) -> None:
+        ui_state["fullscreen"] = bool(enabled)
+        ui_state["hud_visible"] = False
+        fs_btn_text.set("Exit (F11)" if enabled else "Full (F11)")
+        try:
+            root.attributes("-fullscreen", enabled)
+        except Exception:
+            pass
+        if enabled:
+            toolbar.pack_forget()
+            toolbar.place_forget()
+            console_frame.pack_forget()
+            input_frame.pack_forget()
+            canvas.pack_forget()
+            canvas.configure(highlightthickness=0)
+            canvas.pack(expand=True, anchor=tk.CENTER)
+            root.configure(bg="#000000")
+        else:
+            toolbar.place_forget()
+            canvas.pack_forget()
+            root.configure(bg="#11151c")
+            toolbar.pack(side=tk.TOP, fill=tk.X)
+            canvas.configure(highlightthickness=1)
+            canvas.pack(side=tk.TOP, padx=6, pady=4)
+            console_frame.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=6, pady=(0, 4))
+            input_frame.pack(side=tk.BOTTOM, fill=tk.X, padx=6, pady=(0, 6))
+        canvas.focus_set()
+
+    def do_toggle_fullscreen(_event=None) -> None:
+        set_fullscreen(not ui_state["fullscreen"])
+
+    def on_root_motion(event) -> None:
+        if not ui_state["fullscreen"]:
+            return
+        y_root = event.y_root - root.winfo_rooty()
+        if not ui_state["hud_visible"] and y_root <= 8:
+            ui_state["hud_visible"] = True
+            toolbar.place(x=0, y=0, relwidth=1.0)
+            toolbar.lift()
+        elif ui_state["hud_visible"] and y_root > 40:
+            ui_state["hud_visible"] = False
+            toolbar.place_forget()
+
     btn_opts = {
         "bg": "#2b3545",
         "fg": "#e6edf3",
@@ -2878,6 +3375,15 @@ def run_tk_mode(args: argparse.Namespace, bundle: PayloadBundle) -> int:
         side=tk.LEFT, padx=3
     )
     tk.Button(toolbar, text="Reset (F8)", command=do_reset, **btn_opts).pack(side=tk.LEFT, padx=3)
+    tk.Button(toolbar, textvariable=grab_btn_text, command=do_toggle_capture, **btn_opts).pack(
+        side=tk.LEFT, padx=3
+    )
+    tk.Button(toolbar, text="Shot (F12)", command=do_screenshot, **btn_opts).pack(
+        side=tk.LEFT, padx=3
+    )
+    tk.Button(toolbar, textvariable=fs_btn_text, command=do_toggle_fullscreen, **btn_opts).pack(
+        side=tk.LEFT, padx=3
+    )
     tk.Label(
         toolbar, textvariable=status_var, bg="#1b222c", fg="#9fb3c8", font=("TkFixedFont", 9)
     ).pack(side=tk.RIGHT, padx=6)
@@ -2947,18 +3453,28 @@ def run_tk_mode(args: argparse.Namespace, bundle: PayloadBundle) -> int:
 
     # Keyboard & Mouse events -> VirtIO-Input (when Canvas is focused)
     def on_key_press(event) -> None:
-        if event.keysym == "F5":
-            do_save_snapshot()
+        if event.keysym == "Control_R":
+            do_toggle_capture()
             return
-        if event.keysym == "F6":
-            do_restore_snapshot()
-            return
-        if event.keysym == "F7":
-            do_toggle_net()
-            return
-        if event.keysym == "F8":
-            do_reset()
-            return
+        if not ui_state["captured"]:
+            if event.keysym == "F5":
+                do_save_snapshot()
+                return
+            if event.keysym == "F6":
+                do_restore_snapshot()
+                return
+            if event.keysym == "F7":
+                do_toggle_net()
+                return
+            if event.keysym == "F8":
+                do_reset()
+                return
+            if event.keysym == "F11":
+                do_toggle_fullscreen()
+                return
+            if event.keysym == "F12":
+                do_screenshot()
+                return
         if root.focus_get() is serial_entry:
             return
         code = TK_KEYSYM_TO_EVDEV.get(event.keysym)
@@ -2966,6 +3482,8 @@ def run_tk_mode(args: argparse.Namespace, bundle: PayloadBundle) -> int:
             vm.push_key(code, True)
 
     def on_key_release(event) -> None:
+        if event.keysym == "Control_R":
+            return
         if root.focus_get() is serial_entry:
             return
         code = TK_KEYSYM_TO_EVDEV.get(event.keysym)
@@ -2973,6 +3491,7 @@ def run_tk_mode(args: argparse.Namespace, bundle: PayloadBundle) -> int:
             vm.push_key(code, False)
 
     def on_mouse_motion(event) -> None:
+        on_root_motion(event)
         w, h = vm.fb_size()
         vm.push_mouse_abs(event.x, event.y, max(1, w - 1), max(1, h - 1))
 
@@ -2989,6 +3508,7 @@ def run_tk_mode(args: argparse.Namespace, bundle: PayloadBundle) -> int:
 
     root.bind("<KeyPress>", on_key_press)
     root.bind("<KeyRelease>", on_key_release)
+    root.bind("<Motion>", on_root_motion)
     canvas.bind("<Motion>", on_mouse_motion)
     canvas.bind("<ButtonPress>", on_mouse_press)
     canvas.bind("<ButtonRelease>", on_mouse_release)
@@ -3008,6 +3528,9 @@ def run_tk_mode(args: argparse.Namespace, bundle: PayloadBundle) -> int:
         w, h, rgba = res
         if w <= 0 or h <= 0:
             return
+        ui_state["last_rgba"] = rgba
+        ui_state["last_w"] = w
+        ui_state["last_h"] = h
         ppm = rgba_to_ppm(w, h, rgba)
         photo = tk.PhotoImage(data=ppm)
         photo_holder[0] = photo
@@ -3055,6 +3578,8 @@ def run_tk_mode(args: argparse.Namespace, bundle: PayloadBundle) -> int:
         root.destroy()
 
     root.protocol("WM_DELETE_WINDOW", on_close)
+    if getattr(args, "fullscreen", False):
+        set_fullscreen(True)
     refresh_fb(force=True)
     root.after(10, tick)
     root.mainloop()
@@ -3175,8 +3700,10 @@ def cmd_init_disk(args: argparse.Namespace) -> int:
 
 
 def cmd_init(args: argparse.Namespace) -> int:
+    ram_raw = str(args.ram).strip()
+    is_auto_ram = ram_raw.upper() in ("AUTO", "")
     try:
-        ram_mb = parse_ram_mb(args.ram)
+        ram_mb = parse_ram_mb(ram_raw)
     except ValueError as exc:
         sys.stderr.write(f"Error: invalid --ram value '{args.ram}': {exc}\n")
         return 1
@@ -3211,10 +3738,11 @@ def cmd_init(args: argparse.Namespace) -> int:
     else:
         vm_name = vm_dir.name or "default"
         disk_line = 'disk = "disk.isodisk"\n' if (args.disk_size_gb > 0 or disk_path.exists()) else ""
+        ram_toml_val = '"auto"' if is_auto_ram else str(ram_mb)
         toml_content = (
             "[vm]\n"
             f"name = {json.dumps(vm_name)}\n"
-            f"ram_mb = {ram_mb}\n"
+            f"ram_mb = {ram_toml_val}\n"
             'cpu_mode = "interpreter"\n'
             'backend = "rv64"\n'
             f"{disk_line}"
@@ -3297,7 +3825,11 @@ def build_parser() -> argparse.ArgumentParser:
         default="web",
         help="Execution mode: web (default, 0 pip deps), headless (wasmtime CLI), tk (wasmtime 2D GUI)",
     )
-    p_run.add_argument("--ram", default="256", help="Guest RAM in MiB (or e.g. 512M, 1G; default: 256)")
+    p_run.add_argument(
+        "--ram",
+        default="auto",
+        help="Guest RAM in MiB (or auto, 512M, 1G; default: auto = half of host RAM, capped at 1024 MiB for Wasm32)",
+    )
     p_run.add_argument("--disk-gb", type=int, default=16, help="Sparse CoW disk size in GiB (default: 16)")
     p_run.add_argument("--disk", default=None, help="Path to persistent .isodisk file")
     p_run.add_argument("--snapshot", default=None, help="Path to .isosnap file to load/save")
@@ -3311,6 +3843,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_run.add_argument("--width", type=int, default=800, help="VirtIO-GPU width in pixels (default: 800)")
     p_run.add_argument("--height", type=int, default=600, help="VirtIO-GPU height in pixels (default: 600)")
+    p_run.add_argument("--fullscreen", action="store_true", help="Start display in fullscreen mode (Tk/Web)")
     _add_common_source_args(p_run)
     p_run.set_defaults(func=cmd_run)
 
@@ -3339,8 +3872,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_init.add_argument(
         "--ram",
-        default="512M",
-        help="Guest RAM size (e.g. 512M, 1G, 2048; default: 512M)",
+        default="auto",
+        help="Guest RAM size (e.g. auto, 512M, 1G, 2048; default: auto = half of host RAM)",
     )
     p_init.add_argument(
         "--disk-size-gb",

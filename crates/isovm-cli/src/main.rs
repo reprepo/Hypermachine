@@ -8,7 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use clap::{Args, Parser, Subcommand};
-use config::{parse_ram_mb, VmConfigFile};
+use config::{default_host_half_ram_mb, parse_ram_mb, VmConfigFile};
 use vm_backend::{
     create_x86_disk, find_ovmf_pair_for_profile, probe_x86_host, resolve_accel, CpuMode, DiskBus,
     FirmwareMode, GuestOs, NetConfig, NicModel, QemuAccel, QemuConfig, QemuTcgBackend, Rv64Backend,
@@ -17,7 +17,7 @@ use vm_backend::{
 use vm_sandbox::SandboxConfig;
 use vm_storage::{CowDisk, RawDisk, ISODISK_MAGIC};
 use vm_ui::{
-    ControlAction, Framebuffer, InputEvent, MouseButton, SerialEscapeDecoder, UiStatus,
+    ControlAction, Framebuffer, InputEvent, MouseButton, ScaleMode, SerialEscapeDecoder, UiStatus,
     WindowConfig,
 };
 
@@ -36,7 +36,7 @@ struct Cli {
     #[arg(short, long, global = true)]
     config: Option<PathBuf>,
 
-    /// Override guest RAM size (e.g. 256M, 512M, 1G, 4GiB, 16G; range 64 MiB – 32 GiB)
+    /// Override guest RAM size (e.g. auto, 256M, 512M, 1G, 4GiB, 16G; default: half of host RAM)
     #[arg(long, global = true)]
     ram: Option<String>,
 
@@ -199,6 +199,21 @@ struct RunArgs {
     /// Override 2D framebuffer window height in pixels
     #[arg(long)]
     height: Option<u32>,
+    /// Start the virtual machine display in fullscreen mode
+    #[arg(long)]
+    fullscreen: bool,
+    /// Display scaling mode for native 2D window: fit, fill, or native (1:1)
+    #[arg(long)]
+    scale: Option<String>,
+    /// Show live performance HUD overlay (FPS / MIPS / resolution)
+    #[arg(long)]
+    hud: bool,
+    /// Enable virtual Intel HD Audio for graphical QEMU guests
+    #[arg(long)]
+    audio: bool,
+    /// Disable virtual audio even if enabled in vm.toml
+    #[arg(long)]
+    no_audio: bool,
     /// Primary installation ISO attached as a virtual CD-ROM
     #[arg(long)]
     iso: Option<PathBuf>,
@@ -288,6 +303,10 @@ struct ResolvedRun {
     headless: bool,
     width: u32,
     height: u32,
+    fullscreen: bool,
+    scale_mode: ScaleMode,
+    show_hud: bool,
+    audio: bool,
     restore_snapshot: Option<PathBuf>,
     snapshot_dir: PathBuf,
     no_sandbox: bool,
@@ -421,6 +440,22 @@ fn resolve_run(
     if width == 0 || height == 0 {
         return Err("display width and height must be greater than zero".to_string());
     }
+
+    let scale_str = args.scale.as_deref().unwrap_or(&cfg.display.scale_mode);
+    let scale_mode = ScaleMode::parse(scale_str).ok_or_else(|| {
+        format!("invalid scale mode '{scale_str}' (expected 'fit', 'fill', or 'native')")
+    })?;
+
+    if args.audio && args.no_audio {
+        return Err("cannot specify both --audio and --no-audio".to_string());
+    }
+    let audio = if args.no_audio {
+        false
+    } else if args.audio {
+        true
+    } else {
+        cfg.display.audio
+    };
 
     let snapshot_dir = base_dir
         .map(|d| d.join("snapshots"))
@@ -559,6 +594,10 @@ fn resolve_run(
         headless: args.headless || cfg.display.headless,
         width,
         height,
+        fullscreen: args.fullscreen || cfg.display.fullscreen,
+        scale_mode,
+        show_hud: args.hud || cfg.display.show_hud,
+        audio,
         restore_snapshot: args.snapshot.clone(),
         snapshot_dir,
         no_sandbox: args.no_sandbox,
@@ -631,6 +670,8 @@ fn build_qemu_config(run: &ResolvedRun) -> QemuConfig {
         qemu_sandbox: run.sandbox_enabled && !run.no_sandbox,
         vnc_allow_remote: false,
         net_socket_port: None,
+        fullscreen: run.fullscreen,
+        audio: run.audio,
     }
 }
 
@@ -951,6 +992,9 @@ fn run_gui(
     vm_name: String,
     width: u32,
     height: u32,
+    fullscreen: bool,
+    scale_mode: ScaleMode,
+    show_hud: bool,
     snapshot_dir: PathBuf,
 ) -> Result<(), String> {
     let (ui_host, ui_vm) = vm_ui::create_ui_channels();
@@ -1117,9 +1161,12 @@ fn run_gui(
         .map_err(|e| format!("failed to spawn VM execution thread: {e}"))?;
 
     let win_cfg = WindowConfig {
-        title: format!("IsoVM — {vm_name}"),
+        title: format!("Hypermachine (IsoVM) — {vm_name}"),
         width,
         height,
+        fullscreen,
+        scale_mode,
+        show_hud,
     };
     let ui_result = vm_ui::run_window(win_cfg, ui_host);
 
@@ -1335,7 +1382,7 @@ fn handle_windows_command(
                 )
             })?;
             let (
-                default_ram_mb,
+                _profile_default_ram_mb,
                 default_cpus,
                 default_fw_mode,
                 default_disk_bus,
@@ -1346,7 +1393,7 @@ fn handle_windows_command(
 
             let ram_mb = match ram_override {
                 Some(ram_str) => parse_ram_mb(ram_str).map_err(|e| e.to_string())?,
-                None => default_ram_mb,
+                None => default_host_half_ram_mb(),
             };
             let cpus = cpus.unwrap_or(default_cpus);
             if cpus == 0 {
@@ -1623,7 +1670,16 @@ fn run_vm(run: ResolvedRun) -> Result<(), String> {
     if run.headless {
         run_headless(backend, &run.snapshot_dir)
     } else {
-        run_gui(backend, run.name, run.width, run.height, run.snapshot_dir)
+        run_gui(
+            backend,
+            run.name,
+            run.width,
+            run.height,
+            run.fullscreen,
+            run.scale_mode,
+            run.show_hud,
+            run.snapshot_dir,
+        )
     }
 }
 
@@ -1651,6 +1707,10 @@ fn run_worker(args: WorkerArgs) -> Result<(), String> {
         headless: true,
         width: args.width,
         height: args.height,
+        fullscreen: false,
+        scale_mode: ScaleMode::Fit,
+        show_hud: false,
+        audio: false,
         restore_snapshot: args.snapshot,
         snapshot_dir: args.snapshot_dir,
         no_sandbox: args.no_sandbox,
@@ -1798,7 +1858,7 @@ fn main() {
                     .unwrap_or_default()
             );
             println!(
-                "  Display:          {} ({}x{})",
+                "  Display:          {} ({}x{}, fullscreen={}, scale={}, hud={}, audio={})",
                 if let Some(vnc) = &cfg.display.vnc {
                     format!("vnc ({vnc})")
                 } else if cfg.display.headless {
@@ -1807,7 +1867,11 @@ fn main() {
                     "window".to_string()
                 },
                 cfg.display.width,
-                cfg.display.height
+                cfg.display.height,
+                cfg.display.fullscreen,
+                cfg.display.scale_mode,
+                cfg.display.show_hud,
+                cfg.display.audio
             );
             if let Some(vnc) = &cfg.display.vnc {
                 println!("  VNC:              {vnc}");
@@ -2087,6 +2151,39 @@ headless = false
             unreachable!();
         };
         assert!(resolve_run(&cfg, None, &args).is_err());
+
+        let cli = Cli::try_parse_from(["isovm", "run", "--audio", "--no-audio"]).unwrap();
+        let Commands::Run(args) = cli.command else {
+            unreachable!();
+        };
+        assert!(resolve_run(&cfg, None, &args).is_err());
+    }
+
+    #[test]
+    fn test_fullscreen_scale_hud_and_audio_flags() {
+        let cfg = VmConfigFile::default();
+        let cli = Cli::try_parse_from([
+            "isovm",
+            "run",
+            "--fullscreen",
+            "--scale",
+            "native",
+            "--hud",
+            "--audio",
+        ])
+        .unwrap();
+        let Commands::Run(args) = cli.command else {
+            unreachable!();
+        };
+        let run = resolve_run(&cfg, None, &args).unwrap();
+        assert!(run.fullscreen);
+        assert_eq!(run.scale_mode, ScaleMode::Native);
+        assert!(run.show_hud);
+        assert!(run.audio);
+
+        let qcfg = build_qemu_config(&run);
+        assert!(qcfg.fullscreen);
+        assert!(qcfg.audio);
     }
 
     #[test]

@@ -50,13 +50,28 @@ cat << 'EOF' > "$TMP_DIR/rootfs/init"
 mount -t proc none /proc
 mount -t sysfs none /sys
 mount -t devtmpfs none /dev 2>/dev/null || true
+mkdir -p /dev/pts /tmp /run
+mount -t devpts devpts /dev/pts 2>/dev/null || true
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export HOME=/root
+export TERM="${TERM:-xterm-256color}"
 echo ""
 echo "========================================="
 echo "  Welcome to IsoVM RISC-V 64-bit Linux!"
 echo "========================================="
 uname -a
 free -m
-exec /bin/sh
+while true; do
+  if command -v setsid >/dev/null 2>&1 && command -v cttyhack >/dev/null 2>&1; then
+    setsid cttyhack /bin/sh
+  elif [ -c /dev/ttyS0 ] && command -v setsid >/dev/null 2>&1; then
+    setsid /bin/sh -c 'exec /bin/sh </dev/ttyS0 >/dev/ttyS0 2>&1'
+  else
+    /bin/sh +m
+  fi
+  echo ""
+  echo "[IsoVM] Shell exited; restarting..."
+done
 EOF
 chmod +x "$TMP_DIR/rootfs/init"
 

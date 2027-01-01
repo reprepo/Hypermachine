@@ -14,7 +14,7 @@ set -euo pipefail
 INSTALL_DIR="${HOME}/.local/share/isovm"
 BIN_DIR="${HOME}/.local/bin"
 REPO="${ISOVM_REPO:-reprepo/Hypermachine}"
-RAM="512M"
+RAM="auto"
 SKIP_IMAGES=0
 NO_NATIVE=0
 
@@ -34,7 +34,7 @@ Usage: $0 [OPTIONS]
 Options:
   --dir PATH        Install directory (default: ~/.local/share/isovm)
   --bin-dir PATH    PATH symlink directory (default: ~/.local/bin)
-  --ram SIZE        Default VM RAM size (default: 512M)
+  --ram SIZE        Default VM RAM size (default: auto = half of host RAM)
   --repo OWNER/REPO GitHub repository for release downloads (default: ${REPO})
   --skip-images     Skip downloading/copying guest images
   --no-native       Install without native Rust binary (Web/Python engine only)
@@ -169,7 +169,20 @@ download_release_asset() {
 parse_ram_to_mb() {
   local raw="${1^^}"
   raw="${raw// /}"
-  if [[ "${raw}" =~ ^([0-9]+)(GIB|GB|G)$ ]]; then
+  if [ "${raw}" = "AUTO" ] || [ -z "${raw}" ]; then
+    local kb=""
+    if [ -r /proc/meminfo ]; then
+      kb="$(awk '/^MemTotal:/{print $2; exit}' /proc/meminfo 2>/dev/null || true)"
+    fi
+    if [[ "${kb}" =~ ^[0-9]+$ ]] && [ "${kb}" -gt 0 ]; then
+      local mb=$(( kb / 2048 ))
+      if [ "${mb}" -lt 64 ]; then mb=64; fi
+      if [ "${mb}" -gt 32768 ]; then mb=32768; fi
+      echo "${mb}"
+      return 0
+    fi
+    echo "512"
+  elif [[ "${raw}" =~ ^([0-9]+)(GIB|GB|G)$ ]]; then
     echo $(( ${BASH_REMATCH[1]} * 1024 ))
   elif [[ "${raw}" =~ ^([0-9]+)(MIB|MB|M)?$ ]]; then
     echo "${BASH_REMATCH[1]}"

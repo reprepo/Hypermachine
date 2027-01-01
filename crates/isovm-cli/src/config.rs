@@ -5,7 +5,134 @@ use vm_sandbox::SandboxConfig;
 
 pub const MIN_RAM_MB: u64 = 64;
 pub const MAX_RAM_MB: u64 = 32768;
+/// Fallback guest RAM (in MiB) when host physical memory cannot be detected.
 pub const DEFAULT_RAM_MB: u64 = 512;
+
+/// Detects total physical host RAM in MiB, returning `None` if unavailable.
+pub fn detect_host_ram_mb() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(text) = std::fs::read_to_string("/proc/meminfo") {
+            for line in text.lines() {
+                if let Some(rest) = line.strip_prefix("MemTotal:") {
+                    if let Some(kb_str) = rest.split_whitespace().next() {
+                        if let Ok(kb) = kb_str.parse::<u64>() {
+                            let mb = kb / 1024;
+                            if mb > 0 {
+                                return Some(mb);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        unsafe {
+            let pages = libc::sysconf(libc::_SC_PHYS_PAGES);
+            let page_size = libc::sysconf(libc::_SC_PAGESIZE);
+            if pages > 0 && page_size > 0 {
+                let bytes = (pages as u128).saturating_mul(page_size as u128);
+                let mb = (bytes / (1024 * 1024)) as u64;
+                if mb > 0 {
+                    return Some(mb);
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct MemoryStatusEx {
+            dw_length: u32,
+            dw_memory_load: u32,
+            ull_total_phys: u64,
+            ull_avail_phys: u64,
+            ull_total_page_file: u64,
+            ull_avail_page_file: u64,
+            ull_total_virtual: u64,
+            ull_avail_virtual: u64,
+            ull_avail_extended_virtual: u64,
+        }
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+        }
+
+        let mut st = MemoryStatusEx {
+            dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+            dw_memory_load: 0,
+            ull_total_phys: 0,
+            ull_avail_phys: 0,
+            ull_total_page_file: 0,
+            ull_avail_page_file: 0,
+            ull_total_virtual: 0,
+            ull_avail_virtual: 0,
+            ull_avail_extended_virtual: 0,
+        };
+        if unsafe { GlobalMemoryStatusEx(&mut st) } != 0 {
+            let mb = st.ull_total_phys / (1024 * 1024);
+            if mb > 0 {
+                return Some(mb);
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut memsize: u64 = 0;
+        let mut size = std::mem::size_of::<u64>();
+        let name = b"hw.memsize\0";
+        let rc = unsafe {
+            libc::sysctlbyname(
+                name.as_ptr() as *const libc::c_char,
+                (&mut memsize as *mut u64) as *mut libc::c_void,
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 {
+            let mb = memsize / (1024 * 1024);
+            if mb > 0 {
+                return Some(mb);
+            }
+        }
+        None
+    }
+
+    #[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
+    {
+        unsafe {
+            let pages = libc::sysconf(libc::_SC_PHYS_PAGES);
+            let page_size = libc::sysconf(libc::_SC_PAGESIZE);
+            if pages > 0 && page_size > 0 {
+                let bytes = (pages as u128).saturating_mul(page_size as u128);
+                let mb = (bytes / (1024 * 1024)) as u64;
+                if mb > 0 {
+                    return Some(mb);
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        None
+    }
+}
+
+/// Returns half of the host machine's physical RAM in MiB, clamped to `MIN_RAM_MB..=MAX_RAM_MB`.
+/// Falls back to [`DEFAULT_RAM_MB`] if host memory cannot be detected.
+pub fn default_host_half_ram_mb() -> u64 {
+    match detect_host_ram_mb() {
+        Some(total_mb) if total_mb > 0 => (total_mb / 2).clamp(MIN_RAM_MB, MAX_RAM_MB),
+        _ => DEFAULT_RAM_MB,
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -46,7 +173,7 @@ impl Default for VmConfigFile {
 pub struct VmSection {
     #[serde(default = "default_name")]
     pub name: String,
-    #[serde(default = "default_ram_mb")]
+    #[serde(default = "default_ram_mb", deserialize_with = "deserialize_ram_mb")]
     pub ram_mb: u64,
     #[serde(default = "default_cpu_mode")]
     pub cpu_mode: String,
@@ -145,6 +272,14 @@ pub struct DisplaySection {
     #[serde(default = "default_height")]
     pub height: u32,
     #[serde(default)]
+    pub fullscreen: bool,
+    #[serde(default = "default_scale_mode")]
+    pub scale_mode: String,
+    #[serde(default)]
+    pub show_hud: bool,
+    #[serde(default)]
+    pub audio: bool,
+    #[serde(default)]
     pub vnc: Option<String>,
 }
 
@@ -154,6 +289,10 @@ impl Default for DisplaySection {
             headless: false,
             width: default_width(),
             height: default_height(),
+            fullscreen: false,
+            scale_mode: default_scale_mode(),
+            show_hud: false,
+            audio: false,
             vnc: None,
         }
     }
@@ -180,7 +319,39 @@ fn default_name() -> String {
     "default".to_string()
 }
 fn default_ram_mb() -> u64 {
-    DEFAULT_RAM_MB
+    default_host_half_ram_mb()
+}
+
+fn deserialize_ram_mb<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct RamMbVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for RamMbVisitor {
+        type Value = u64;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a RAM size in MiB (integer) or string such as \"auto\", \"2G\", \"1024M\"")
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(v)
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+            if v < 0 {
+                return Err(E::custom(format!("negative ram_mb value: {v}")));
+            }
+            Ok(v as u64)
+        }
+
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            parse_ram_mb(v).map_err(E::custom)
+        }
+    }
+
+    deserializer.deserialize_any(RamMbVisitor)
 }
 fn default_cpu_mode() -> String {
     "interpreter".to_string()
@@ -208,6 +379,9 @@ fn default_width() -> u32 {
 }
 fn default_height() -> u32 {
     768
+}
+fn default_scale_mode() -> String {
+    "fit".to_string()
 }
 
 impl VmConfigFile {
@@ -252,7 +426,7 @@ impl VmConfigFile {
     }
 }
 
-/// Parse RAM string such as `"512M"`, `"512MiB"`, `"1G"`, `"2GiB"`, or plain megabytes `"512"`.
+/// Parse RAM string such as `"auto"`, `"512M"`, `"512MiB"`, `"1G"`, `"2GiB"`, or plain megabytes `"512"`.
 pub fn parse_ram_mb(input: &str) -> Result<u64, ConfigError> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -260,6 +434,10 @@ pub fn parse_ram_mb(input: &str) -> Result<u64, ConfigError> {
             input.to_string(),
             "empty value".to_string(),
         ));
+    }
+
+    if trimmed.eq_ignore_ascii_case("auto") {
+        return Ok(default_host_half_ram_mb());
     }
 
     let upper = trimmed.to_ascii_uppercase();
@@ -308,9 +486,41 @@ mod tests {
         assert_eq!(parse_ram_mb("8G").unwrap(), 8192);
         assert_eq!(parse_ram_mb("16G").unwrap(), 16384);
         assert_eq!(parse_ram_mb("32G").unwrap(), 32768);
+        assert_eq!(parse_ram_mb("auto").unwrap(), default_host_half_ram_mb());
+        assert_eq!(parse_ram_mb("AUTO").unwrap(), default_host_half_ram_mb());
         assert!(parse_ram_mb("32M").is_err());
         assert!(parse_ram_mb("64G").is_err());
         assert!(parse_ram_mb("abc").is_err());
+    }
+
+    #[test]
+    fn test_auto_and_default_ram_uses_half_host_memory() {
+        let expected = default_host_half_ram_mb();
+        assert!((MIN_RAM_MB..=MAX_RAM_MB).contains(&expected));
+        if let Some(total) = detect_host_ram_mb() {
+            assert_eq!(expected, (total / 2).clamp(MIN_RAM_MB, MAX_RAM_MB));
+        }
+
+        let cfg_auto: VmConfigFile = toml::from_str(
+            r#"
+[vm]
+name = "auto-test"
+ram_mb = "auto"
+"#,
+        )
+        .unwrap();
+        cfg_auto.validate().unwrap();
+        assert_eq!(cfg_auto.vm.ram_mb, expected);
+
+        let cfg_omitted: VmConfigFile = toml::from_str(
+            r#"
+[vm]
+name = "omitted-test"
+"#,
+        )
+        .unwrap();
+        cfg_omitted.validate().unwrap();
+        assert_eq!(cfg_omitted.vm.ram_mb, expected);
     }
 
     #[test]

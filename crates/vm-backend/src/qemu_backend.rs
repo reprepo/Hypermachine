@@ -905,6 +905,10 @@ pub struct QemuConfig {
     /// Optional local TCP socket port for an external filtered network bridge
     /// (`-netdev socket,id=net0,connect=127.0.0.1:<port>`).
     pub net_socket_port: Option<u16>,
+    /// Launch native QEMU graphical window in fullscreen mode (`-full-screen`).
+    pub fullscreen: bool,
+    /// Enable virtual Intel HD Audio (`ich9-intel-hda` + `hda-duplex`) for graphical guests.
+    pub audio: bool,
 }
 
 impl Default for QemuConfig {
@@ -938,6 +942,8 @@ impl Default for QemuConfig {
             qemu_sandbox: true,
             vnc_allow_remote: false,
             net_socket_port: None,
+            fullscreen: false,
+            audio: false,
         }
     }
 }
@@ -1291,7 +1297,11 @@ pub fn build_qemu_args_with_sockets(
     // 8. Display, serial console, & USB tablet pointer input (explicit under `-nodefaults`).
     if let Some(vnc_addr) = &config.vnc {
         args.push("-vnc".to_string());
-        args.push(vnc_addr.clone());
+        if config.audio && is_x86_64 {
+            args.push(format!("{vnc_addr},audiodev=snd0"));
+        } else {
+            args.push(vnc_addr.clone());
+        }
         if is_x86_64 {
             args.push("-vga".to_string());
             args.push("std".to_string());
@@ -1304,20 +1314,40 @@ pub fn build_qemu_args_with_sockets(
         args.push("-nographic".to_string());
         args.push("-serial".to_string());
         args.push("stdio".to_string());
-    } else if is_x86_64 {
-        args.push("-vga".to_string());
-        args.push("std".to_string());
-        args.push("-device".to_string());
-        args.push("qemu-xhci".to_string());
-        args.push("-device".to_string());
-        args.push("usb-tablet".to_string());
-        if !is_windows {
+    } else {
+        if config.fullscreen {
+            args.push("-full-screen".to_string());
+        }
+        if is_x86_64 {
+            args.push("-vga".to_string());
+            args.push("std".to_string());
+            args.push("-device".to_string());
+            args.push("qemu-xhci".to_string());
+            args.push("-device".to_string());
+            args.push("usb-tablet".to_string());
+            if !is_windows {
+                args.push("-serial".to_string());
+                args.push("stdio".to_string());
+            }
+        } else {
             args.push("-serial".to_string());
             args.push("stdio".to_string());
         }
-    } else {
-        args.push("-serial".to_string());
-        args.push("stdio".to_string());
+    }
+
+    // 8b. Optional virtual Intel HD Audio (HDA) device for graphical x86_64 guests.
+    if config.audio && !config.headless && is_x86_64 {
+        let driver = if config.vnc.is_some() {
+            "none"
+        } else {
+            default_host_audio_driver()
+        };
+        args.push("-audiodev".to_string());
+        args.push(format!("{driver},id=snd0"));
+        args.push("-device".to_string());
+        args.push("ich9-intel-hda".to_string());
+        args.push("-device".to_string());
+        args.push("hda-duplex,audiodev=snd0".to_string());
     }
 
     // 9. Optional software TPM 2.0 device.
@@ -1344,6 +1374,35 @@ pub fn build_qemu_args_with_sockets(
 
     args.extend(config.extra_args.iter().cloned());
     args
+}
+
+/// Selects the default native QEMU `-audiodev` backend for the host OS.
+pub fn default_host_audio_driver() -> &'static str {
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR") {
+            let base = PathBuf::from(xdg);
+            if base.join("pipewire-0").exists() {
+                return "pipewire";
+            }
+            if base.join("pulse").join("native").exists() {
+                return "pa";
+            }
+        }
+        "alsa"
+    }
+    #[cfg(windows)]
+    {
+        "dsound"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "coreaudio"
+    }
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+    {
+        "none"
+    }
 }
 
 #[cfg(unix)]
@@ -2644,5 +2703,34 @@ mod tests {
                 "expected '{expected_arg}' in spawned QEMU args, got: {out}"
             );
         }
+    }
+
+    #[test]
+    fn qemu_args_fullscreen_and_audio_options() {
+        let mut cfg = QemuConfig::for_windows_profile(WindowsProfile::Win11);
+        cfg.fullscreen = true;
+        cfg.audio = true;
+        let args = build_qemu_args(&cfg);
+        assert!(args.contains(&"-full-screen".to_string()));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-device", "ich9-intel-hda"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-device", "hda-duplex,audiodev=snd0"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "-audiodev" && w[1].ends_with(",id=snd0")));
+
+        // VNC + audio routes audio through VNC Extended Audio (`audiodev=snd0` with `none`).
+        cfg.vnc = Some("127.0.0.1:0".to_string());
+        let vnc_args = build_qemu_args(&cfg);
+        assert!(!vnc_args.contains(&"-full-screen".to_string()));
+        assert!(vnc_args
+            .windows(2)
+            .any(|w| w == ["-vnc", "127.0.0.1:0,audiodev=snd0"]));
+        assert!(vnc_args
+            .windows(2)
+            .any(|w| w == ["-audiodev", "none,id=snd0"]));
     }
 }
