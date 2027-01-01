@@ -20,14 +20,15 @@
     .\Run-IsoVM.ps1 --help
 #>
 
-[CmdletBinding()]
-param(
-    [Parameter(ValueFromRemainingArguments = $true)]
-    [string[]]$IsoVmArgs = @()
-)
-
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+# Capture all raw CLI arguments verbatim (including --iso, --ram, -c, -h, etc.) without
+# [CmdletBinding()] / param() hijacking or rejecting Unix-style flags in PowerShell 5.1.
+[string[]]$forwardArgs = @()
+if ($null -ne $args) {
+    [string[]]$forwardArgs = @($args | ForEach-Object { [string]$_ })
+}
 
 $scriptDir = Split-Path -Parent $PSCommandPath
 $repoRoot = Split-Path -Parent $scriptDir
@@ -254,11 +255,6 @@ public static class IsoVmDllHost {
     }
 }
 "@
-}
-
-[string[]]$forwardArgs = @()
-if ($null -ne $IsoVmArgs) {
-    [string[]]$forwardArgs = @($IsoVmArgs)
 }
 
 if ($forwardArgs.Length -eq 0) {
