@@ -25,23 +25,28 @@ pub const VIRTIO_BLK_S_UNSUPP: u8 = 2;
 
 const REQ_HEADER_LEN: usize = 16;
 const BLK_ID_BYTES: &[u8] = b"isovm-blk0";
+/// Maximum per-request payload size accepted by `VirtioBlk` (16 MiB) to prevent guest-triggered OOM.
+pub const MAX_BLK_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 
 /// VirtIO 1.2 block device backed by a shared [`vm_storage::BlockDevice`].
 pub struct VirtioBlk {
     disk: Arc<Mutex<Box<dyn BlockDevice>>>,
     capacity_sectors: u64,
+    capacity_bytes: u64,
 }
 
 impl VirtioBlk {
     /// Creates a `VirtioBlk` sharing a thread-safe block device handle.
     pub fn new(disk: Arc<Mutex<Box<dyn BlockDevice>>>) -> Self {
-        let capacity_sectors = {
+        let capacity_bytes = {
             let guard = disk.lock().unwrap_or_else(|e| e.into_inner());
-            guard.size_bytes() / (SECTOR_SIZE as u64)
+            guard.size_bytes()
         };
+        let capacity_sectors = capacity_bytes / (SECTOR_SIZE as u64);
         Self {
             disk,
             capacity_sectors,
+            capacity_bytes,
         }
     }
 
@@ -102,7 +107,11 @@ impl VirtioDevice for VirtioBlk {
 
         let mut used_notify = false;
         while let Some(chain) = q.pop_chain(mem) {
-            let total_writable = chain.total_writable_len();
+            let Some(total_writable) = chain.checked_writable_len() else {
+                q.push_used(mem, chain.head_index, 0);
+                used_notify = true;
+                continue;
+            };
             if total_writable == 0 {
                 q.push_used(mem, chain.head_index, 0);
                 used_notify = true;
@@ -128,8 +137,12 @@ impl VirtioDevice for VirtioBlk {
             let (status, used_len) = match req_type {
                 VIRTIO_BLK_T_IN => {
                     let data_len = total_writable - 1;
-                    match byte_offset {
-                        Some(off) => {
+                    let valid_range = data_len <= MAX_BLK_REQUEST_BYTES
+                        && byte_offset
+                            .and_then(|off| off.checked_add(data_len as u64))
+                            .map_or(false, |end| end <= self.capacity_bytes);
+                    match (valid_range, byte_offset) {
+                        (true, Some(off)) => {
                             let mut buf = vec![0u8; data_len];
                             let res = {
                                 let mut disk = self.disk.lock().unwrap_or_else(|e| e.into_inner());
@@ -146,14 +159,20 @@ impl VirtioDevice for VirtioBlk {
                                 Err(_) => (VIRTIO_BLK_S_IOERR, 1),
                             }
                         }
-                        None => (VIRTIO_BLK_S_IOERR, 1),
+                        _ => (VIRTIO_BLK_S_IOERR, 1),
                     }
                 }
                 VIRTIO_BLK_T_OUT => {
-                    let total_readable = chain.total_readable_len();
-                    let data_len = total_readable.saturating_sub(REQ_HEADER_LEN);
-                    match byte_offset {
-                        Some(off) => {
+                    let data_len_opt = chain
+                        .checked_readable_len()
+                        .and_then(|r| r.checked_sub(REQ_HEADER_LEN));
+                    match (data_len_opt, byte_offset) {
+                        (Some(data_len), Some(off))
+                            if data_len <= MAX_BLK_REQUEST_BYTES
+                                && off
+                                    .checked_add(data_len as u64)
+                                    .map_or(false, |end| end <= self.capacity_bytes) =>
+                        {
                             let mut buf = vec![0u8; data_len];
                             if chain.read_range(mem, REQ_HEADER_LEN, &mut buf) == Some(data_len) {
                                 let res = {
@@ -169,7 +188,7 @@ impl VirtioDevice for VirtioBlk {
                                 (VIRTIO_BLK_S_IOERR, 1)
                             }
                         }
-                        None => (VIRTIO_BLK_S_IOERR, 1),
+                        _ => (VIRTIO_BLK_S_IOERR, 1),
                     }
                 }
                 VIRTIO_BLK_T_FLUSH => {
@@ -329,5 +348,99 @@ mod tests {
         assert_eq!(dram[(status_gpa - TEST_DRAM_BASE) as usize], VIRTIO_BLK_S_OK);
         let id_off = (id_gpa - TEST_DRAM_BASE) as usize;
         assert_eq!(&dram[id_off..id_off + BLK_ID_BYTES.len()], BLK_ID_BYTES);
+    }
+
+    #[test]
+    fn virtio_blk_rejects_oversized_and_oob_requests_without_allocating() {
+        let disk = CowDisk::in_memory(64 * 1024); // 64 KiB = 128 sectors
+        let mut mmio = VirtioMmio::new(VirtioBlk::from_disk(Box::new(disk)));
+        let mut dram = vec![0u8; 128 * 1024];
+
+        init_device(&mut mmio);
+        let mut q = TestQueue::setup(&mut mmio, 0, 16, TEST_DRAM_BASE + 0x1000);
+        set_driver_ok(&mut mmio);
+
+        let hdr_gpa = TEST_DRAM_BASE + 0x4000;
+        let status_gpa = TEST_DRAM_BASE + 0x4500;
+
+        // 1. Oversized VIRTIO_BLK_T_IN claiming 2 GiB writable buffer -> IOERR, no OOM.
+        {
+            let mut mem = GuestMemory::new(&mut dram, TEST_DRAM_BASE);
+            mem.write_u32(hdr_gpa, VIRTIO_BLK_T_IN).unwrap();
+            mem.write_u32(hdr_gpa + 4, 0).unwrap();
+            mem.write_u64(hdr_gpa + 8, 0).unwrap();
+            mem.write_bytes(status_gpa, &[0xFF]).unwrap();
+        }
+        q.write_desc(&mut dram, 0, hdr_gpa, 16, VRING_DESC_F_NEXT, 1);
+        q.write_desc(
+            &mut dram,
+            1,
+            TEST_DRAM_BASE + 0x5000,
+            0x8000_0000, // 2 GiB bogus length
+            VRING_DESC_F_WRITE | VRING_DESC_F_NEXT,
+            2,
+        );
+        q.write_desc(&mut dram, 2, status_gpa, 1, VRING_DESC_F_WRITE, 0);
+        q.push_avail(&mut dram, 0);
+        assert!(mmio.poll(&mut dram, TEST_DRAM_BASE));
+        let (id, used_len) = q.pop_used(&mut dram).unwrap();
+        assert_eq!(id, 0);
+        assert_eq!(used_len, 1);
+        assert_eq!(
+            dram[(status_gpa - TEST_DRAM_BASE) as usize],
+            VIRTIO_BLK_S_IOERR
+        );
+
+        // 2. Oversized VIRTIO_BLK_T_OUT claiming 2 GiB readable buffer -> IOERR, no OOM.
+        {
+            let mut mem = GuestMemory::new(&mut dram, TEST_DRAM_BASE);
+            mem.write_u32(hdr_gpa, VIRTIO_BLK_T_OUT).unwrap();
+            mem.write_u64(hdr_gpa + 8, 0).unwrap();
+            mem.write_bytes(status_gpa, &[0xFF]).unwrap();
+        }
+        q.write_desc(&mut dram, 3, hdr_gpa, 16, VRING_DESC_F_NEXT, 4);
+        q.write_desc(
+            &mut dram,
+            4,
+            TEST_DRAM_BASE + 0x5000,
+            0x8000_0000,
+            VRING_DESC_F_NEXT,
+            5,
+        );
+        q.write_desc(&mut dram, 5, status_gpa, 1, VRING_DESC_F_WRITE, 0);
+        q.push_avail(&mut dram, 3);
+        assert!(mmio.poll(&mut dram, TEST_DRAM_BASE));
+        let (_, used_len) = q.pop_used(&mut dram).unwrap();
+        assert_eq!(used_len, 1);
+        assert_eq!(
+            dram[(status_gpa - TEST_DRAM_BASE) as usize],
+            VIRTIO_BLK_S_IOERR
+        );
+
+        // 3. Out-of-bounds sector read -> IOERR before allocating buffer.
+        {
+            let mut mem = GuestMemory::new(&mut dram, TEST_DRAM_BASE);
+            mem.write_u32(hdr_gpa, VIRTIO_BLK_T_IN).unwrap();
+            mem.write_u64(hdr_gpa + 8, 128).unwrap(); // past end of 128-sector disk
+            mem.write_bytes(status_gpa, &[0xFF]).unwrap();
+        }
+        q.write_desc(&mut dram, 6, hdr_gpa, 16, VRING_DESC_F_NEXT, 7);
+        q.write_desc(
+            &mut dram,
+            7,
+            TEST_DRAM_BASE + 0x5000,
+            512,
+            VRING_DESC_F_WRITE | VRING_DESC_F_NEXT,
+            8,
+        );
+        q.write_desc(&mut dram, 8, status_gpa, 1, VRING_DESC_F_WRITE, 0);
+        q.push_avail(&mut dram, 6);
+        assert!(mmio.poll(&mut dram, TEST_DRAM_BASE));
+        let (_, used_len) = q.pop_used(&mut dram).unwrap();
+        assert_eq!(used_len, 1);
+        assert_eq!(
+            dram[(status_gpa - TEST_DRAM_BASE) as usize],
+            VIRTIO_BLK_S_IOERR
+        );
     }
 }

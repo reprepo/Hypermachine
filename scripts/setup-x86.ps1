@@ -244,6 +244,8 @@
         Write-Host "  [INFO] OVMF UEFI firmware:     not found (bundled inside QEMU's share\ folder)" -ForegroundColor Yellow
     }
 
+    Write-Host "  [INFO] TPM 2.0 (swtpm):        not supported on Windows hosts; pass --no-tpm for Windows 11 VMs" -ForegroundColor Yellow
+
     Write-Host ""
     Write-Host "[2/3] Checking Windows Hypervisor Platform (WHPX)..." -ForegroundColor White
     if ($Whpx.Available) {
@@ -295,11 +297,13 @@
     Write-Host "  # 1. Check x86_64 runtime readiness"
     Write-Host "  isovm.exe windows check"
     Write-Host ""
-    Write-Host "  # 2. Windows 11 (UEFI + TPM 2.0, 4 GiB RAM, 4 vCPUs, 64 GiB disk)"
-    Write-Host "  isovm.exe windows init vms\win11 --profile win11 --iso `"`$env:USERPROFILE\Downloads\Win11.iso`" --ram 4G --cpus 4 --disk-gb 64"
+    Write-Host "  # 2. Windows 11 on Windows hosts (UEFI, 4 GiB RAM, 4 vCPUs, 64 GiB disk)"
+    Write-Host "  #    Note: software TPM 2.0 (swtpm) is currently only supported on Linux/Unix hosts."
+    Write-Host "  #    On Windows hosts, pass --no-tpm when initializing or launching Windows 11 VMs."
+    Write-Host "  isovm.exe windows init vms\win11 --profile win11 --no-tpm --iso `"`$env:USERPROFILE\Downloads\Win11.iso`" --ram 4G --cpus 4 --disk-gb 64"
     Write-Host ""
     Write-Host "  #    With fast VirtIO storage/network drivers ISO:"
-    Write-Host "  isovm.exe windows init vms\win11 --profile win11 --iso `"`$env:USERPROFILE\Downloads\Win11.iso`" --drivers-iso images\virtio-win.iso --ram 4G --cpus 4 --disk-gb 64"
+    Write-Host "  isovm.exe windows init vms\win11 --profile win11 --no-tpm --iso `"`$env:USERPROFILE\Downloads\Win11.iso`" --drivers-iso images\virtio-win.iso --ram 4G --cpus 4 --disk-gb 64"
     Write-Host ""
     Write-Host "  # 3. Windows 10 (2 GiB RAM, 2 vCPUs)"
     Write-Host "  isovm.exe windows init vms\win10 --profile win10 --iso `"`$env:USERPROFILE\Downloads\Win10.iso`" --ram 2G --cpus 2"

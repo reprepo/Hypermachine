@@ -267,6 +267,15 @@ fn is_kvm_available() -> bool {
     }
 }
 
+#[allow(dead_code)]
+fn win_hv_platform_dll_path(system_root: Option<&std::ffi::OsStr>) -> PathBuf {
+    let root = system_root
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("System32").join("WinHvPlatform.dll")
+}
+
 /// Resolves the best concrete [`QemuAccel`] for `requested` and guest `arch`.
 pub fn resolve_accel(requested: QemuAccel, arch: &str) -> QemuAccel {
     if requested != QemuAccel::Auto {
@@ -287,9 +296,10 @@ pub fn resolve_accel(requested: QemuAccel, arch: &str) -> QemuAccel {
 
     #[cfg(target_os = "windows")]
     {
-        // WHPX is paired with `-accel tcg` fallback in `build_qemu_args_with_tpm`,
+        // WHPX is paired with `-accel tcg` fallback in `build_qemu_args_with_sockets`,
         // so emitting WHPX here safely falls back to TCG if Hyper-V is disabled.
-        if Path::new(r"C:\Windows\System32\WinHvPlatform.dll").is_file() {
+        let dll_path = win_hv_platform_dll_path(std::env::var_os("SystemRoot").as_deref());
+        if dll_path.is_file() {
             QemuAccel::Whpx
         } else {
             QemuAccel::Tcg
@@ -311,15 +321,17 @@ pub fn resolve_accel(requested: QemuAccel, arch: &str) -> QemuAccel {
     }
 }
 
-fn portable_qemu_dirs() -> Vec<PathBuf> {
+fn portable_qemu_dirs_from_exe(exe_path: Option<&Path>) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
 
-    if let Ok(exe_path) = std::env::current_exe() {
-        if let Some(exe_dir) = exe_path.parent() {
-            dirs.push(exe_dir.join("qemu").join("bin"));
-            dirs.push(exe_dir.join("qemu"));
-            dirs.push(exe_dir.to_path_buf());
+    if let Some(exe_dir) = exe_path.and_then(|p| p.parent()) {
+        dirs.push(exe_dir.join("qemu").join("bin"));
+        dirs.push(exe_dir.join("qemu"));
+        if let Some(parent_dir) = exe_dir.parent() {
+            dirs.push(parent_dir.join("qemu").join("bin"));
+            dirs.push(parent_dir.join("qemu"));
         }
+        dirs.push(exe_dir.to_path_buf());
     }
 
     #[cfg(unix)]
@@ -348,6 +360,11 @@ fn portable_qemu_dirs() -> Vec<PathBuf> {
     }
 
     dirs
+}
+
+fn portable_qemu_dirs() -> Vec<PathBuf> {
+    let exe = std::env::current_exe().ok();
+    portable_qemu_dirs_from_exe(exe.as_deref())
 }
 
 fn find_executable(base_name: &str) -> Option<PathBuf> {
@@ -842,6 +859,39 @@ pub fn create_x86_disk(
         .checked_mul(1024 * 1024 * 1024)
         .ok_or_else(|| BackendError::Config(format!("disk size {size_gb} GiB overflows u64")))?;
     let file = std::fs::File::create(path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+
+        const FSCTL_SET_SPARSE: u32 = 0x0009_00C4;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn DeviceIoControl(
+                h_device: *mut std::ffi::c_void,
+                dw_io_control_code: u32,
+                lp_in_buffer: *const std::ffi::c_void,
+                n_in_buffer_size: u32,
+                lp_out_buffer: *mut std::ffi::c_void,
+                n_out_buffer_size: u32,
+                lp_bytes_returned: *mut u32,
+                lp_overlapped: *mut std::ffi::c_void,
+            ) -> i32;
+        }
+
+        let mut bytes_returned: u32 = 0;
+        let _ = unsafe {
+            DeviceIoControl(
+                file.as_raw_handle(),
+                FSCTL_SET_SPARSE,
+                std::ptr::null(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                &mut bytes_returned,
+                std::ptr::null_mut(),
+            )
+        };
+    }
     file.set_len(size_bytes)?;
     Ok("raw".to_string())
 }
@@ -1013,6 +1063,20 @@ pub fn build_qemu_args_with_tpm(config: &QemuConfig, tpm_sock: Option<&Path>) ->
     build_qemu_args_with_sockets(config, tpm_sock, None)
 }
 
+/// Returns `true` when `config` selects the legacy i440FX `-machine pc` x86_64 machine type
+/// (Windows guest with IDE disk bus and SeaBIOS firmware).
+pub fn is_legacy_pc_machine(config: &QemuConfig) -> bool {
+    let arch = if config.arch.is_empty() {
+        "riscv64"
+    } else {
+        config.arch.as_str()
+    };
+    arch.eq_ignore_ascii_case("x86_64")
+        && config.guest_os == GuestOs::Windows
+        && config.disk_bus == DiskBus::Ide
+        && config.firmware_mode == FirmwareMode::Bios
+}
+
 /// Constructs the QEMU command-line arguments for a given [`QemuConfig`], optionally attaching
 /// an active `swtpm` TPM 2.0 control socket and/or a private QMP Unix control socket.
 pub fn build_qemu_args_with_sockets(
@@ -1028,6 +1092,7 @@ pub fn build_qemu_args_with_sockets(
     };
     let is_x86_64 = arch.eq_ignore_ascii_case("x86_64");
     let is_windows = config.guest_os == GuestOs::Windows;
+    let is_legacy_pc = is_legacy_pc_machine(config);
 
     // 0. Hardening baseline: never load host config files or unexpected default devices.
     args.push("-nodefaults".to_string());
@@ -1103,10 +1168,7 @@ pub fn build_qemu_args_with_sockets(
     // 2. Machine, RAM, SMP, and CPU/RTC/boot flags.
     args.push("-machine".to_string());
     if is_x86_64 {
-        if is_windows
-            && config.disk_bus == DiskBus::Ide
-            && config.firmware_mode == FirmwareMode::Bios
-        {
+        if is_legacy_pc {
             args.push("pc".to_string());
         } else if needs_smm {
             args.push("q35,smm=on".to_string());
@@ -1130,13 +1192,19 @@ pub fn build_qemu_args_with_sockets(
     }
 
     if is_x86_64 {
+        // Cap KVM guest physical address width to 39 bits (512 GiB) for guests <= 32 GiB RAM
+        // so OVMF UEFI does not trigger a #PF crash on hosts advertising >39-bit phys-bits.
+        let kvm_phys_bits = if effective_accel == QemuAccel::Kvm && ram_mb <= 32768 {
+            ",host-phys-bits=on,host-phys-bits-limit=39"
+        } else {
+            ""
+        };
         if is_windows {
             args.push("-cpu".to_string());
             if effective_accel == QemuAccel::Kvm {
-                args.push(
-                    "host,hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time,hv_vpindex,hv_synic,hv_stimer"
-                        .to_string(),
-                );
+                args.push(format!(
+                    "host,hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time,hv_vpindex,hv_synic,hv_stimer{kvm_phys_bits}"
+                ));
             } else {
                 args.push("max,hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time".to_string());
             }
@@ -1146,7 +1214,9 @@ pub fn build_qemu_args_with_sockets(
             args.push("menu=on".to_string());
         } else {
             args.push("-cpu".to_string());
-            if matches!(effective_accel, QemuAccel::Kvm | QemuAccel::Hvf) {
+            if effective_accel == QemuAccel::Kvm {
+                args.push(format!("host{kvm_phys_bits}"));
+            } else if effective_accel == QemuAccel::Hvf {
                 args.push("host".to_string());
             } else {
                 args.push("max".to_string());
@@ -1259,17 +1329,19 @@ pub fn build_qemu_args_with_sockets(
     if let Some(drivers_iso) = &config.drivers_iso_path {
         let drivers_escaped = escape_qemu_value(&drivers_iso.to_string_lossy());
         if is_x86_64 {
-            let bus = if config.disk_bus == DiskBus::Ide {
-                "ide.3"
+            let dev_arg = if is_legacy_pc {
+                "ide-cd,drive=cd1,bus=ide.1,unit=1"
+            } else if config.disk_bus == DiskBus::Ide {
+                "ide-cd,drive=cd1,bus=ide.3"
             } else {
-                "ide.2"
+                "ide-cd,drive=cd1,bus=ide.2"
             };
             args.push("-drive".to_string());
             args.push(format!(
                 "id=cd1,if=none,media=cdrom,readonly=on,file={drivers_escaped}"
             ));
             args.push("-device".to_string());
-            args.push(format!("ide-cd,drive=cd1,bus={bus}"));
+            args.push(dev_arg.to_string());
         } else {
             args.push("-drive".to_string());
             args.push(format!("file={drivers_escaped},media=cdrom,readonly=on"));
@@ -1341,8 +1413,8 @@ pub fn build_qemu_args_with_sockets(
         }
     }
 
-    // 8b. Optional virtual Intel HD Audio (HDA) device for graphical x86_64 guests.
-    if config.audio && !config.headless && is_x86_64 {
+    // 8b. Optional virtual Intel HD Audio (HDA) device for graphical/VNC x86_64 guests.
+    if config.audio && (!config.headless || config.vnc.is_some()) && is_x86_64 {
         let driver = if config.vnc.is_some() {
             "none"
         } else {
@@ -1500,6 +1572,8 @@ pub struct QemuTcgBackend {
     reader_thread: Option<JoinHandle<()>>,
     swtpm_child: Option<Child>,
     tpm_sock_path: Option<PathBuf>,
+    tpm_sock_dir: Option<PathBuf>,
+    tpm_auto_state_dir: Option<PathBuf>,
     qmp_sock_path: Option<PathBuf>,
     qmp_dir_path: Option<PathBuf>,
     net_bridge: Option<vm_net::QemuNetBridge>,
@@ -1517,6 +1591,8 @@ impl QemuTcgBackend {
             reader_thread: None,
             swtpm_child: None,
             tpm_sock_path: None,
+            tpm_sock_dir: None,
+            tpm_auto_state_dir: None,
             qmp_sock_path: None,
             qmp_dir_path: None,
             net_bridge: None,
@@ -1608,6 +1684,34 @@ impl QemuTcgBackend {
         }
     }
 
+    /// Non-blocking poll for QEMU subprocess exit.
+    ///
+    /// Returns `Ok(Some(exit_code))` once QEMU has exited (performing full cleanup of
+    /// `swtpm`, QMP socket, network bridge, sandbox jobs, and reader thread), or `Ok(None)`
+    /// while QEMU is still running.
+    pub fn try_wait(&mut self) -> Result<Option<i32>, BackendError> {
+        let Some(child) = self.child.as_mut() else {
+            return Err(BackendError::Execution(
+                "QEMU subprocess is not running".to_string(),
+            ));
+        };
+        match child.try_wait()? {
+            Some(status) => {
+                self.child = None;
+                self.child_stdin = None;
+                if let Some(handle) = self.reader_thread.take() {
+                    let _ = handle.join();
+                }
+                self.terminate_swtpm();
+                self.cleanup_qmp_socket();
+                self.stop_net_bridge();
+                self.sandbox_jobs.clear();
+                Ok(Some(status.code().unwrap_or(-1)))
+            }
+            None => Ok(None),
+        }
+    }
+
     /// Blocks until the QEMU subprocess exits and returns its exit code, cleaning up any
     /// companion `swtpm` daemon, QMP socket, network bridge, sandbox jobs, and serial reader thread.
     pub fn wait(&mut self) -> Result<i32, BackendError> {
@@ -1675,54 +1779,110 @@ impl QemuTcgBackend {
                 )
             })?;
 
-            let tpm_dir = self.config.tpm_state_dir.clone().unwrap_or_else(|| {
-                let seq = RUNTIME_DIR_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                std::env::temp_dir().join(format!("isovm-tpm-{}-{}", std::process::id(), seq))
-            });
-            std::fs::create_dir_all(&tpm_dir)?;
-            std::fs::set_permissions(&tpm_dir, std::fs::Permissions::from_mode(0o700))?;
+            let tpm_dir = match self.config.tpm_state_dir.clone() {
+                Some(dir) => dir,
+                None => {
+                    let seq = RUNTIME_DIR_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let dir = std::env::temp_dir()
+                        .join(format!("isovm-tpm-{}-{}", std::process::id(), seq));
+                    self.tpm_auto_state_dir = Some(dir.clone());
+                    dir
+                }
+            };
+            if let Err(e) = std::fs::create_dir_all(&tpm_dir)
+                .and_then(|()| std::fs::set_permissions(&tpm_dir, std::fs::Permissions::from_mode(0o700)))
+            {
+                self.terminate_swtpm();
+                return Err(BackendError::Io(e));
+            }
 
-            let sock_path = tpm_dir.join("swtpm-sock");
+            // Place the swtpm control socket in a dedicated comma-free temp dir so commas in
+            // `tpm_state_dir` never break `--ctrl type=unixio,path=...` option parsing.
+            let sock_seq = RUNTIME_DIR_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let sock_base = {
+                let td = std::env::temp_dir();
+                if td.to_string_lossy().contains(',') {
+                    PathBuf::from("/tmp")
+                } else {
+                    td
+                }
+            };
+            let sock_dir =
+                sock_base.join(format!("isovm-tpm-sock-{}-{}", std::process::id(), sock_seq));
+            if let Err(e) = std::fs::create_dir_all(&sock_dir)
+                .and_then(|()| std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o700)))
+            {
+                self.terminate_swtpm();
+                return Err(BackendError::Io(e));
+            }
+            self.tpm_sock_dir = Some(sock_dir.clone());
+
+            let sock_path = sock_dir.join("swtpm-sock");
             let _ = std::fs::remove_file(&sock_path);
+            self.tpm_sock_path = Some(sock_path.clone());
 
             let mut swtpm_cmd = Command::new(&swtpm_bin);
-            let swtpm_sb = vm_sandbox::ChildProcessSandbox {
-                memory_limit_bytes: None,
-                allow_gui_env: false,
-                extra_allowed_env: Vec::new(),
-                close_extra_fds: true,
-                kill_on_parent_exit: true,
-                no_new_privs: self.config.qemu_sandbox,
-                disable_core_dumps: true,
-            };
-            vm_sandbox::configure_external_command(&mut swtpm_cmd, &swtpm_sb);
-            let mut swtpm = swtpm_cmd
-                .arg("socket")
-                .arg("--tpmstate")
-                .arg(format!("dir={}", tpm_dir.to_string_lossy()))
+            if self.config.qemu_sandbox {
+                let swtpm_sb = vm_sandbox::ChildProcessSandbox {
+                    memory_limit_bytes: None,
+                    allow_gui_env: false,
+                    extra_allowed_env: Vec::new(),
+                    close_extra_fds: true,
+                    kill_on_parent_exit: true,
+                    no_new_privs: true,
+                    disable_core_dumps: true,
+                };
+                vm_sandbox::configure_external_command(&mut swtpm_cmd, &swtpm_sb);
+            }
+
+            swtpm_cmd.arg("socket");
+            // `swtpm --tpmstate` splits comma-separated sub-options and does not percent-decode
+            // URIs, so when `tpm_dir` contains `,` we pass it via the documented `TPM_PATH`
+            // environment variable instead (set after `configure_external_command` env_clear).
+            let tpm_dir_str = tpm_dir.to_string_lossy();
+            if tpm_dir_str.contains(',') {
+                swtpm_cmd.env("TPM_PATH", &tpm_dir);
+            } else {
+                swtpm_cmd
+                    .arg("--tpmstate")
+                    .arg(format!("dir={tpm_dir_str}"));
+            }
+
+            let mut swtpm = match swtpm_cmd
                 .arg("--ctrl")
-                .arg(format!("type=unixio,path={}", sock_path.to_string_lossy()))
+                .arg(format!(
+                    "type=unixio,path={},terminate",
+                    sock_path.to_string_lossy()
+                ))
+                .arg("--terminate")
                 .arg("--tpm2")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::inherit())
                 .spawn()
-                .map_err(|e| {
-                    BackendError::Execution(format!(
+            {
+                Ok(child) => child,
+                Err(e) => {
+                    self.terminate_swtpm();
+                    return Err(BackendError::Execution(format!(
                         "failed to spawn swtpm '{}': {e}",
                         swtpm_bin.display()
-                    ))
-                })?;
-
-            match vm_sandbox::attach_child_to_sandbox_job(&swtpm, None) {
-                Ok(Some(guard)) => self.sandbox_jobs.push(guard),
-                Ok(None) => {}
-                Err(e) => {
-                    let _ = swtpm.kill();
-                    let _ = swtpm.wait();
-                    return Err(BackendError::Execution(format!(
-                        "failed to attach swtpm to sandbox job: {e}"
                     )));
+                }
+            };
+
+            if self.config.qemu_sandbox {
+                match vm_sandbox::attach_child_to_sandbox_job(&swtpm, None) {
+                    Ok(Some(guard)) => self.sandbox_jobs.push(guard),
+                    Ok(None) => {}
+                    Err(e) => {
+                        let _ = swtpm.kill();
+                        let _ = swtpm.wait();
+                        self.terminate_swtpm();
+                        return Err(BackendError::Execution(format!(
+                            "failed to attach swtpm to sandbox job: {e}"
+                        )));
+                    }
                 }
             }
 
@@ -1730,6 +1890,7 @@ impl QemuTcgBackend {
             while !sock_path.exists() {
                 if let Ok(Some(status)) = swtpm.try_wait() {
                     self.sandbox_jobs.clear();
+                    self.terminate_swtpm();
                     return Err(BackendError::Execution(format!(
                         "swtpm exited prematurely with status {status}"
                     )));
@@ -1738,6 +1899,7 @@ impl QemuTcgBackend {
                     let _ = swtpm.kill();
                     let _ = swtpm.wait();
                     self.sandbox_jobs.clear();
+                    self.terminate_swtpm();
                     return Err(BackendError::Execution(format!(
                         "timed out waiting for swtpm socket '{}'",
                         sock_path.display()
@@ -1747,14 +1909,13 @@ impl QemuTcgBackend {
             }
 
             self.swtpm_child = Some(swtpm);
-            self.tpm_sock_path = Some(sock_path.clone());
             Ok(Some(sock_path))
         }
 
         #[cfg(not(unix))]
         {
             Err(BackendError::Config(
-                "TPM 2.0 enabled for Windows 11 but 'swtpm' was not found; install swtpm or disable tpm"
+                "TPM 2.0 via swtpm is currently supported on Unix hosts only; launch with --no-tpm (or set tpm = false in vm.toml) on Windows hosts"
                     .to_string(),
             ))
         }
@@ -1817,28 +1978,30 @@ impl QemuTcgBackend {
             qmp_sock.as_deref(),
         );
 
-        let is_native_gui = self.config.display_mode() == QemuDisplay::Native;
-        // On Linux, `memory_limit_bytes` sets virtual address space (`RLIMIT_AS`). QEMU TCG
-        // reserves ~1 GiB for its translation buffer plus guest RAM, VRAM, and thread stacks,
-        // and native GTK/SDL Mesa drivers map large GPU regions. On Windows, Job Object limits
-        // committed RAM rather than virtual reservations.
-        let qemu_rlimit_as = if is_native_gui {
-            None
-        } else {
-            Some(self.config.ram_bytes.saturating_add(2 * 1024 * 1024 * 1024))
-        };
-        let qemu_job_mem_limit = Some(self.config.ram_bytes.saturating_add(1024 * 1024 * 1024));
-        let qemu_sb = vm_sandbox::ChildProcessSandbox {
-            memory_limit_bytes: qemu_rlimit_as,
-            allow_gui_env: is_native_gui,
-            extra_allowed_env: Vec::new(),
-            close_extra_fds: true,
-            kill_on_parent_exit: true,
-            no_new_privs: self.config.qemu_sandbox,
-            disable_core_dumps: true,
-        };
         let mut cmd = Command::new(&exe);
-        vm_sandbox::configure_external_command(&mut cmd, &qemu_sb);
+        let qemu_job_mem_limit = Some(self.config.ram_bytes.saturating_add(1024 * 1024 * 1024));
+        if self.config.qemu_sandbox {
+            let is_native_gui = self.config.display_mode() == QemuDisplay::Native;
+            // On Linux, `memory_limit_bytes` sets virtual address space (`RLIMIT_AS`). QEMU TCG
+            // reserves ~1 GiB for its translation buffer plus guest RAM, VRAM, and thread stacks,
+            // and native GTK/SDL Mesa drivers map large GPU regions. On Windows, Job Object limits
+            // committed RAM rather than virtual reservations.
+            let qemu_rlimit_as = if is_native_gui {
+                None
+            } else {
+                Some(self.config.ram_bytes.saturating_add(2 * 1024 * 1024 * 1024))
+            };
+            let qemu_sb = vm_sandbox::ChildProcessSandbox {
+                memory_limit_bytes: qemu_rlimit_as,
+                allow_gui_env: is_native_gui,
+                extra_allowed_env: Vec::new(),
+                close_extra_fds: true,
+                kill_on_parent_exit: true,
+                no_new_privs: true,
+                disable_core_dumps: true,
+            };
+            vm_sandbox::configure_external_command(&mut cmd, &qemu_sb);
+        }
 
         let mut child = match cmd
             .args(&args)
@@ -1860,19 +2023,21 @@ impl QemuTcgBackend {
             }
         };
 
-        match vm_sandbox::attach_child_to_sandbox_job(&child, qemu_job_mem_limit) {
-            Ok(Some(guard)) => self.sandbox_jobs.push(guard),
-            Ok(None) => {}
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                self.terminate_swtpm();
-                self.cleanup_qmp_socket();
-                self.stop_net_bridge();
-                self.sandbox_jobs.clear();
-                return Err(BackendError::Execution(format!(
-                    "failed to attach QEMU to sandbox job: {e}"
-                )));
+        if self.config.qemu_sandbox {
+            match vm_sandbox::attach_child_to_sandbox_job(&child, qemu_job_mem_limit) {
+                Ok(Some(guard)) => self.sandbox_jobs.push(guard),
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    self.terminate_swtpm();
+                    self.cleanup_qmp_socket();
+                    self.stop_net_bridge();
+                    self.sandbox_jobs.clear();
+                    return Err(BackendError::Execution(format!(
+                        "failed to attach QEMU to sandbox job: {e}"
+                    )));
+                }
             }
         }
 
@@ -1904,15 +2069,26 @@ impl QemuTcgBackend {
 
     fn terminate_swtpm(&mut self) {
         if let Some(mut swtpm) = self.swtpm_child.take() {
-            let _ = swtpm.kill();
-            let _ = swtpm.wait();
+            let exited = matches!(swtpm.try_wait(), Ok(Some(_)));
+            if !exited {
+                let _ = swtpm.kill();
+                let _ = swtpm.wait();
+            }
         }
         if let Some(sock) = self.tpm_sock_path.take() {
             let _ = std::fs::remove_file(sock);
         }
+        if let Some(sock_dir) = self.tpm_sock_dir.take() {
+            let _ = std::fs::remove_dir(sock_dir);
+        }
+        if let Some(auto_state_dir) = self.tpm_auto_state_dir.take() {
+            let _ = std::fs::remove_dir_all(auto_state_dir);
+        }
     }
 
-    fn terminate_process(&mut self) {
+    /// Terminates the QEMU subprocess (attempting a graceful QMP `quit` on Unix before `kill`)
+    /// and cleans up `swtpm`, QMP sockets, network bridge, sandbox jobs, and reader thread.
+    pub fn terminate_process(&mut self) {
         self.child_stdin = None;
         if let Some(mut child) = self.child.take() {
             #[cfg(unix)]
@@ -2156,7 +2332,9 @@ mod tests {
         let mut kvm_cfg = cfg;
         kvm_cfg.accel = QemuAccel::Kvm;
         let kvm_args = build_qemu_args(&kvm_cfg);
-        assert!(kvm_args.windows(2).any(|w| w == ["-cpu", "host"]));
+        assert!(kvm_args
+            .windows(2)
+            .any(|w| w == ["-cpu", "host,host-phys-bits=on,host-phys-bits-limit=39"]));
     }
 
     #[test]
@@ -2206,7 +2384,7 @@ mod tests {
         assert!(args.windows(2).any(|w| {
             w == [
                 "-cpu",
-                "host,hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time,hv_vpindex,hv_synic,hv_stimer",
+                "host,hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time,hv_vpindex,hv_synic,hv_stimer,host-phys-bits=on,host-phys-bits-limit=39",
             ]
         }));
         assert!(args
@@ -2762,5 +2940,257 @@ mod tests {
         assert!(vnc_args
             .windows(2)
             .any(|w| w == ["-audiodev", "none,id=snd0"]));
+
+        // Regression test: `--headless --vnc --audio` must still emit `-audiodev none,id=snd0`
+        // so QEMU does not crash with "Audio backend 'snd0' not found".
+        cfg.headless = true;
+        let headless_vnc_args = build_qemu_args(&cfg);
+        assert!(headless_vnc_args
+            .windows(2)
+            .any(|w| w == ["-vnc", "127.0.0.1:0,audiodev=snd0"]));
+        assert!(headless_vnc_args
+            .windows(2)
+            .any(|w| w == ["-audiodev", "none,id=snd0"]));
+        assert!(headless_vnc_args
+            .windows(2)
+            .any(|w| w == ["-device", "ich9-intel-hda"]));
+        assert!(headless_vnc_args
+            .windows(2)
+            .any(|w| w == ["-device", "hda-duplex,audiodev=snd0"]));
+    }
+
+    #[test]
+    fn kvm_host_phys_bits_limit_applied_up_to_32gib_and_omitted_above() {
+        // Linux KVM <= 32 GiB
+        let mut linux_32g = QemuConfig {
+            arch: "x86_64".to_string(),
+            ram_bytes: 32768 * 1024 * 1024,
+            accel: QemuAccel::Kvm,
+            guest_os: GuestOs::Linux,
+            ..QemuConfig::default()
+        };
+        let args = build_qemu_args(&linux_32g);
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-cpu", "host,host-phys-bits=on,host-phys-bits-limit=39"]));
+
+        // Linux KVM > 32 GiB omits host-phys-bits-limit=39
+        linux_32g.ram_bytes = 32769 * 1024 * 1024;
+        let args_big = build_qemu_args(&linux_32g);
+        assert!(args_big.windows(2).any(|w| w == ["-cpu", "host"]));
+
+        // Windows KVM > 32 GiB omits host-phys-bits-limit=39
+        let mut win_big = QemuConfig::for_windows_profile(WindowsProfile::Win11);
+        win_big.accel = QemuAccel::Kvm;
+        win_big.ram_bytes = 65536 * 1024 * 1024;
+        let win_big_args = build_qemu_args(&win_big);
+        assert!(win_big_args.windows(2).any(|w| {
+            w == [
+                "-cpu",
+                "host,hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time,hv_vpindex,hv_synic,hv_stimer",
+            ]
+        }));
+    }
+
+    #[test]
+    fn legacy_pc_profile_drivers_iso_uses_ide1_unit1() {
+        let mut cfg = QemuConfig::for_windows_profile(WindowsProfile::Legacy);
+        cfg.accel = QemuAccel::Tcg;
+        cfg.disk_path = Some(PathBuf::from("vms/legacy/disk.raw"));
+        cfg.iso_path = Some(PathBuf::from("isos/win7.iso"));
+        cfg.drivers_iso_path = Some(PathBuf::from("isos/virtio-win.iso"));
+
+        assert!(is_legacy_pc_machine(&cfg));
+        let args = build_qemu_args(&cfg);
+        assert!(args.windows(2).any(|w| w == ["-machine", "pc"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-device", "ide-cd,drive=cd1,bus=ide.1,unit=1"]));
+        assert!(!args
+            .iter()
+            .any(|a| a.contains("bus=ide.3") || a.contains("bus=ide.2")));
+    }
+
+    #[test]
+    fn portable_qemu_dirs_checks_parent_install_dir_and_whpx_uses_systemroot() {
+        let exe = Path::new("/opt/isovm/bin/isovm");
+        let dirs = portable_qemu_dirs_from_exe(Some(exe));
+        assert!(dirs.contains(&PathBuf::from("/opt/isovm/bin/qemu/bin")));
+        assert!(dirs.contains(&PathBuf::from("/opt/isovm/bin/qemu")));
+        assert!(dirs.contains(&PathBuf::from("/opt/isovm/qemu/bin")));
+        assert!(dirs.contains(&PathBuf::from("/opt/isovm/qemu")));
+
+        assert_eq!(
+            win_hv_platform_dll_path(Some(std::ffi::OsStr::new(r"D:\WinOS"))),
+            PathBuf::from(r"D:\WinOS").join("System32").join("WinHvPlatform.dll")
+        );
+        assert_eq!(
+            win_hv_platform_dll_path(None),
+            PathBuf::from(r"C:\Windows")
+                .join("System32")
+                .join("WinHvPlatform.dll")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn qemu_sandbox_false_skips_child_sandbox_configuration() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let script = std::env::temp_dir().join(format!(
+            "isovm-test-sb-probe-{}.sh",
+            std::process::id()
+        ));
+        std::fs::write(
+            &script,
+            "#!/bin/sh\ngrep -E '^NoNewPrivs:' /proc/self/status 2>/dev/null || echo NoNewPrivs:unknown\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let run_probe = |sandbox: bool| -> String {
+            let cfg = QemuConfig {
+                qemu_binary: Some(script.clone()),
+                arch: "riscv64".to_string(),
+                ram_bytes: 64 * 1024 * 1024,
+                headless: true,
+                qemu_sandbox: sandbox,
+                ..QemuConfig::default()
+            };
+            let mut be = QemuTcgBackend::spawn(cfg).expect("spawn probe script");
+            let code = be.wait().expect("wait probe script");
+            assert_eq!(code, 0);
+            String::from_utf8_lossy(&be.drain_serial_output()).into_owned()
+        };
+
+        let out_sandboxed = run_probe(true);
+        let out_unsandboxed = run_probe(false);
+        let _ = std::fs::remove_file(&script);
+
+        #[cfg(target_os = "linux")]
+        {
+            assert!(
+                out_sandboxed.contains("NoNewPrivs:\t1"),
+                "expected NoNewPrivs=1 when qemu_sandbox=true, got: {out_sandboxed}"
+            );
+            assert!(
+                out_unsandboxed.contains("NoNewPrivs:\t0"),
+                "expected NoNewPrivs=0 when qemu_sandbox=false, got: {out_unsandboxed}"
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (out_sandboxed, out_unsandboxed);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn swtpm_handles_comma_state_dir_auto_terminates_and_cleans_up() {
+        use std::os::unix::net::UnixStream;
+
+        if find_executable("swtpm").is_none() {
+            return;
+        }
+
+        // 1. Comma in explicit persistent tpm_state_dir: must start cleanly, write state inside
+        //    that exact directory, exit automatically when control client disconnects, and remove
+        //    only the temporary socket directory (preserving the user's state dir).
+        let state_dir = std::env::temp_dir().join(format!(
+            "isovm-test-tpm,comma-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&state_dir);
+
+        let mut be = QemuTcgBackend {
+            config: QemuConfig {
+                tpm_enabled: true,
+                tpm_state_dir: Some(state_dir.clone()),
+                ..QemuConfig::default()
+            },
+            child: None,
+            child_stdin: None,
+            serial_out: Arc::new(Mutex::new(VecDeque::new())),
+            reader_thread: None,
+            swtpm_child: None,
+            tpm_sock_path: None,
+            tpm_sock_dir: None,
+            tpm_auto_state_dir: None,
+            qmp_sock_path: None,
+            qmp_dir_path: None,
+            net_bridge: None,
+            sandbox_jobs: Vec::new(),
+        };
+
+        let sock = be
+            .start_swtpm_if_needed()
+            .expect("swtpm should start with comma in tpm_state_dir")
+            .expect("socket path should be returned");
+        assert!(sock.exists());
+        assert!(!sock.to_string_lossy().contains(','));
+        let sock_dir = be.tpm_sock_dir.clone().expect("socket dir tracked");
+
+        // Send TPM2 CMD_INIT (2, 0) + CMD_SHUTDOWN (3) and disconnect; `--terminate` + `,terminate`
+        // should cause swtpm to exit on its own.
+        {
+            let mut stream = UnixStream::connect(&sock).expect("connect to swtpm ctrl socket");
+            stream.write_all(&2u32.to_be_bytes()).unwrap();
+            stream.write_all(&0u32.to_be_bytes()).unwrap();
+            let mut resp = [0u8; 4];
+            stream.read_exact(&mut resp).unwrap();
+            assert_eq!(u32::from_be_bytes(resp), 0);
+
+            stream.write_all(&3u32.to_be_bytes()).unwrap();
+            stream.read_exact(&mut resp).unwrap();
+            assert_eq!(u32::from_be_bytes(resp), 0);
+        }
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut auto_exited = false;
+        while std::time::Instant::now() < deadline {
+            if let Some(child) = be.swtpm_child.as_mut() {
+                if let Ok(Some(_)) = child.try_wait() {
+                    auto_exited = true;
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            auto_exited,
+            "swtpm should terminate automatically when client disconnects"
+        );
+        assert!(
+            state_dir.join("tpm2-00.permall").is_file(),
+            "swtpm should store TPM state inside comma-containing directory"
+        );
+
+        be.terminate_swtpm();
+        assert!(!sock.exists(), "swtpm socket should be cleaned up");
+        assert!(!sock_dir.exists(), "swtpm socket dir should be cleaned up");
+        assert!(state_dir.is_dir(), "user-provided tpm_state_dir must be preserved");
+        let _ = std::fs::remove_dir_all(&state_dir);
+
+        // 2. When `tpm_state_dir` is None, auto-created temp state dir is removed on cleanup.
+        be.config.tpm_state_dir = None;
+        let sock2 = be
+            .start_swtpm_if_needed()
+            .expect("swtpm should start with auto temp dir")
+            .expect("socket path");
+        let auto_state_dir = be
+            .tpm_auto_state_dir
+            .clone()
+            .expect("auto state dir tracked");
+        let sock_dir2 = be.tpm_sock_dir.clone().expect("socket dir tracked");
+        assert!(auto_state_dir.is_dir());
+        assert!(sock2.exists());
+
+        be.terminate_swtpm();
+        assert!(!sock2.exists());
+        assert!(!sock_dir2.exists());
+        assert!(
+            !auto_state_dir.exists(),
+            "auto-created temp TPM state dir must be removed in terminate_swtpm"
+        );
     }
 }

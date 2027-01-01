@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Hypermachine (IsoVM) — Multi-OS Web VM (Alpine / Ubuntu / Windows)</title>
+<title>Hypermachine (IsoVM) — Multi-OS Web VM &amp; Portable Emulators</title>
 <style>
   :root {
     --bg: #0a0e17;
@@ -18,6 +18,9 @@
     --text-dim: #64748b;
     --accent: #38bdf8;
     --accent-bg: rgba(56, 189, 248, 0.14);
+    --emu-accent: #a855f7;
+    --emu-accent-bg: rgba(168, 85, 247, 0.18);
+    --emu-accent-border: rgba(168, 85, 247, 0.5);
     --green: #22c55e;
     --green-bg: rgba(34, 197, 94, 0.14);
     --amber: #f59e0b;
@@ -757,9 +760,270 @@
     border-color: rgba(56, 189, 248, 0.55);
     color: #bae6fd;
   }
+  .os-tab[data-os="emulators"].active {
+    background: var(--emu-accent-bg);
+    border-color: var(--emu-accent-border);
+    color: #e9d5ff;
+  }
+  .os-tab[data-os="emulators"] .os-dot {
+    background: #a855f7;
+    opacity: 0.7;
+  }
+  .os-tab[data-os="emulators"].active .os-dot,
+  .os-tab[data-os="emulators"].is-running .os-dot {
+    opacity: 1;
+  }
   .os-tab.is-running .os-dot {
     background: var(--green);
     box-shadow: 0 0 6px var(--green);
+  }
+
+  .btn-emu {
+    background: #7e22ce;
+    border-color: var(--emu-accent);
+    color: #fff;
+    font-weight: 600;
+  }
+  .btn-emu:hover:not(:disabled) {
+    background: #6b21a8;
+    border-color: #c084fc;
+  }
+
+  /* Emulators In-Window Host & Launcher UI */
+  .emu-wasm-host {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    background: #000;
+    z-index: 4;
+  }
+  .emu-wasm-host iframe {
+    display: block;
+    width: 100%;
+    height: 100%;
+    border: none;
+    background: #000;
+  }
+
+  .gpu-overlay {
+    z-index: 5;
+  }
+  .gpu-overlay.emu-launcher-mode {
+    inset: 0;
+    padding: 16px;
+    border-radius: 0;
+    background: radial-gradient(circle at top, rgba(168, 85, 247, 0.14), rgba(6, 9, 15, 0.96) 55%);
+    pointer-events: auto;
+    justify-content: flex-start;
+    align-items: center;
+    overflow-y: auto;
+    text-align: left;
+  }
+  .emu-launcher-card {
+    width: min(1040px, 100%);
+    margin: auto 0;
+    background: rgba(15, 22, 37, 0.95);
+    border: 1px solid var(--emu-accent-border);
+    border-radius: 10px;
+    padding: 14px 16px;
+    box-shadow: 0 18px 46px rgba(0, 0, 0, 0.65);
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  #drawer-emu-panel {
+    max-height: 68vh;
+    overflow-y: auto;
+    padding-right: 2px;
+  }
+  .emu-panel-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .emu-installer-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px 12px;
+    padding: 9px 12px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--emu-accent-border);
+    background: rgba(168, 85, 247, 0.1);
+  }
+  .emu-installer-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 220px;
+    flex: 1 1 280px;
+  }
+  .emu-installer-title {
+    font-weight: 600;
+    font-size: 12px;
+    color: #f3e8ff;
+  }
+  .emu-installer-sub {
+    font-size: 11px;
+    color: var(--text-muted);
+    font-family: var(--font-mono);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .emu-progress-track {
+    width: 100%;
+    height: 6px;
+    border-radius: 999px;
+    background: rgba(0, 0, 0, 0.45);
+    overflow: hidden;
+    margin-top: 3px;
+  }
+  .emu-progress-fill {
+    height: 100%;
+    width: 0%;
+    background: linear-gradient(90deg, #9333ea, #c084fc);
+    transition: width 0.25s ease;
+  }
+  .emu-console-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+    gap: 8px;
+  }
+  .emu-console-card {
+    text-align: left;
+    background: var(--bg-panel);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 8px 10px;
+    cursor: pointer;
+    color: var(--text);
+    font-family: var(--font-ui);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    transition: border-color 0.14s, background 0.14s, transform 0.1s;
+  }
+  .emu-console-card:hover {
+    background: var(--bg-elev);
+    border-color: var(--border-strong);
+  }
+  .emu-console-card.selected {
+    background: rgba(168, 85, 247, 0.15);
+    border-color: var(--emu-accent);
+    box-shadow: 0 0 0 1px rgba(168, 85, 247, 0.35);
+  }
+  .emu-console-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .emu-console-name {
+    font-weight: 700;
+    font-size: 13px;
+    color: #fff;
+  }
+  .emu-status-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--amber);
+    flex-shrink: 0;
+  }
+  .emu-status-dot.installed {
+    background: var(--green);
+    box-shadow: 0 0 6px rgba(34, 197, 94, 0.7);
+  }
+  .emu-engine-tag {
+    font-size: 10px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    display: inline-block;
+    width: fit-content;
+    border: 1px solid var(--border);
+    color: #d8b4fe;
+    background: rgba(168, 85, 247, 0.12);
+  }
+  .emu-engine-tag.native {
+    color: #bae6fd;
+    background: rgba(56, 189, 248, 0.12);
+    border-color: rgba(56, 189, 248, 0.35);
+  }
+  .emu-console-meta {
+    font-size: 11px;
+    color: var(--text-muted);
+    display: flex;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .emu-detail-grid {
+    display: grid;
+    grid-template-columns: 1.55fr 1fr;
+    gap: 10px;
+  }
+  @media (max-width: 820px) {
+    .emu-detail-grid {
+      grid-template-columns: 1fr;
+    }
+  }
+  .emu-rom-list {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    max-height: 190px;
+    overflow-y: auto;
+  }
+  .emu-rom-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 5px 8px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-elev);
+    border: 1px solid var(--border);
+    font-size: 12px;
+  }
+  .emu-rom-row:hover {
+    border-color: var(--emu-accent-border);
+  }
+  .emu-rom-name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text);
+  }
+  .emu-rom-size {
+    color: var(--text-muted);
+    font-size: 11px;
+    white-space: nowrap;
+  }
+  .emu-bios-box {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .emu-controls-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px 12px;
+    padding: 7px 10px;
+    border-radius: var(--radius-sm);
+    background: rgba(6, 9, 15, 0.72);
+    border: 1px solid var(--border);
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+  .emu-controls-bar strong {
+    color: #e9d5ff;
   }
 
   /* x86_64 OS Settings Drawer */
@@ -1176,6 +1440,9 @@
         <button id="os-tab-windows" class="os-tab" data-os="windows" type="button" title="Windows 11 / 10 / ReactOS x86_64 (QEMU + Internet NAT)">
           <span class="os-dot"></span>Windows
         </button>
+        <button id="os-tab-emulators" class="os-tab" data-os="emulators" type="button" title="Portable Emulators (NES, SNES, GB/GBC, GBA, N64, PS1, GameCube, PS2, PS3 — kaikki samassa ikkunassa)">
+          <span class="os-dot"></span>Emulators
+        </button>
       </div>
 
       <div class="seg" role="tablist" aria-label="Näkymätila">
@@ -1247,12 +1514,44 @@
       <button id="btn-cad" class="btn" type="button" disabled title="Lähetä Ctrl+Alt+Del vieraalle">Ctrl+Alt+Del</button>
     </div>
 
-    <div class="tb-group">
+    <!-- Portable Emulators Toolbar Group -->
+    <div id="tb-emu" class="tb-group hidden">
+      <span class="tb-label">Konsoli</span>
+      <select id="sel-emu-console" class="ctrl-select" aria-label="Valitse pelikonsoli">
+        <option value="nes">NES (WASM)</option>
+        <option value="snes">SNES (WASM)</option>
+        <option value="gb">Game Boy / GBC (WASM)</option>
+        <option value="gba">GBA (WASM)</option>
+        <option value="n64">N64 (WASM)</option>
+        <option value="ps1">PS1 (WASM)</option>
+        <option value="gamecube">GameCube (Dolphin)</option>
+        <option value="ps2">PS2 (PCSX2)</option>
+        <option value="ps3">PS3 (RPCS3)</option>
+      </select>
+      <button id="btn-emu-menu" class="btn btn-emu" type="button" title="Avaa tai sulje Emulators-kirjasto ja BIOS/asennushallinta">Emulators-valikko</button>
+      <button id="btn-emu-stop" class="btn btn-danger" type="button" disabled title="Lopeta käynnissä oleva peli">Lopeta peli</button>
+      <span class="tb-label">Paikka</span>
+      <select id="sel-emu-slot" class="ctrl-select" aria-label="Tallennustilan paikka (Save State slot)" title="Save State -paikka (F5 / F6)">
+        <option value="0" selected>0</option>
+        <option value="1">1</option>
+        <option value="2">2</option>
+        <option value="3">3</option>
+        <option value="4">4</option>
+        <option value="5">5</option>
+        <option value="6">6</option>
+        <option value="7">7</option>
+        <option value="8">8</option>
+        <option value="9">9</option>
+      </select>
+      <span id="emu-gamepad-badge" class="badge" title="USB / Bluetooth peliohjainten tila (Web Gamepad API)"><span class="dot"></span><span id="emu-gamepad-text">Ei ohjainta</span></span>
+    </div>
+
+    <div id="tb-net-group" class="tb-group">
       <button id="btn-net" class="btn" type="button" disabled>Verkko: Air-gap <span class="kbd">F7</span></button>
     </div>
 
     <div class="tb-group">
-      <span class="tb-label">Snapshot</span>
+      <span id="tb-snap-label" class="tb-label">Snapshot</span>
       <button id="btn-snap-save" class="btn" type="button" disabled>Tallenna <span class="kbd">F5</span></button>
       <button id="btn-snap-load" class="btn" type="button" disabled>Palauta <span class="kbd">F6</span></button>
       <button id="btn-snap-dl" class="btn" type="button" disabled>Lataa .isosnap</button>
@@ -1468,6 +1767,11 @@
         <span class="drawer-note">Vaihda käyttöjärjestelmää yläpalkista milloin tahansa — jokaisella OS:llä on oma erillinen levynsä.</span>
       </div>
     </div>
+
+    <!-- Panel C: Portable Emulators Library, Installer, ROMs & BIOS -->
+    <div id="drawer-emu-panel" class="hidden"></div>
+    <input id="file-emu-rom" type="file" class="sr-only">
+    <input id="file-emu-bios" type="file" class="sr-only">
   </section>
 
   <!-- Progress Banner -->
@@ -1534,6 +1838,7 @@
       </div>
       <div id="gpu-stage" class="gpu-stage">
         <canvas id="gpu-canvas" width="800" height="600" tabindex="0"></canvas>
+        <div id="emu-wasm-host" class="emu-wasm-host hidden"></div>
         <div id="gpu-overlay" class="gpu-overlay">
           <h3 id="gpu-overlay-title">VirtIO-GPU 2D-näyttö valmiustilassa</h3>
           <p id="gpu-overlay-desc">Alpine Linux käynnistyy oletuksena sarjakonsoliin. 2D-näyttö aktivoituu automaattisesti heti kun vierasjärjestelmä piirtää kehyspuskuriin (framebuffer). Klikkaa näyttöä ohjataksesi VirtIO-näppäimistöä ja -hiirtä.</p>
@@ -1541,6 +1846,7 @@
             <button id="btn-overlay-boot" class="btn btn-primary" type="button">Käynnistä</button>
             <button id="btn-overlay-settings" class="btn" type="button">Valitse ISO &amp; Asetukset</button>
           </div>
+          <div id="emu-launcher-card" class="emu-launcher-card hidden"></div>
         </div>
       </div>
     </section>
@@ -1680,7 +1986,7 @@
   <!-- Smart Drag & Drop Overlay -->
   <div id="drop-overlay" class="drop-overlay hidden">
     <h2>Pudota tiedosto Hypermachineen</h2>
-    <p><strong>.isosnap</strong> palauttaa snapshotin · <strong>.isodisk</strong> tuo virtuaalilevyn · <strong>.iso</strong> liittää asennusmedian · muut tiedostot lisätään suoraan live-jakokansioon (<code>10.0.2.2</code>)!</p>
+    <p><strong>ROM / ISO</strong> (<code>.nes .sfc .gb .gba .z64 .pbp .rvz .chd .pkg</code>) käynnistyy suoraan Emulators-tilassa · <strong>.isosnap</strong> palauttaa snapshotin · <strong>.isodisk</strong> tuo virtuaalilevyn · muut tiedostot lisätään jakokansioon (<code>10.0.2.2</code>)!</p>
   </div>
 </div>
 
@@ -1702,12 +2008,30 @@
   const DEFAULT_FB_W = 800;
   const DEFAULT_FB_H = 600;
   const DEFAULT_DISK_GB = 16;
+  let activeFbW = DEFAULT_FB_W;
+  let activeFbH = DEFAULT_FB_H;
+  let activeDiskGb = DEFAULT_DISK_GB;
+  let startFullscreenRequested = false;
   const STEP_BATCH_INSNS = 150000;
   const TICK_BUDGET_MS = 10.5;
   const MAX_SCROLLBACK_LINES = 2000;
   const TERM_VIEWPORT_ROWS = 28;
+  const MAX_TERM_COLS = 500;
+  const MAX_TERM_ROWS = 200;
   const IDB_NAME = 'isovm_storage_v1';
   const IDB_STORE = 'blobs';
+  const ISOVM_API_TOKEN = (typeof window.__ISOVM_API_TOKEN__ === 'string') ? window.__ISOVM_API_TOKEN__ : '';
+
+  function apiHeaders(extra = {}) {
+    return ISOVM_API_TOKEN
+      ? Object.assign({ 'X-IsoVM-Token': ISOVM_API_TOKEN }, extra)
+      : Object.assign({}, extra);
+  }
+
+  function appendApiToken(url) {
+    if (!ISOVM_API_TOKEN) return url;
+    return url + (url.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(ISOVM_API_TOKEN);
+  }
 
   // Exact DOM KeyboardEvent.code -> Linux evdev KEY_* table (matches crates/vm-ui/src/keymap.rs)
   const DOM_CODE_TO_LINUX = {
@@ -1755,6 +2079,7 @@
     osTabAlpine: $('os-tab-alpine'),
     osTabUbuntu: $('os-tab-ubuntu'),
     osTabWindows: $('os-tab-windows'),
+    osTabEmulators: $('os-tab-emulators'),
     apiBadge: $('api-badge'),
     statusBadge: $('status-badge'),
     statusText: $('status-text'),
@@ -1766,6 +2091,9 @@
     drawerNote: $('drawer-note'),
     drawerWasmPanel: $('drawer-wasm-panel'),
     drawerX86Panel: $('drawer-x86-panel'),
+    drawerEmuPanel: $('drawer-emu-panel'),
+    fileEmuRom: $('file-emu-rom'),
+    fileEmuBios: $('file-emu-bios'),
     progressWrap: $('progress-wrap'),
     progressText: $('progress-text'),
     workspace: $('workspace'),
@@ -1786,7 +2114,16 @@
     selX86Ram: $('sel-x86-ram'),
     selX86Cpus: $('sel-x86-cpus'),
     btnCad: $('btn-cad'),
+    tbEmu: $('tb-emu'),
+    selEmuConsole: $('sel-emu-console'),
+    btnEmuMenu: $('btn-emu-menu'),
+    btnEmuStop: $('btn-emu-stop'),
+    selEmuSlot: $('sel-emu-slot'),
+    emuGamepadBadge: $('emu-gamepad-badge'),
+    emuGamepadText: $('emu-gamepad-text'),
+    tbNetGroup: $('tb-net-group'),
     btnNet: $('btn-net'),
+    tbSnapLabel: $('tb-snap-label'),
 
     btnSnapSave: $('btn-snap-save'),
     btnSnapLoad: $('btn-snap-load'),
@@ -1868,10 +2205,12 @@
     gpuPaneTitle: $('gpu-pane-title'),
     gpuStage: $('gpu-stage'),
     gpuCanvas: $('gpu-canvas'),
+    emuWasmHost: $('emu-wasm-host'),
     gpuOverlay: $('gpu-overlay'),
     gpuOverlayTitle: $('gpu-overlay-title'),
     gpuOverlayDesc: $('gpu-overlay-desc'),
     gpuOverlayActions: $('gpu-overlay-actions'),
+    emuLauncherCard: $('emu-launcher-card'),
     btnOverlayBoot: $('btn-overlay-boot'),
     btnOverlaySettings: $('btn-overlay-settings'),
     gpuResMeta: $('gpu-res-meta'),
@@ -2318,11 +2657,21 @@
       tpm_enabled: true, net_enabled: true, accel: 'auto', boot_order: 'auto',
       audio_mode: 'browser', vga_model: 'std',
       disk_exists: false, disk_bytes: 0
+    },
+    emulators: {
+      id: 'emulators', name: 'Emulators', engine: 'portable-emu', guest_os: 'console',
+      preset: 'emulators', ram_mb: 0, cpus: 0, disk_gb: 0, net_enabled: false
     }
   };
 
+  let preEmuViewMode = 'split';
+
   function isX86Mode() {
     return activeOsId === 'ubuntu' || activeOsId === 'windows';
+  }
+
+  function isEmuMode() {
+    return activeOsId === 'emulators';
   }
 
   function currentProfile() {
@@ -2332,7 +2681,7 @@
   async function apiGetJson(path) {
     if (!pythonApiAvailable) return null;
     try {
-      const res = await fetch(path, { method: 'GET', cache: 'no-store' });
+      const res = await fetch(path, { method: 'GET', cache: 'no-store', headers: apiHeaders() });
       const data = await res.json().catch(() => null);
       if (!res.ok) return data || { ok: false, error: `HTTP ${res.status}` };
       return data;
@@ -2346,7 +2695,7 @@
     try {
       const res = await fetch(path, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: apiHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(body)
       });
       const data = await res.json().catch(() => null);
@@ -2369,6 +2718,7 @@
       const res = await fetch('/api/status', {
         method: 'GET',
         cache: 'no-store',
+        headers: apiHeaders(),
         signal: ctrl ? ctrl.signal : undefined
       });
       if (timer) clearTimeout(timer);
@@ -2386,10 +2736,28 @@
           info ? info.default_ram_mb : null,
           info ? info.default_wasm_ram_mb : null
         );
-        if (info && info.config && typeof info.config.ram_mb === 'number' && info.config.ram_mb > 0) {
-          setSelectRamValue(dom.selRam, info.config.ram_mb);
-          if (!vmInitialized) {
-            activeRamMb = parseInt(dom.selRam.value, 10) || defaultWasmRamMb;
+        if (info && info.config && typeof info.config === 'object') {
+          const cfg = info.config;
+          if (typeof cfg.ram_mb === 'number' && cfg.ram_mb > 0) {
+            setSelectRamValue(dom.selRam, cfg.ram_mb);
+            if (!vmInitialized) {
+              activeRamMb = parseInt(dom.selRam.value, 10) || defaultWasmRamMb;
+            }
+          }
+          if (typeof cfg.cpu_mode === 'string' && dom.selCpu) {
+            dom.selCpu.value = cfg.cpu_mode === 'interpreter' ? '0' : '1';
+          }
+          if (typeof cfg.disk_gb === 'number' && cfg.disk_gb > 0) {
+            activeDiskGb = Math.max(1, Math.floor(cfg.disk_gb));
+          }
+          if (typeof cfg.width === 'number' && cfg.width >= 160) {
+            activeFbW = Math.min(3840, Math.floor(cfg.width));
+          }
+          if (typeof cfg.height === 'number' && cfg.height >= 120) {
+            activeFbH = Math.min(2160, Math.floor(cfg.height));
+          }
+          if (cfg.fullscreen) {
+            startFullscreenRequested = true;
           }
         }
         if (info && info.active_x86) x86State = info.active_x86;
@@ -2411,7 +2779,7 @@
   async function apiFetchBinary(path) {
     if (!pythonApiAvailable) return null;
     try {
-      const res = await fetch(path, { method: 'GET', cache: 'no-store' });
+      const res = await fetch(path, { method: 'GET', cache: 'no-store', headers: apiHeaders() });
       if (!res.ok) return null;
       const ab = await res.arrayBuffer();
       return ab.byteLength > 0 ? new Uint8Array(ab) : null;
@@ -2425,7 +2793,7 @@
     try {
       const res = await fetch(path, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/octet-stream' },
+        headers: apiHeaders({ 'Content-Type': 'application/octet-stream' }),
         body: bytes
       });
       return res.ok;
@@ -2624,8 +2992,9 @@
     }
 
     putSpacesUntil(targetCol) {
+      const clampedTarget = Math.min(MAX_TERM_COLS, Math.max(0, targetCol));
       const line = this.lines[this.cursorRow];
-      while (this.cursorCol < targetCol) {
+      while (this.cursorCol < clampedTarget) {
         if (line.chars[this.cursorCol] === undefined) {
           line.chars[this.cursorCol] = ' ';
           line.styles[this.cursorCol] = this.styleCache;
@@ -2636,6 +3005,9 @@
     }
 
     putChar(ch) {
+      if (this.cursorCol >= MAX_TERM_COLS) {
+        this.cursorCol = MAX_TERM_COLS - 1;
+      }
       const line = this.lines[this.cursorRow];
       while (line.chars.length < this.cursorCol) {
         line.chars.push(' ');
@@ -2643,7 +3015,7 @@
       }
       line.chars[this.cursorCol] = ch;
       line.styles[this.cursorCol] = this.styleCache;
-      this.cursorCol++;
+      this.cursorCol = Math.min(MAX_TERM_COLS, this.cursorCol + 1);
       this.markRowDirty(this.cursorRow);
     }
 
@@ -2743,8 +3115,8 @@
         case 'H':
         case 'f': {
           this.markRowDirty(this.cursorRow);
-          const row1 = Math.max(1, nums[0] || 1);
-          const col1 = Math.max(1, nums[1] || 1);
+          const row1 = Math.min(MAX_TERM_ROWS, Math.max(1, nums[0] || 1));
+          const col1 = Math.min(MAX_TERM_COLS, Math.max(1, nums[1] || 1));
           const targetRow = this.viewportBase + (row1 - 1);
           this.cursorRow = this.ensureRow(targetRow);
           this.cursorCol = col1 - 1;
@@ -2753,28 +3125,30 @@
         }
         case 'A': {
           this.markRowDirty(this.cursorRow);
-          this.cursorRow = Math.max(this.viewportBase, this.cursorRow - Math.max(1, p0));
+          this.cursorRow = Math.max(this.viewportBase, this.cursorRow - Math.min(MAX_TERM_ROWS, Math.max(1, p0)));
           this.markRowDirty(this.cursorRow);
           break;
         }
         case 'B': {
           this.markRowDirty(this.cursorRow);
-          this.cursorRow = this.ensureRow(this.cursorRow + Math.max(1, p0));
+          const maxRow = this.viewportBase + MAX_TERM_ROWS - 1;
+          const nextRow = Math.min(maxRow, this.cursorRow + Math.min(MAX_TERM_ROWS, Math.max(1, p0)));
+          this.cursorRow = this.ensureRow(nextRow);
           this.markRowDirty(this.cursorRow);
           break;
         }
         case 'C': {
-          this.cursorCol += Math.max(1, p0);
+          this.cursorCol = Math.min(MAX_TERM_COLS - 1, this.cursorCol + Math.min(MAX_TERM_COLS, Math.max(1, p0)));
           this.markRowDirty(this.cursorRow);
           break;
         }
         case 'D': {
-          this.cursorCol = Math.max(0, this.cursorCol - Math.max(1, p0));
+          this.cursorCol = Math.max(0, this.cursorCol - Math.min(MAX_TERM_COLS, Math.max(1, p0)));
           this.markRowDirty(this.cursorRow);
           break;
         }
         case 'G': {
-          this.cursorCol = Math.max(0, (p0 || 1) - 1);
+          this.cursorCol = Math.min(MAX_TERM_COLS - 1, Math.max(0, (p0 || 1) - 1));
           this.markRowDirty(this.cursorRow);
           break;
         }
@@ -3111,7 +3485,7 @@
       this.disconnect(false);
       this.shouldReconnect = true;
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const url = `${proto}//${location.host}/api/x86/vnc`;
+      const url = appendApiToken(`${proto}//${location.host}/api/x86/vnc`);
       this.bufLen = 0;
       this.bufPos = 0;
       this.state = 'version';
@@ -3709,6 +4083,1565 @@
   }
 
   /* =========================================================================
+   * 6b. Portable Emulators — In-Window WASM (EmulatorJS) & Native 3D Stream
+   * ========================================================================= */
+  const EMU_CONSOLE_ORDER = ['nes', 'snes', 'gb', 'gba', 'n64', 'ps1', 'gamecube', 'ps2', 'ps3'];
+  const EMU_CDN_DATA_PATH = 'https://cdn.emulatorjs.org/stable/data/';
+
+  const EMU_CONSOLE_DEFAULTS = {
+    nes: {
+      id: 'nes', name: 'NES', mode: 'wasm', core: 'fceumm', installed: false,
+      engine_label: 'WASM · Samassa ikkunassa',
+      extensions: ['.nes', '.fds', '.unf', '.unif', '.zip'],
+      bios_required: false, bios_recommended: false, bios_hint: '',
+      bios_files: [], roms: []
+    },
+    snes: {
+      id: 'snes', name: 'SNES', mode: 'wasm', core: 'snes9x', installed: false,
+      engine_label: 'WASM · Samassa ikkunassa',
+      extensions: ['.sfc', '.smc', '.fig', '.swc', '.zip'],
+      bios_required: false, bios_recommended: false, bios_hint: '',
+      bios_files: [], roms: []
+    },
+    gb: {
+      id: 'gb', name: 'Game Boy', mode: 'wasm', core: 'gambatte', installed: false,
+      engine_label: 'WASM · Samassa ikkunassa',
+      extensions: ['.gb', '.gbc', '.sgb', '.zip'],
+      bios_required: false, bios_recommended: false, bios_hint: '',
+      bios_files: [], roms: []
+    },
+    gba: {
+      id: 'gba', name: 'GBA', mode: 'wasm', core: 'mgba', installed: false,
+      engine_label: 'WASM · Samassa ikkunassa',
+      extensions: ['.gba', '.agb', '.zip'],
+      bios_required: false, bios_recommended: true,
+      bios_hint: 'gba_bios.bin (suositeltu, parantaa yhteensopivuutta)',
+      bios_files: [], roms: []
+    },
+    n64: {
+      id: 'n64', name: 'N64', mode: 'wasm', core: 'mupen64plus_next', installed: false,
+      engine_label: 'WASM · Samassa ikkunassa',
+      extensions: ['.z64', '.n64', '.v64', '.zip'],
+      bios_required: false, bios_recommended: false, bios_hint: '',
+      bios_files: [], roms: []
+    },
+    ps1: {
+      id: 'ps1', name: 'PS1', mode: 'wasm', core: 'pcsx_rearmed', installed: false,
+      engine_label: 'WASM · Samassa ikkunassa',
+      extensions: ['.bin', '.cue', '.iso', '.img', '.pbp', '.chd', '.m3u', '.zip'],
+      bios_required: false, bios_recommended: true,
+      bios_hint: 'scph5501.bin / SCPH1001.BIN (suositeltu PS1-peleille)',
+      bios_files: [], roms: []
+    },
+    gamecube: {
+      id: 'gamecube', name: 'GameCube', mode: 'native', core: 'dolphin', installed: false,
+      engine_label: 'Portable Native · Striimattu ikkunaan',
+      extensions: ['.iso', '.gcm', '.rvz', '.gcz', '.ciso', '.wia', '.dol', '.elf'],
+      bios_required: false, bios_recommended: false, bios_hint: '',
+      bios_files: [], roms: []
+    },
+    ps2: {
+      id: 'ps2', name: 'PS2', mode: 'native', core: 'pcsx2', installed: false,
+      engine_label: 'Portable Native · Striimattu ikkunaan',
+      extensions: ['.iso', '.chd', '.cso', '.gz', '.bin', '.mdf', '.nrg'],
+      bios_required: true, bios_recommended: true,
+      bios_hint: 'PS2 BIOS (.bin / .rom) vaaditaan PCSX2:n käynnistykseen',
+      bios_files: [], roms: []
+    },
+    ps3: {
+      id: 'ps3', name: 'PS3', mode: 'native', core: 'rpcs3', installed: false,
+      engine_label: 'Portable Native · Striimattu ikkunaan',
+      extensions: ['.pkg', '.iso', '.bin', '.sfb'],
+      bios_required: true, bios_recommended: true,
+      bios_hint: 'PS3UPDAT.PUP (virallinen PS3-firmware) vaaditaan RPCS3:een',
+      bios_files: [], roms: []
+    }
+  };
+
+  function isNativeEmuMode(m) {
+    return m === 'native' || m === 'native-stream';
+  }
+
+  function cloneDefaultConsoles() {
+    const out = {};
+    for (const id of EMU_CONSOLE_ORDER) {
+      const d = EMU_CONSOLE_DEFAULTS[id];
+      out[id] = Object.assign({}, d, {
+        extensions: d.extensions.slice(),
+        bios_files: [],
+        roms: []
+      });
+    }
+    return out;
+  }
+
+  const emuState = {
+    emulatorsDir: '',
+    consoles: cloneDefaultConsoles(),
+    selectedConsole: 'nes',
+    selectedSlot: 0,
+    activeSession: {
+      running: false,
+      console: null,
+      rom_path: '',
+      rom_name: '',
+      paused: false,
+      mode: null, // 'wasm' | 'native'
+      width: 1024,
+      height: 768,
+      capture_backend: '',
+      error: '',
+      fps: 0
+    },
+    install: {
+      running: false,
+      target: '',
+      progress: 0,
+      total: 0,
+      current_item: '',
+      log: [],
+      error: '',
+      done: false
+    },
+    offlineRoms: { nes: [], snes: [], gb: [], gba: [], n64: [], ps1: [] },
+    offlineBios: {},
+    wasmIframe: null,
+    wasmReady: false,
+    wasmRetriedCdn: false,
+    wasmLastCfg: null,
+    installPollTimer: null,
+    statusPollTimer: null,
+    gamepadCount: 0,
+    gamepadNames: [],
+    gamepadPrevMap: new Map()
+  };
+
+  function emuRomStem(name) {
+    const base = String(name || 'game').split(/[\\/]/).pop() || 'game';
+    const dot = base.lastIndexOf('.');
+    return (dot > 0 ? base.slice(0, dot) : base).replace(/[^a-zA-Z0-9._-]+/g, '_');
+  }
+
+  function emuConsoleInfo(id) {
+    return emuState.consoles[id] || EMU_CONSOLE_DEFAULTS[id] || EMU_CONSOLE_DEFAULTS.nes;
+  }
+
+  function emuHasActiveGame() {
+    return Boolean(emuState.activeSession.running && emuState.activeSession.console);
+  }
+
+  function emuCombinedRoms(consoleId) {
+    const info = emuConsoleInfo(consoleId);
+    const serverRoms = Array.isArray(info.roms) ? info.roms : [];
+    const localRoms = Array.isArray(emuState.offlineRoms[consoleId]) ? emuState.offlineRoms[consoleId] : [];
+    return serverRoms.concat(localRoms);
+  }
+
+  function emuCombinedBios(consoleId) {
+    const info = emuConsoleInfo(consoleId);
+    const serverBios = Array.isArray(info.bios_files) ? info.bios_files : [];
+    const localBios = emuState.offlineBios[consoleId] ? [emuState.offlineBios[consoleId]] : [];
+    return serverBios.concat(localBios);
+  }
+
+  async function inflateZlibBytes(compressed) {
+    if (typeof DecompressionStream === 'undefined') {
+      throw new Error('Selain ei tue DecompressionStream("deflate") -purkua.');
+    }
+    const run = async (algo) => {
+      const ds = new DecompressionStream(algo);
+      const writer = ds.writable.getWriter();
+      const writeP = writer.write(compressed).then(() => writer.close());
+      const readP = (async () => {
+        const reader = ds.readable.getReader();
+        const chunks = [];
+        let total = 0;
+        for (;;) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          chunks.push(value);
+          total += value.byteLength;
+        }
+        const out = new Uint8Array(total);
+        let off = 0;
+        for (const c of chunks) {
+          out.set(c, off);
+          off += c.byteLength;
+        }
+        return out;
+      })();
+      const [, res] = await Promise.all([writeP, readP]);
+      return res;
+    };
+    try {
+      return await run('deflate');
+    } catch (_) {
+      return await run('deflate-raw');
+    }
+  }
+
+  class EmuStreamClient {
+    constructor(canvas, ctx, callbacks = {}) {
+      this.canvas = canvas;
+      this.ctx = ctx;
+      this.cb = callbacks;
+      this.ws = null;
+      this.connected = false;
+      this.shouldReconnect = false;
+      this.retryTimer = null;
+      this.fbW = 1024;
+      this.fbH = 768;
+      this.frameCount = 0;
+      this.imgData = null;
+      this._decoding = false;
+      this._queuedFrame = null;
+    }
+
+    connect() {
+      this.disconnect(false);
+      this.shouldReconnect = true;
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const url = appendApiToken(`${proto}//${location.host}/api/emu/stream`);
+      const ws = new WebSocket(url);
+      ws.binaryType = 'arraybuffer';
+      this.ws = ws;
+      this.frameCount = 0;
+      this._queuedFrame = null;
+
+      ws.onopen = () => {
+        if (this.ws !== ws) return;
+        this.connected = true;
+        if (this.cb.onConnect) this.cb.onConnect();
+        this.sendResizeForStage();
+      };
+
+      ws.onmessage = (ev) => {
+        if (this.ws !== ws) return;
+        if (typeof ev.data === 'string') {
+          try {
+            const msg = JSON.parse(ev.data);
+            if (this.cb.onTelemetry) this.cb.onTelemetry(msg);
+          } catch (_) {}
+          return;
+        }
+        if (!(ev.data instanceof ArrayBuffer)) return;
+        const bytes = new Uint8Array(ev.data);
+        if (bytes.byteLength === 0) return;
+        const tag = bytes[0];
+        if (tag === 0x01) {
+          if (bytes.byteLength < 6) return;
+          const w = (bytes[1] << 8) | bytes[2];
+          const h = (bytes[3] << 8) | bytes[4];
+          const fmt = bytes[5];
+          const payload = bytes.subarray(6);
+          if (w === 0 || h === 0) return;
+          if (fmt === 0) {
+            this._paintRgba(w, h, payload);
+          } else if (fmt === 1) {
+            // Keep only the latest compressed frame to prevent latency buildup
+            this._queuedFrame = { w, h, payload: payload.slice() };
+            this._drainCompressed();
+          }
+        } else if (tag === 0x02) {
+          if (bytes.byteLength > 1 && !displayPrefs.audioMuted) {
+            webAudioPlayer.pushPcmS16Le(bytes.subarray(1));
+          }
+        } else if (tag === 0x03) {
+          try {
+            const txt = textDecoder.decode(bytes.subarray(1));
+            const obj = JSON.parse(txt);
+            if (this.cb.onTelemetry) this.cb.onTelemetry(obj);
+          } catch (_) {}
+        }
+      };
+
+      ws.onerror = () => {};
+
+      ws.onclose = () => {
+        if (this.ws !== ws) return;
+        this.ws = null;
+        this.connected = false;
+        if (this.cb.onDisconnect) this.cb.onDisconnect();
+        if (this.shouldReconnect && isEmuMode() && emuState.activeSession.running && isNativeEmuMode(emuState.activeSession.mode)) {
+          this.retryTimer = setTimeout(() => {
+            if (this.shouldReconnect && isEmuMode() && emuState.activeSession.running && isNativeEmuMode(emuState.activeSession.mode)) {
+              this.connect();
+            }
+          }, 900);
+        }
+      };
+    }
+
+    disconnect(stopReconnect = true) {
+      if (stopReconnect) this.shouldReconnect = false;
+      if (this.retryTimer) {
+        clearTimeout(this.retryTimer);
+        this.retryTimer = null;
+      }
+      this._queuedFrame = null;
+      const ws = this.ws;
+      this.ws = null;
+      this.connected = false;
+      if (ws) {
+        try { ws.close(); } catch (_) {}
+      }
+    }
+
+    async _drainCompressed() {
+      if (this._decoding) return;
+      this._decoding = true;
+      try {
+        while (this._queuedFrame) {
+          const item = this._queuedFrame;
+          this._queuedFrame = null;
+          const rgba = await inflateZlibBytes(item.payload);
+          if (this.connected) {
+            this._paintRgba(item.w, item.h, rgba);
+          }
+        }
+      } catch (_) {
+        // Ignore malformed compressed frame
+      } finally {
+        this._decoding = false;
+      }
+    }
+
+    _paintRgba(w, h, rgba) {
+      const expected = w * h * 4;
+      if (!rgba || rgba.byteLength < expected) return;
+      const resized = this.fbW !== w || this.fbH !== h || this.canvas.width !== w || this.canvas.height !== h || !this.imgData;
+      this.fbW = w;
+      this.fbH = h;
+      if (resized) {
+        this.canvas.width = w;
+        this.canvas.height = h;
+        this.imgData = this.ctx.createImageData(w, h);
+        updateCanvasDisplaySize();
+      }
+      this.imgData.data.set(rgba.byteLength === expected ? rgba : rgba.subarray(0, expected));
+      this.ctx.putImageData(this.imgData, 0, 0);
+      this.frameCount++;
+      fpsFrameAccum++;
+      if (this.cb.onFrame) this.cb.onFrame(this.frameCount, w, h);
+    }
+
+    sendJson(obj) {
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        this.ws.send(JSON.stringify(obj));
+      }
+    }
+
+    sendKey(code, key, pressed) {
+      this.sendJson({ type: 'key', code, key, pressed: Boolean(pressed) });
+    }
+
+    sendMouse(x, y, button, pressed, event) {
+      this.sendJson({
+        type: 'mouse',
+        x,
+        y,
+        button: button === undefined ? null : button,
+        pressed: (pressed === null || pressed === undefined) ? null : Boolean(pressed),
+        event
+      });
+    }
+
+    sendGamepad(index, buttons, axes) {
+      this.sendJson({ type: 'gamepad', index, buttons, axes });
+    }
+
+    sendResize(width, height) {
+      const w = Math.max(320, Math.min(1920, Math.round(width) & ~1));
+      const h = Math.max(240, Math.min(1080, Math.round(height) & ~1));
+      this.sendJson({ type: 'resize', width: w, height: h });
+    }
+
+    sendResizeForStage() {
+      const stage = dom.gpuStage;
+      if (!stage || stage.clientWidth < 320 || stage.clientHeight < 240) return;
+      const pad = isFullscreen ? 0 : 20;
+      this.sendResize(stage.clientWidth - pad, stage.clientHeight - pad);
+    }
+
+    sendAction(action, slot = emuState.selectedSlot) {
+      this.sendJson({ type: 'action', action, slot });
+    }
+  }
+
+  const emuStreamClient = new EmuStreamClient(dom.gpuCanvas, gpuCtx, {
+    onConnect() {
+      if (isEmuMode()) {
+        dom.gpuOverlay.classList.add('hidden');
+        updateUiControls();
+      }
+    },
+    onFrame(count, w, h) {
+      if (!isEmuMode()) return;
+      dom.gpuOverlay.classList.add('hidden');
+      const cname = emuConsoleInfo(emuState.activeSession.console).name;
+      dom.gpuResMeta.textContent = `${w}×${h} · ${cname} · kehys #${count}`;
+    },
+    onTelemetry(obj) {
+      if (!obj || typeof obj !== 'object') return;
+      if (typeof obj.fps === 'number') emuState.activeSession.fps = obj.fps;
+      if (typeof obj.width === 'number' && obj.width > 0) emuState.activeSession.width = obj.width;
+      if (typeof obj.height === 'number' && obj.height > 0) emuState.activeSession.height = obj.height;
+      if ((obj.state === 'stopped' || obj.state === 'idle') && emuState.activeSession.running && isNativeEmuMode(emuState.activeSession.mode)) {
+        emuState.activeSession.running = false;
+        emuState.activeSession.mode = 'idle';
+        emuStreamClient.disconnect(true);
+        if (isEmuMode()) {
+          setStatus('paused', 'Valmis');
+          updateUiControls();
+          showToast('Emulaattori sulkeutui.', 'info', 2600);
+        }
+      }
+    },
+    onDisconnect() {
+      if (isEmuMode() && !emuState.activeSession.running) {
+        updateOverlayForActiveOs();
+      }
+    }
+  });
+
+  function mergeEmuStatusData(data) {
+    if (!data || typeof data !== 'object') return;
+    if (typeof data.emulators_dir === 'string') {
+      emuState.emulatorsDir = data.emulators_dir;
+    }
+    if (data.consoles && typeof data.consoles === 'object') {
+      for (const id of EMU_CONSOLE_ORDER) {
+        const srv = data.consoles[id];
+        if (srv && typeof srv === 'object') {
+          emuState.consoles[id] = Object.assign({}, EMU_CONSOLE_DEFAULTS[id], emuState.consoles[id] || {}, srv);
+        }
+      }
+    }
+    if (data.active_session && typeof data.active_session === 'object') {
+      // Do not overwrite an in-browser active WASM session with idle native session info
+      if (emuState.activeSession.mode !== 'wasm' || !emuState.activeSession.running) {
+        const merged = Object.assign({}, emuState.activeSession, data.active_session);
+        if (isNativeEmuMode(merged.mode)) {
+          merged.mode = 'native';
+        }
+        emuState.activeSession = merged;
+      }
+    }
+    if (data.install && typeof data.install === 'object') {
+      emuState.install = Object.assign({}, emuState.install, data.install);
+    }
+  }
+
+  async function refreshEmuStatus(silent = true) {
+    if (!pythonApiAvailable) {
+      renderEmuPanels();
+      return null;
+    }
+    const res = await apiGetJson('/api/emu/status');
+    if (res && (res.consoles || res.active_session || res.install)) {
+      mergeEmuStatusData(res);
+      renderEmuPanels();
+      updateEmuInstallUiOnly();
+      if (emuState.install.running) startEmuInstallPolling();
+      if (isEmuMode()) updateUiControls();
+      if (!silent) showToast('Emulators-tila ja ROM-kirjasto päivitetty.', 'info', 2000);
+      return res;
+    }
+    renderEmuPanels();
+    return null;
+  }
+
+  async function refreshEmuConsoleRoms(consoleId, silent = true) {
+    if (!pythonApiAvailable) {
+      renderEmuPanels();
+      return;
+    }
+    const qs = new URLSearchParams({ console: consoleId });
+    const res = await apiGetJson(`/api/emu/roms?${qs.toString()}`);
+    if (res && (Array.isArray(res.roms) || Array.isArray(res.bios))) {
+      const target = emuState.consoles[consoleId] || EMU_CONSOLE_DEFAULTS[consoleId];
+      if (Array.isArray(res.roms)) target.roms = res.roms;
+      if (Array.isArray(res.bios)) target.bios_files = res.bios;
+      renderEmuPanels();
+      if (!silent) showToast(`${target.name}: löytyi ${target.roms.length} ROM/ISO-tiedostoa.`, 'info', 2200);
+    } else {
+      await refreshEmuStatus(silent);
+    }
+  }
+
+  function updateEmuInstallUiOnly() {
+    const inst = emuState.install || {};
+    const pct = inst.total > 0
+      ? Math.max(0, Math.min(100, Math.round((inst.progress / inst.total) * 100)))
+      : (inst.running ? 15 : (inst.done ? 100 : 0));
+    const lastLog = Array.isArray(inst.log) && inst.log.length > 0
+      ? String(inst.log[inst.log.length - 1])
+      : (typeof inst.log === 'string' ? inst.log : '');
+    let statusLine = '';
+    if (inst.running) {
+      statusLine = `Asennetaan (${inst.progress || 0}/${inst.total || '?'}): ${inst.current_item || inst.target || '...'}` + (lastLog ? ` — ${lastLog}` : '');
+    } else if (inst.error) {
+      statusLine = `Asennusvirhe: ${inst.error}`;
+    } else if (inst.done && lastLog) {
+      statusLine = `Valmis: ${lastLog}`;
+    } else if (!pythonApiAvailable) {
+      statusLine = 'Offline-HTML: 6 WASM-konsolia (NES/SNES/GB/GBA/N64/PS1) toimivat suoraan selaimessa paikallisilla ROM-tiedostoilla.';
+    } else {
+      statusLine = emuState.emulatorsDir
+        ? `Portable-kansio: ${emuState.emulatorsDir}`
+        : 'Kaikki portable-emulaattorit voidaan asentaa yhdellä napilla ilman järjestelmänvalvojaoikeuksia.';
+    }
+
+    for (const root of [dom.drawerEmuPanel, dom.emuLauncherCard]) {
+      if (!root) continue;
+      const subEl = root.querySelector('[data-emu-install-sub]');
+      if (subEl) subEl.textContent = statusLine;
+      const trackEl = root.querySelector('[data-emu-progress-track]');
+      const fillEl = root.querySelector('[data-emu-progress-fill]');
+      if (trackEl && fillEl) {
+        trackEl.classList.toggle('hidden', !inst.running);
+        fillEl.style.width = pct + '%';
+      }
+      const btnAll = root.querySelector('[data-emu-action="install-all"]');
+      const btnSel = root.querySelector('[data-emu-action="install-selected"]');
+      if (btnAll) btnAll.disabled = !pythonApiAvailable || Boolean(inst.running);
+      if (btnSel) btnSel.disabled = !pythonApiAvailable || Boolean(inst.running);
+    }
+  }
+
+  function startEmuInstallPolling() {
+    if (emuState.installPollTimer) return;
+    emuState.installPollTimer = setInterval(async () => {
+      if (!pythonApiAvailable) {
+        clearInterval(emuState.installPollTimer);
+        emuState.installPollTimer = null;
+        return;
+      }
+      const res = await apiGetJson('/api/emu/install/status');
+      const inst = res && (res.install || res);
+      if (inst && typeof inst === 'object') {
+        const wasRunning = emuState.install.running;
+        emuState.install = Object.assign({}, emuState.install, inst);
+        updateEmuInstallUiOnly();
+        if (!emuState.install.running) {
+          clearInterval(emuState.installPollTimer);
+          emuState.installPollTimer = null;
+          await refreshEmuStatus(true);
+          if (wasRunning) {
+            if (emuState.install.error) {
+              showToast('Emulaattoriasennus epäonnistui: ' + emuState.install.error, 'err', 5500);
+            } else {
+              showToast('Portable-emulaattorit asennettu onnistuneesti!', 'ok', 4000);
+            }
+          }
+        }
+      }
+    }, 650);
+  }
+
+  async function triggerEmuInstall(targets) {
+    if (!pythonApiAvailable) {
+      showToast('Portable-asennus vaatii paikallisen "python3 portable/isovm.py" -palvelimen.', 'warn', 4500);
+      return;
+    }
+    const res = await apiPostJson('/api/emu/install', { targets });
+    if (!res || res.ok === false) {
+      showToast('Asennuksen käynnistys epäonnistui: ' + ((res && res.error) || ''), 'err', 5000);
+      return;
+    }
+    const inst = res.install || { running: true, target: targets.join(', '), progress: 0, total: targets.length, current_item: 'Aloitetaan...', log: [], error: '', done: false };
+    emuState.install = Object.assign({}, emuState.install, inst, { running: true });
+    updateEmuInstallUiOnly();
+    startEmuInstallPolling();
+    showToast(`Asennus käynnistetty: ${targets.join(', ')}.`, 'info', 3000);
+  }
+
+  function startEmuNativeStatusPolling() {
+    if (emuState.statusPollTimer) return;
+    emuState.statusPollTimer = setInterval(async () => {
+      if (!pythonApiAvailable) return;
+      if (!emuState.activeSession.running || !isNativeEmuMode(emuState.activeSession.mode)) {
+        clearInterval(emuState.statusPollTimer);
+        emuState.statusPollTimer = null;
+        return;
+      }
+      const res = await apiGetJson('/api/emu/status');
+      if (res && res.active_session) {
+        const wasRunning = emuState.activeSession.running;
+        mergeEmuStatusData(res);
+        if (wasRunning && !emuState.activeSession.running) {
+          emuStreamClient.disconnect(true);
+          clearInterval(emuState.statusPollTimer);
+          emuState.statusPollTimer = null;
+          if (isEmuMode()) {
+            setStatus('paused', 'Valmis');
+            updateUiControls();
+            if (emuState.activeSession.error) {
+              showToast('Emulaattori pysähtyi: ' + emuState.activeSession.error, 'err', 5500);
+            } else {
+              showToast('Emulaattorisessio päättyi.', 'info', 2600);
+            }
+          }
+        }
+      }
+    }, 900);
+  }
+
+  function buildEmuWasmIframeSrcdoc(cfg) {
+    const safeCfgJson = JSON.stringify(cfg).replace(/<\/script/gi, '<\\/script');
+    return `<!DOCTYPE html>
+<html lang="fi">
+<head>
+<meta charset="utf-8">
+<style>
+  html, body, #game {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #000;
+  }
+</style>
+</head>
+<body>
+<div id="game"></div>
+<script>
+(function() {
+  var cfg = ${safeCfgJson};
+  window.EJS_player = '#game';
+  window.EJS_core = cfg.core;
+  window.EJS_gameUrl = cfg.romUrl;
+  window.EJS_gameName = cfg.romName || 'game';
+  if (cfg.biosUrl) {
+    window.EJS_biosUrl = cfg.biosUrl;
+  }
+  window.EJS_pathtodata = cfg.dataPath;
+  window.EJS_startOnLoaded = true;
+  window.EJS_color = '#a855f7';
+  window.EJS_backgroundColor = '#000000';
+  window.EJS_volume = cfg.muted ? 0 : 1;
+  window.EJS_Buttons = { fullscreen: false };
+  window.EJS_onGameStart = function() {
+    try {
+      if (window.EJS_emulator && typeof window.EJS_emulator.setVolume === 'function') {
+        window.EJS_emulator.setVolume(cfg.muted ? 0 : 1);
+      }
+    } catch (_) {}
+    window.parent.postMessage({ source: 'hypermachine-emu', type: 'ready' }, '*');
+  };
+
+  window.addEventListener('keydown', function(e) {
+    if (e.key === 'F5' || e.key === 'F6' || e.key === 'F8' || e.key === 'F11' || e.key === 'F12') {
+      e.preventDefault();
+      window.parent.postMessage({ source: 'hypermachine-emu', type: 'hotkey', key: e.key }, '*');
+    } else if (e.ctrlKey && e.shiftKey && e.code === 'KeyH') {
+      e.preventDefault();
+      window.parent.postMessage({ source: 'hypermachine-emu', type: 'hotkey', key: 'HUD' }, '*');
+    }
+  }, true);
+
+  window.addEventListener('message', function(ev) {
+    var msg = ev.data;
+    if (!msg || typeof msg !== 'object') return;
+    var emu = window.EJS_emulator;
+    try {
+      if (msg.type === 'saveState') {
+        if (!emu || !emu.gameManager || typeof emu.gameManager.getState !== 'function') {
+          window.parent.postMessage({ source: 'hypermachine-emu', type: 'error', text: 'Peli ei ole vielä valmis tallennukseen.' }, '*');
+          return;
+        }
+        Promise.resolve(emu.gameManager.getState()).then(function(state) {
+          var bytes = state instanceof Uint8Array ? state : new Uint8Array(state);
+          window.parent.postMessage({ source: 'hypermachine-emu', type: 'saveStateData', slot: msg.slot || 0, bytes: bytes }, '*');
+        }).catch(function(err) {
+          window.parent.postMessage({ source: 'hypermachine-emu', type: 'error', text: 'Tallennustilan luku epäonnistui: ' + err }, '*');
+        });
+      } else if (msg.type === 'loadState') {
+        if (!emu || !emu.gameManager || typeof emu.gameManager.loadState !== 'function') {
+          window.parent.postMessage({ source: 'hypermachine-emu', type: 'error', text: 'Peli ei ole vielä valmis palautukseen.' }, '*');
+          return;
+        }
+        var bytes = msg.bytes instanceof Uint8Array ? msg.bytes : new Uint8Array(msg.bytes);
+        emu.gameManager.loadState(bytes);
+        window.parent.postMessage({ source: 'hypermachine-emu', type: 'status', text: 'Tallennustila (paikka ' + (msg.slot || 0) + ') ladattu.' }, '*');
+      } else if (msg.type === 'reset') {
+        if (emu && emu.gameManager && typeof emu.gameManager.restart === 'function') {
+          emu.gameManager.restart();
+        } else if (emu && typeof emu.restart === 'function') {
+          emu.restart();
+        }
+      } else if (msg.type === 'pause') {
+        if (emu) {
+          if (typeof msg.paused === 'boolean') {
+            if (msg.paused && typeof emu.pause === 'function') emu.pause();
+            else if (!msg.paused && typeof emu.play === 'function') emu.play();
+            else if (typeof emu.togglePlaying === 'function') emu.togglePlaying();
+          } else if (typeof emu.togglePlaying === 'function') {
+            emu.togglePlaying();
+          }
+        }
+      } else if (msg.type === 'mute') {
+        var vol = msg.muted ? 0 : 1;
+        if (emu && typeof emu.setVolume === 'function') {
+          emu.setVolume(vol);
+        } else if (emu && emu.Module && typeof emu.Module.setVolume === 'function') {
+          emu.Module.setVolume(vol);
+        }
+      } else if (msg.type === 'screenshot') {
+        if (emu && emu.gameManager && typeof emu.gameManager.screenshot === 'function') {
+          try {
+            var raw = emu.gameManager.screenshot();
+            if (raw instanceof Uint8Array && raw.byteLength > 0) {
+              var blob = new Blob([raw], { type: 'image/png' });
+              var rdr = new FileReader();
+              rdr.onload = function() {
+                window.parent.postMessage({ source: 'hypermachine-emu', type: 'screenshotData', dataUrl: rdr.result }, '*');
+              };
+              rdr.readAsDataURL(blob);
+              return;
+            }
+          } catch (_) {}
+        }
+        var cvs = document.querySelector('#game canvas') || document.querySelector('canvas');
+        var dataUrl = null;
+        if (cvs) {
+          try { dataUrl = cvs.toDataURL('image/png'); } catch (_) {}
+        }
+        window.parent.postMessage({ source: 'hypermachine-emu', type: 'screenshotData', dataUrl: dataUrl }, '*');
+      }
+    } catch (err) {
+      window.parent.postMessage({ source: 'hypermachine-emu', type: 'error', text: String(err) }, '*');
+    }
+  });
+
+  var s = document.createElement('script');
+  s.src = cfg.dataPath + 'loader.js';
+  s.onerror = function() {
+    window.parent.postMessage({ source: 'hypermachine-emu', type: 'loadError', dataPath: cfg.dataPath }, '*');
+  };
+  document.body.appendChild(s);
+})();
+<\/script>
+</body>
+</html>`;
+  }
+
+  function postToEmuWasm(msg) {
+    if (emuState.wasmIframe && emuState.wasmIframe.contentWindow) {
+      emuState.wasmIframe.contentWindow.postMessage(msg, '*');
+      return true;
+    }
+    return false;
+  }
+
+  function destroyWasmIframe() {
+    if (emuState.wasmIframe) {
+      try { emuState.wasmIframe.src = 'about:blank'; } catch (_) {}
+      emuState.wasmIframe.remove();
+      emuState.wasmIframe = null;
+    }
+    dom.emuWasmHost.innerHTML = '';
+    dom.emuWasmHost.classList.add('hidden');
+    emuState.wasmReady = false;
+  }
+
+  async function resolveWasmDataPath(consoleId) {
+    const info = emuConsoleInfo(consoleId);
+    if (pythonApiAvailable) {
+      if (info.installed) {
+        return new URL('/api/emu/web-cores/', location.href).href;
+      }
+      try {
+        const probe = await fetch('/api/emu/web-cores/loader.js', {
+          method: 'HEAD',
+          cache: 'no-store',
+          headers: apiHeaders()
+        });
+        if (probe.ok) {
+          return new URL('/api/emu/web-cores/', location.href).href;
+        }
+      } catch (_) {}
+    }
+    return EMU_CDN_DATA_PATH;
+  }
+
+  function mountWasmIframeWithConfig(cfg) {
+    destroyWasmIframe();
+    emuState.wasmLastCfg = cfg;
+    const iframe = document.createElement('iframe');
+    iframe.setAttribute('title', `Hypermachine Emulator (${cfg.consoleName})`);
+    iframe.setAttribute('allow', 'autoplay; gamepad');
+    iframe.srcdoc = buildEmuWasmIframeSrcdoc(cfg);
+    dom.emuWasmHost.appendChild(iframe);
+    dom.emuWasmHost.classList.remove('hidden');
+    emuState.wasmIframe = iframe;
+    iframe.addEventListener('load', () => {
+      try { iframe.focus(); } catch (_) {}
+    });
+  }
+
+  async function launchWasmEmulator(consoleId, romEntry) {
+    const info = emuConsoleInfo(consoleId);
+    await stopEmuSession(true);
+
+    const dataPath = await resolveWasmDataPath(consoleId);
+    let romUrl = '';
+    if (romEntry.blobUrl) {
+      romUrl = romEntry.blobUrl;
+    } else {
+      const qs = new URLSearchParams({ console: consoleId, name: romEntry.name });
+      if (romEntry.path) qs.set('path', romEntry.path);
+      romUrl = appendApiToken(new URL(`/api/emu/rom-file?${qs.toString()}`, location.href).href);
+    }
+
+    let biosUrl = '';
+    const biosList = emuCombinedBios(consoleId);
+    if (biosList.length > 0) {
+      const b = biosList[0];
+      if (b.blobUrl) {
+        biosUrl = b.blobUrl;
+      } else if (pythonApiAvailable) {
+        const bqs = new URLSearchParams({ console: consoleId, name: b.name });
+        biosUrl = appendApiToken(new URL(`/api/emu/bios-file?${bqs.toString()}`, location.href).href);
+      }
+    }
+
+    emuState.selectedConsole = consoleId;
+    emuState.wasmRetriedCdn = dataPath === EMU_CDN_DATA_PATH;
+    emuState.activeSession = {
+      running: true,
+      console: consoleId,
+      rom_path: romEntry.path || romEntry.name,
+      rom_name: romEntry.name,
+      paused: false,
+      mode: 'wasm',
+      width: 800,
+      height: 600,
+      capture_backend: 'EmulatorJS WASM',
+      error: '',
+      fps: 60
+    };
+
+    dom.drawer.classList.remove('open');
+    dom.gpuOverlay.classList.add('hidden');
+    dom.gpuOverlay.classList.remove('emu-launcher-mode');
+    setProgress(`Ladataan ${info.name} -emulaattoria: ${romEntry.name}...`);
+    setStatus('booting', 'Käynnistetään');
+
+    mountWasmIframeWithConfig({
+      consoleId,
+      consoleName: info.name,
+      core: info.core,
+      romUrl,
+      romName: romEntry.name,
+      biosUrl,
+      dataPath,
+      muted: Boolean(displayPrefs.audioMuted)
+    });
+
+    dom.gpuResMeta.textContent = `${info.name} (${info.core}) · ${romEntry.name}`;
+    updateUiControls();
+    setTimeout(() => {
+      if (emuState.activeSession.running && emuState.activeSession.mode === 'wasm' && !emuState.wasmReady) {
+        setProgress('');
+        setStatus('running', 'Käynnissä');
+      }
+    }, 3500);
+    showToast(
+      `Käynnistetty ${info.name}: ${romEntry.name}` + (dataPath === EMU_CDN_DATA_PATH ? ' (EmulatorJS CDN)' : ' (Paikallinen WASM)'),
+      'ok',
+      3200
+    );
+  }
+
+  async function launchNativeEmulator(consoleId, romEntry) {
+    const info = emuConsoleInfo(consoleId);
+    if (!pythonApiAvailable) {
+      showToast(`${info.name} (Portable Native 3D) vaatii paikallisen "python3 portable/isovm.py" -palvelimen.`, 'warn', 5000);
+      return;
+    }
+    if (!info.installed) {
+      showToast(`${info.name} ei ole vielä asennettu. Klikkaa "Asenna valittu konsoli" tai "Asenna kaikki portable-emulaattorit".`, 'warn', 5000);
+      return;
+    }
+    if (info.bios_required && emuCombinedBios(consoleId).length === 0) {
+      const msg = consoleId === 'ps3'
+        ? 'PS3 vaatii PS3UPDAT.PUP-firmwaren ennen pelien käynnistystä. Lataa se BIOS/Firmware-osiosta!'
+        : 'PS2 vaatii PS2 BIOS -tiedoston ennen pelien käynnistystä. Lataa se BIOS/Firmware-osiosta!';
+      showToast(msg, 'warn', 5500);
+    }
+
+    await stopEmuSession(true);
+
+    const stage = dom.gpuStage;
+    const pad = isFullscreen ? 0 : 20;
+    const width = Math.max(640, Math.min(1920, Math.round(((stage && stage.clientWidth) || 1044) - pad) & ~1));
+    const height = Math.max(480, Math.min(1080, Math.round(((stage && stage.clientHeight) || 788) - pad) & ~1));
+
+    setProgress(`Käynnistetään ${info.name} (${info.core}): ${romEntry.name}...`);
+    setStatus('booting', 'Käynnistetään');
+    dom.drawer.classList.remove('open');
+
+    const res = await apiPostJson('/api/emu/start', {
+      console: consoleId,
+      rom_path: romEntry.path || romEntry.name,
+      width,
+      height
+    });
+    setProgress('');
+
+    if (!res || res.ok === false) {
+      const err = (res && res.error) || 'Tuntematon virhe';
+      setStatus('error', 'Virhe');
+      showToast(`${info.name} käynnistys epäonnistui: ${err}`, 'err', 6000);
+      updateUiControls();
+      return;
+    }
+
+    if (res.active_session) {
+      emuState.activeSession = Object.assign({}, emuState.activeSession, res.active_session, { running: true, mode: 'native' });
+    } else {
+      emuState.activeSession = {
+        running: true,
+        console: consoleId,
+        rom_path: romEntry.path || romEntry.name,
+        rom_name: romEntry.name,
+        paused: false,
+        mode: 'native',
+        width,
+        height,
+        capture_backend: info.core,
+        error: '',
+        fps: 0
+      };
+    }
+
+    destroyWasmIframe();
+    dom.gpuOverlay.classList.remove('emu-launcher-mode');
+    dom.gpuOverlay.classList.add('hidden');
+    if (!displayPrefs.audioMuted) {
+      webAudioPlayer.ensureContext();
+    }
+    setStatus('running', 'Käynnissä');
+    emuStreamClient.connect();
+    startEmuNativeStatusPolling();
+    dom.gpuCanvas.focus();
+    updateUiControls();
+    showToast(`${info.name} käynnistetty samassa ikkunassa: ${romEntry.name}`, 'ok', 3400);
+  }
+
+  async function launchEmuRom(consoleId, romEntry) {
+    const info = emuConsoleInfo(consoleId);
+    if (!romEntry) {
+      showToast('Valitse ensin ROM/ISO-tiedosto.', 'warn', 2600);
+      return;
+    }
+    if (info.mode === 'wasm') {
+      await launchWasmEmulator(consoleId, romEntry);
+    } else {
+      await launchNativeEmulator(consoleId, romEntry);
+    }
+  }
+
+  async function stopEmuSession(quiet = false) {
+    const wasMode = emuState.activeSession.mode;
+    const wasRunning = emuState.activeSession.running;
+
+    destroyWasmIframe();
+    emuStreamClient.disconnect(true);
+    if (emuState.statusPollTimer) {
+      clearInterval(emuState.statusPollTimer);
+      emuState.statusPollTimer = null;
+    }
+
+    if (isNativeEmuMode(wasMode) && wasRunning && pythonApiAvailable) {
+      await apiPostJson('/api/emu/stop', {});
+    }
+
+    emuState.activeSession = {
+      running: false,
+      console: null,
+      rom_path: '',
+      rom_name: '',
+      paused: false,
+      mode: null,
+      width: 1024,
+      height: 768,
+      capture_backend: '',
+      error: '',
+      fps: 0
+    };
+    emuState.gamepadPrevMap.clear();
+
+    if (isEmuMode()) {
+      setProgress('');
+      setStatus('paused', 'Valmis');
+      updateUiControls();
+    }
+    if (!quiet && wasRunning) {
+      showToast('Peli pysäytetty.', 'info', 2200);
+    }
+  }
+
+  async function emuSaveState() {
+    if (!emuHasActiveGame()) return;
+    const slot = emuState.selectedSlot;
+    if (emuState.activeSession.mode === 'wasm') {
+      postToEmuWasm({ type: 'saveState', slot });
+      return;
+    }
+    const res = await apiPostJson('/api/emu/action', { action: 'save_state', slot });
+    if (res && res.ok !== false) {
+      const t = new Date().toLocaleTimeString('fi-FI', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      dom.statSnap.textContent = `${t} (Paikka ${slot})`;
+      showToast(`Tallennustila tallennettu (paikka ${slot}, F5).`, 'ok', 2500);
+    } else {
+      showToast('Tallennus epäonnistui: ' + ((res && res.error) || ''), 'err', 4000);
+    }
+  }
+
+  async function emuLoadState() {
+    if (!emuHasActiveGame()) return;
+    const slot = emuState.selectedSlot;
+    if (emuState.activeSession.mode === 'wasm') {
+      const cid = emuState.activeSession.console;
+      const stem = emuRomStem(emuState.activeSession.rom_name);
+      const idbKey = `emu_state_${cid}_${stem}_${slot}`;
+      let bytes = null;
+      if (pythonApiAvailable) {
+        const qs = new URLSearchParams({ console: cid, rom: stem, slot: String(slot) });
+        bytes = await apiFetchBinary(`/api/emu/save-state?${qs.toString()}`);
+      }
+      if (!bytes) {
+        bytes = await idbStore.get(idbKey);
+      }
+      if (!bytes || bytes.byteLength === 0) {
+        showToast(`Tallennustilaa ei löytynyt paikasta ${slot}. Tallenna ensin painamalla F5.`, 'warn', 3200);
+        return;
+      }
+      postToEmuWasm({ type: 'loadState', slot, bytes });
+      return;
+    }
+    const res = await apiPostJson('/api/emu/action', { action: 'load_state', slot });
+    if (res && res.ok !== false) {
+      showToast(`Tallennustila ladattu (paikka ${slot}, F6).`, 'ok', 2500);
+    } else {
+      showToast('Palautus epäonnistui: ' + ((res && res.error) || ''), 'err', 4000);
+    }
+  }
+
+  async function emuTogglePause() {
+    if (!emuHasActiveGame()) return;
+    const nextPaused = !emuState.activeSession.paused;
+    if (emuState.activeSession.mode === 'wasm') {
+      emuState.activeSession.paused = nextPaused;
+      postToEmuWasm({ type: 'pause', paused: nextPaused });
+      setStatus(nextPaused ? 'paused' : 'running', nextPaused ? 'Tauolla' : 'Käynnissä');
+      updateUiControls();
+      showToast(nextPaused ? 'Peli tauolla.' : 'Peli jatkuu.', 'info', 1800);
+      return;
+    }
+    const res = await apiPostJson('/api/emu/action', { action: 'pause' });
+    if (res && res.ok !== false) {
+      emuState.activeSession.paused = nextPaused;
+      setStatus(nextPaused ? 'paused' : 'running', nextPaused ? 'Tauolla' : 'Käynnissä');
+      updateUiControls();
+      showToast(nextPaused ? 'Peli tauolla.' : 'Peli jatkuu.', 'info', 1800);
+    } else {
+      showToast('Tauko epäonnistui: ' + ((res && res.error) || ''), 'err', 3000);
+    }
+  }
+
+  async function emuResetGame() {
+    if (!emuHasActiveGame()) return;
+    if (emuState.activeSession.mode === 'wasm') {
+      emuState.activeSession.paused = false;
+      postToEmuWasm({ type: 'reset' });
+      setStatus('running', 'Käynnissä');
+      updateUiControls();
+      showToast('Peli resetoitu (F8).', 'warn', 2200);
+      return;
+    }
+    const res = await apiPostJson('/api/emu/action', { action: 'reset' });
+    if (res && res.ok !== false) {
+      emuState.activeSession.paused = false;
+      setStatus('running', 'Käynnissä');
+      updateUiControls();
+      showToast('Emulaattori resetoitu (F8).', 'warn', 2200);
+    } else {
+      showToast('Reset epäonnistui: ' + ((res && res.error) || ''), 'err', 3000);
+    }
+  }
+
+  async function handleEmuIframeMessage(ev) {
+    if (!emuState.wasmIframe || ev.source !== emuState.wasmIframe.contentWindow) return;
+    const msg = ev.data;
+    if (!msg || typeof msg !== 'object' || msg.source !== 'hypermachine-emu') return;
+    if (msg.type === 'ready') {
+      emuState.wasmReady = true;
+      setProgress('');
+      if (isEmuMode()) setStatus('running', 'Käynnissä');
+      postToEmuWasm({ type: 'mute', muted: Boolean(displayPrefs.audioMuted) });
+    } else if (msg.type === 'loadError') {
+      if (!emuState.wasmRetriedCdn && emuState.wasmLastCfg && emuState.wasmLastCfg.dataPath !== EMU_CDN_DATA_PATH) {
+        emuState.wasmRetriedCdn = true;
+        const retryCfg = Object.assign({}, emuState.wasmLastCfg, { dataPath: EMU_CDN_DATA_PATH });
+        showToast('Paikallisia WASM-ytimiä ei löytynyt — käytetään EmulatorJS CDN -varalatausta.', 'warn', 3800);
+        mountWasmIframeWithConfig(retryCfg);
+      } else {
+        setProgress('');
+        setStatus('error', 'Virhe');
+        showToast('EmulatorJS-moottorin lataus epäonnistui. Asenna portable-ytimet tai tarkista verkkoyhteys.', 'err', 5500);
+      }
+    } else if (msg.type === 'saveStateData') {
+      const slot = typeof msg.slot === 'number' ? msg.slot : emuState.selectedSlot;
+      const bytes = msg.bytes instanceof Uint8Array ? msg.bytes : new Uint8Array(msg.bytes || 0);
+      const cid = emuState.activeSession.console || emuState.selectedConsole;
+      const stem = emuRomStem(emuState.activeSession.rom_name);
+      const idbKey = `emu_state_${cid}_${stem}_${slot}`;
+      const targets = [];
+      const idbOk = await idbStore.set(idbKey, bytes);
+      if (idbOk) targets.push('IndexedDB');
+      if (pythonApiAvailable) {
+        const qs = new URLSearchParams({ console: cid, rom: stem, slot: String(slot) });
+        const apiOk = await apiPostBinary(`/api/emu/save-state?${qs.toString()}`, bytes);
+        if (apiOk) targets.push('palvelin');
+      }
+      const t = new Date().toLocaleTimeString('fi-FI', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      dom.statSnap.textContent = `${t} (Paikka ${slot}, ${formatBytes(bytes.byteLength)})`;
+      showToast(`Save State tallennettu (paikka ${slot}, ${formatBytes(bytes.byteLength)} → ${targets.join(', ') || 'muisti'}).`, 'ok', 3000);
+    } else if (msg.type === 'screenshotData') {
+      if (!msg.dataUrl) {
+        showToast('Kuvakaappauksen luku pelistä epäonnistui.', 'err', 3000);
+        return;
+      }
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+      const cid = emuState.activeSession.console || emuState.selectedConsole;
+      const filename = `hypermachine-${cid}-${stamp}.png`;
+      const a = document.createElement('a');
+      a.href = msg.dataUrl;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      showToast(`Kuvakaappaus tallennettu: ${filename}`, 'ok', 2800);
+    } else if (msg.type === 'hotkey') {
+      if (msg.key === 'F5') emuSaveState();
+      else if (msg.key === 'F6') emuLoadState();
+      else if (msg.key === 'F8') emuResetGame();
+      else if (msg.key === 'F11') toggleFullscreen();
+      else if (msg.key === 'F12') takeScreenshot();
+      else if (msg.key === 'HUD') togglePerfHud();
+    } else if (msg.type === 'status' && msg.text) {
+      showToast(msg.text, 'ok', 2400);
+    } else if (msg.type === 'error' && msg.text) {
+      showToast(msg.text, 'err', 4500);
+    }
+  }
+  window.addEventListener('message', handleEmuIframeMessage);
+
+  async function uploadOrAddEmuRom(consoleId, file, autoLaunch = false) {
+    if (!file) return;
+    const info = emuConsoleInfo(consoleId);
+
+    if (!pythonApiAvailable) {
+      if (info.mode !== 'wasm') {
+        showToast(`${info.name} (Portable Native) vaatii paikallisen "python3 portable/isovm.py" -palvelimen.`, 'warn', 4500);
+        return;
+      }
+      const prevList = emuState.offlineRoms[consoleId] || [];
+      for (const old of prevList) {
+        if (old && old.name === file.name && old.blobUrl) {
+          try { URL.revokeObjectURL(old.blobUrl); } catch (_) {}
+        }
+      }
+      const blobUrl = URL.createObjectURL(file);
+      const entry = { name: file.name, size: file.size, blobUrl, offline: true };
+      emuState.offlineRoms[consoleId] = prevList.filter((r) => r.name !== file.name);
+      emuState.offlineRoms[consoleId].unshift(entry);
+      renderEmuPanels();
+      showToast(`Lisätty paikallinen ROM: ${file.name} (${formatBytes(file.size)}).`, 'ok', 2600);
+      if (autoLaunch) await launchEmuRom(consoleId, entry);
+      return;
+    }
+
+    setProgress(`Ladataan ${info.name} ROM/ISO: ${file.name} (${formatBytes(file.size)})...`);
+    try {
+      const qs = new URLSearchParams({ console: consoleId, name: file.name });
+      const res = await fetch(`/api/emu/upload-rom?${qs.toString()}`, {
+        method: 'POST',
+        headers: apiHeaders({ 'Content-Type': 'application/octet-stream' }),
+        body: file
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || (data && data.ok === false)) {
+        throw new Error((data && data.error) || `HTTP ${res.status}`);
+      }
+      await refreshEmuConsoleRoms(consoleId, true);
+      showToast(`Ladattu ${info.name} ROM: ${file.name} (${formatBytes(file.size)}).`, 'ok', 3000);
+      if (autoLaunch) {
+        const uploadedEntry = emuCombinedRoms(consoleId).find((r) => r.name === file.name) || {
+          name: file.name,
+          path: (data && data.path) || file.name,
+          size: file.size
+        };
+        await launchEmuRom(consoleId, uploadedEntry);
+      }
+    } catch (err) {
+      showToast('ROM-tiedoston lataus epäonnistui: ' + (err.message || err), 'err', 5000);
+    } finally {
+      setProgress('');
+    }
+  }
+
+  async function uploadOrAddEmuBios(consoleId, file) {
+    if (!file) return;
+    const info = emuConsoleInfo(consoleId);
+
+    if (!pythonApiAvailable) {
+      if (info.mode !== 'wasm') {
+        showToast(`${info.name} BIOS/Firmware vaatii paikallisen "python3 portable/isovm.py" -palvelimen.`, 'warn', 4500);
+        return;
+      }
+      if (emuState.offlineBios[consoleId] && emuState.offlineBios[consoleId].blobUrl) {
+        try { URL.revokeObjectURL(emuState.offlineBios[consoleId].blobUrl); } catch (_) {}
+      }
+      emuState.offlineBios[consoleId] = { name: file.name, size: file.size, blobUrl: URL.createObjectURL(file) };
+      renderEmuPanels();
+      showToast(`Asetettu paikallinen ${info.name} BIOS: ${file.name}.`, 'ok', 2800);
+      return;
+    }
+
+    setProgress(`Ladataan ${info.name} BIOS/Firmware: ${file.name} (${formatBytes(file.size)})...`);
+    try {
+      const qs = new URLSearchParams({ console: consoleId, name: file.name });
+      const res = await fetch(`/api/emu/upload-bios?${qs.toString()}`, {
+        method: 'POST',
+        headers: apiHeaders({ 'Content-Type': 'application/octet-stream' }),
+        body: file
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || (data && data.ok === false)) {
+        throw new Error((data && data.error) || `HTTP ${res.status}`);
+      }
+      await refreshEmuConsoleRoms(consoleId, true);
+      showToast(`Ladattu ${info.name} BIOS/Firmware: ${file.name}.`, 'ok', 3200);
+    } catch (err) {
+      showToast('BIOS/Firmware-lataus epäonnistui: ' + (err.message || err), 'err', 5000);
+    } finally {
+      setProgress('');
+    }
+  }
+
+  async function installPs3Firmware() {
+    if (!pythonApiAvailable) {
+      showToast('PS3-firmwaren asennus vaatii paikallisen "python3 portable/isovm.py" -palvelimen.', 'warn', 4500);
+      return;
+    }
+    setProgress('Asennetaan PS3UPDAT.PUP RPCS3-emulaattoriin...');
+    const res = await apiPostJson('/api/emu/action', { action: 'install_firmware' });
+    setProgress('');
+    if (res && res.ok !== false) {
+      showToast('PS3UPDAT.PUP asennus RPCS3:een käynnistetty / valmis!', 'ok', 4000);
+      await refreshEmuStatus(true);
+    } else {
+      showToast('PS3-firmwaren asennus epäonnistui: ' + ((res && res.error) || ''), 'err', 5500);
+    }
+  }
+
+  function selectEmuConsole(consoleId) {
+    if (!EMU_CONSOLE_DEFAULTS[consoleId]) return;
+    emuState.selectedConsole = consoleId;
+    if (dom.selEmuConsole) dom.selEmuConsole.value = consoleId;
+    renderEmuPanels();
+    if (pythonApiAvailable) {
+      refreshEmuConsoleRoms(consoleId, true);
+    }
+  }
+
+  function detectEmuDropTarget(filename) {
+    const lower = String(filename || '').toLowerCase();
+    const dot = lower.lastIndexOf('.');
+    const ext = dot >= 0 ? lower.slice(dot) : '';
+
+    // Special BIOS/Firmware filenames
+    if (ext === '.pup') return { kind: 'bios', consoleId: 'ps3' };
+    if (lower === 'gba_bios.bin') return { kind: 'bios', consoleId: 'gba' };
+    if (/^scph\d+.*\.bin$/i.test(lower)) return { kind: 'bios', consoleId: 'ps1' };
+
+    // Unambiguous console ROM extensions
+    const exactExtMap = {
+      '.nes': 'nes', '.fds': 'nes', '.unf': 'nes', '.unif': 'nes',
+      '.sfc': 'snes', '.smc': 'snes', '.fig': 'snes', '.swc': 'snes',
+      '.gb': 'gb', '.gbc': 'gb', '.sgb': 'gb',
+      '.gba': 'gba', '.agb': 'gba',
+      '.z64': 'n64', '.n64': 'n64', '.v64': 'n64',
+      '.pbp': 'ps1', '.m3u': 'ps1',
+      '.rvz': 'gamecube', '.gcm': 'gamecube', '.gcz': 'gamecube', '.ciso': 'gamecube', '.wia': 'gamecube', '.dol': 'gamecube',
+      '.cso': 'ps2', '.mdf': 'ps2', '.nrg': 'ps2',
+      '.pkg': 'ps3', '.sfb': 'ps3'
+    };
+    if (Object.prototype.hasOwnProperty.call(exactExtMap, ext)) {
+      return { kind: 'rom', consoleId: exactExtMap[ext] };
+    }
+    if (ext === '.chd') {
+      const target = (isEmuMode() && (emuState.selectedConsole === 'ps1' || emuState.selectedConsole === 'ps2'))
+        ? emuState.selectedConsole
+        : 'ps2';
+      return { kind: 'rom', consoleId: target };
+    }
+    // Ambiguous extensions (.iso, .bin, .cue, .img, .zip) route to active console while in Emulators mode
+    if (isEmuMode() && (ext === '.iso' || ext === '.bin' || ext === '.cue' || ext === '.img' || ext === '.zip')) {
+      return { kind: 'rom', consoleId: emuState.selectedConsole };
+    }
+    return null;
+  }
+
+  function pollGamepads() {
+    if (typeof navigator === 'undefined' || typeof navigator.getGamepads !== 'function') return;
+    let pads = [];
+    try {
+      pads = Array.from(navigator.getGamepads() || []).filter(Boolean);
+    } catch (_) {
+      return;
+    }
+    const count = pads.length;
+    const names = pads.map((p) => p.id || `Gamepad #${p.index}`);
+    if (count !== emuState.gamepadCount || names.join('|') !== emuState.gamepadNames.join('|')) {
+      emuState.gamepadCount = count;
+      emuState.gamepadNames = names;
+      if (dom.emuGamepadBadge && dom.emuGamepadText) {
+        dom.emuGamepadBadge.className = count > 0 ? 'badge running' : 'badge';
+        dom.emuGamepadText.textContent = count === 0
+          ? 'Ei ohjainta'
+          : (count === 1 ? 'Ohjain: 1 kytketty' : `Ohjaimet: ${count} kytketty`);
+        dom.emuGamepadBadge.title = count > 0 ? names.join('\n') : 'Kytke USB- tai Bluetooth-peliohjain (Web Gamepad API)';
+      }
+    }
+
+    if (isEmuMode() && emuState.activeSession.running && isNativeEmuMode(emuState.activeSession.mode) && emuStreamClient.connected) {
+      for (const gp of pads) {
+        const buttons = Array.from(gp.buttons || [], (b) => (b && (b.pressed || b.value > 0.5) ? 1 : 0));
+        const axes = Array.from(gp.axes || [], (a) => {
+          const v = Math.abs(a) < 0.04 ? 0 : Math.round(a * 100) / 100;
+          return v;
+        });
+        const sig = buttons.join('') + '|' + axes.join(',');
+        if (emuState.gamepadPrevMap.get(gp.index) !== sig) {
+          emuState.gamepadPrevMap.set(gp.index, sig);
+          emuStreamClient.sendGamepad(gp.index, buttons, axes);
+        }
+      }
+    }
+  }
+
+  window.addEventListener('gamepadconnected', (e) => {
+    pollGamepads();
+    const id = (e.gamepad && e.gamepad.id) ? e.gamepad.id : 'Peliohjain';
+    showToast(`Peliohjain kytketty: ${id}`, 'ok', 2800);
+  });
+  window.addEventListener('gamepaddisconnected', () => {
+    emuState.gamepadPrevMap.clear();
+    pollGamepads();
+    showToast('Peliohjain irrotettu.', 'info', 2200);
+  });
+
+  function escapeHtmlAttr(str) {
+    return String(str == null ? '' : str)
+      .replace(/&/g, '&amp;')
+      .replace(/"/g, '&quot;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+  }
+
+  function buildEmuPanelHtml() {
+    const selId = emuState.selectedConsole;
+    const sel = emuConsoleInfo(selId);
+    const roms = emuCombinedRoms(selId);
+    const biosList = emuCombinedBios(selId);
+    const installedCount = EMU_CONSOLE_ORDER.filter((id) => emuConsoleInfo(id).installed).length;
+    const inst = emuState.install || {};
+
+    let consoleCardsHtml = '';
+    for (const id of EMU_CONSOLE_ORDER) {
+      const c = emuConsoleInfo(id);
+      const cRoms = emuCombinedRoms(id);
+      const isSel = id === selId;
+      const isWasm = c.mode === 'wasm';
+      const installed = Boolean(c.installed);
+      const statusText = installed ? 'Asennettu' : (isWasm && !pythonApiAvailable ? 'CDN / Offline' : 'Ei asennettu');
+      consoleCardsHtml += `
+        <button type="button" class="emu-console-card${isSel ? ' selected' : ''}" data-emu-console="${id}">
+          <div class="emu-console-top">
+            <span class="emu-console-name">${escapeHtmlAttr(c.name)}</span>
+            <span class="emu-status-dot${installed ? ' installed' : ''}" title="${escapeHtmlAttr(statusText)}"></span>
+          </div>
+          <span class="emu-engine-tag${isWasm ? '' : ' native'}">${escapeHtmlAttr(c.engine_label || (isWasm ? 'WASM · Samassa ikkunassa' : 'Portable Native · Striimattu ikkunaan'))}</span>
+          <div class="emu-console-meta">
+            <span>${escapeHtmlAttr(statusText)}</span>
+            <span>${cRoms.length} peliä</span>
+          </div>
+        </button>`;
+    }
+
+    let romRowsHtml = '';
+    if (roms.length === 0) {
+      romRowsHtml = `<div class="drawer-note" style="padding:10px 4px;">Ei vielä pelejä konsolille <strong>${escapeHtmlAttr(sel.name)}</strong>. Klikkaa "Lisää ROM/ISO..." tai pudota tiedosto (${escapeHtmlAttr((sel.extensions || []).join(', '))}) suoraan ikkunaan!</div>`;
+    } else {
+      for (let i = 0; i < roms.length; i++) {
+        const r = roms[i];
+        romRowsHtml += `
+          <div class="emu-rom-row">
+            <span class="emu-rom-name" title="${escapeHtmlAttr(r.name)}">${escapeHtmlAttr(r.name)}</span>
+            <div class="field-row" style="flex-shrink:0;">
+              <span class="emu-rom-size">${formatBytes(r.size || 0)}</span>
+              <button type="button" class="btn btn-sm btn-emu" data-emu-action="launch-rom" data-emu-rom-idx="${i}">▶ Käynnistä</button>
+            </div>
+          </div>`;
+      }
+    }
+
+    const showBiosProminent = selId === 'gba' || selId === 'ps1' || selId === 'ps2' || selId === 'ps3' || sel.bios_required || sel.bios_recommended;
+    let biosBadgeHtml = '<span class="img-status ok">Ei vaadi BIOSia</span>';
+    if (biosList.length > 0) {
+      biosBadgeHtml = `<span class="img-status ok">BIOS / Firmware OK (${biosList.length})</span>`;
+    } else if (sel.bios_required) {
+      const warnTxt = selId === 'ps3' ? 'PS3 PS3UPDAT.PUP vaaditaan' : 'PS2 BIOS vaaditaan';
+      biosBadgeHtml = `<span class="img-status missing" style="color:#fca5a5;">${warnTxt}</span>`;
+    } else if (sel.bios_recommended) {
+      biosBadgeHtml = `<span class="img-status missing">${escapeHtmlAttr(sel.name)} BIOS suositeltu</span>`;
+    }
+
+    let biosFilesHtml = '';
+    if (biosList.length > 0) {
+      for (const b of biosList) {
+        biosFilesHtml += `
+          <div class="emu-rom-row">
+            <span class="emu-rom-name" title="${escapeHtmlAttr(b.name)}">${escapeHtmlAttr(b.name)}</span>
+            <span class="emu-rom-size">${formatBytes(b.size || 0)}</span>
+          </div>`;
+      }
+    } else if (showBiosProminent) {
+      biosFilesHtml = `<div class="drawer-note" style="font-size:11px;">${escapeHtmlAttr(sel.bios_hint || 'Lataa konsolin BIOS/Firmware-tiedosto alta.')}</div>`;
+    } else {
+      biosFilesHtml = `<div class="drawer-note" style="font-size:11px;">${escapeHtmlAttr(sel.name)} toimii suoraan ilman erillistä BIOS-tiedostoa.</div>`;
+    }
+
+    const nativeOfflineBanner = (!pythonApiAvailable && sel.mode === 'native')
+      ? `<div class="x86-banner" style="margin:0;"><strong>Portable Native 3D (${escapeHtmlAttr(sel.name)})</strong> vaatii paikallisen palvelimen: käynnistä <code>python3 portable/isovm.py</code> ja avaa osoite selaimessa.</div>`
+      : '';
+
+    const ps3FwBtnHtml = selId === 'ps3'
+      ? `<button type="button" class="btn btn-sm btn-warn" data-emu-action="install-ps3-fw"${!pythonApiAvailable ? ' disabled' : ''}>Asenna PS3UPDAT.PUP RPCS3:een</button>`
+      : '';
+
+    const romBtnLabel = (!pythonApiAvailable && sel.mode === 'wasm') ? '+ Valitse paikallinen ROM...' : '+ Lisää ROM/ISO...';
+
+    return `
+      <div class="emu-panel-wrap">
+        <div class="emu-installer-bar">
+          <div class="emu-installer-meta">
+            <div class="emu-installer-title">Portable Emulators (${installedCount} / ${EMU_CONSOLE_ORDER.length} asennettu · 100 % samassa ikkunassa)</div>
+            <div class="emu-installer-sub" data-emu-install-sub>Tarkistetaan tilaa...</div>
+            <div class="emu-progress-track${inst.running ? '' : ' hidden'}" data-emu-progress-track>
+              <div class="emu-progress-fill" data-emu-progress-fill style="width:0%;"></div>
+            </div>
+          </div>
+          <div class="field-row">
+            <button type="button" class="btn btn-sm btn-emu" data-emu-action="install-all"${!pythonApiAvailable || inst.running ? ' disabled' : ''}>Asenna kaikki portable-emulaattorit</button>
+            <button type="button" class="btn btn-sm" data-emu-action="install-selected"${!pythonApiAvailable || inst.running ? ' disabled' : ''}>Asenna valittu (${escapeHtmlAttr(sel.name)})</button>
+          </div>
+        </div>
+
+        <div class="emu-console-grid">${consoleCardsHtml}</div>
+
+        ${nativeOfflineBanner}
+
+        <div class="emu-detail-grid">
+          <div class="img-card">
+            <div class="img-card-top">
+              <span class="img-card-name">${escapeHtmlAttr(sel.name)} — ROM / ISO -kirjasto (${roms.length})</span>
+              <span class="img-status">${escapeHtmlAttr((sel.extensions || []).slice(0, 5).join(' '))}</span>
+            </div>
+            <div class="field-row">
+              <button type="button" class="btn btn-sm btn-emu" data-emu-action="upload-rom">${romBtnLabel}</button>
+              <button type="button" class="btn btn-sm" data-emu-action="refresh">Päivitä lista</button>
+              ${emuHasActiveGame() ? '<button type="button" class="btn btn-sm btn-danger" data-emu-action="stop-game">Lopeta aktiivinen peli</button>' : ''}
+            </div>
+            <div class="emu-rom-list">${romRowsHtml}</div>
+          </div>
+
+          <div class="img-card emu-bios-box">
+            <div class="img-card-top">
+              <span class="img-card-name">BIOS / Firmware (${escapeHtmlAttr(sel.name)})</span>
+              ${biosBadgeHtml}
+            </div>
+            ${biosFilesHtml}
+            ${showBiosProminent ? `
+              <div class="field-row" style="margin-top:4px;">
+                <button type="button" class="btn btn-sm" data-emu-action="upload-bios"${!pythonApiAvailable && sel.mode === 'native' ? ' disabled' : ''}>Lataa BIOS / Firmware...</button>
+                ${ps3FwBtnHtml}
+              </div>` : ''}
+          </div>
+        </div>
+
+        <div class="emu-controls-bar">
+          <span><strong>Näppäimistö:</strong> Nuolet / WASD = D-Pad · Z/X/A/S = B/A/Y/X · Q/W = L/R · Enter = Start · Shift = Select</span>
+          <span><strong>Peliohjain:</strong> USB / Bluetooth (Web Gamepad API) · <strong>F5/F6</strong> Save State · <strong>F11</strong> Koko näyttö · <strong>F12</strong> Kuva</span>
+        </div>
+      </div>`;
+  }
+
+  function renderEmuPanels() {
+    const html = buildEmuPanelHtml();
+    if (dom.drawerEmuPanel) dom.drawerEmuPanel.innerHTML = html;
+    if (dom.emuLauncherCard) dom.emuLauncherCard.innerHTML = html;
+    updateEmuInstallUiOnly();
+  }
+
+  function handleEmuPanelClick(ev) {
+    const card = ev.target.closest('[data-emu-console]');
+    if (card) {
+      const cid = card.getAttribute('data-emu-console');
+      if (cid) selectEmuConsole(cid);
+      return;
+    }
+    const actEl = ev.target.closest('[data-emu-action]');
+    if (!actEl) return;
+    const action = actEl.getAttribute('data-emu-action');
+    const cid = emuState.selectedConsole;
+    const info = emuConsoleInfo(cid);
+
+    if (action === 'install-all') {
+      triggerEmuInstall(['all']);
+    } else if (action === 'install-selected') {
+      triggerEmuInstall([cid]);
+    } else if (action === 'refresh') {
+      refreshEmuConsoleRoms(cid, false);
+    } else if (action === 'stop-game') {
+      stopEmuSession(false);
+    } else if (action === 'upload-rom') {
+      dom.fileEmuRom.accept = (info.extensions || []).join(',') || '*';
+      dom.fileEmuRom.click();
+    } else if (action === 'upload-bios') {
+      dom.fileEmuBios.accept = cid === 'ps3' ? '.pup,.PUP,*' : '.bin,.rom,.img,.zip,*';
+      dom.fileEmuBios.click();
+    } else if (action === 'install-ps3-fw') {
+      installPs3Firmware();
+    } else if (action === 'launch-rom') {
+      const idx = parseInt(actEl.getAttribute('data-emu-rom-idx'), 10);
+      const roms = emuCombinedRoms(cid);
+      if (Number.isFinite(idx) && roms[idx]) {
+        launchEmuRom(cid, roms[idx]);
+      }
+    }
+  }
+
+  if (dom.drawerEmuPanel) dom.drawerEmuPanel.addEventListener('click', handleEmuPanelClick);
+  if (dom.emuLauncherCard) dom.emuLauncherCard.addEventListener('click', handleEmuPanelClick);
+
+  /* =========================================================================
    * 7. Non-Blocking Execution Loop (file:// and http:// safe)
    * ========================================================================= */
   const scheduleMicroYield = (() => {
@@ -3795,8 +5728,11 @@
   }
 
   function animationLoop() {
-    if (!isX86Mode() && vmInitialized) {
+    if (!isX86Mode() && !isEmuMode() && vmInitialized) {
       pollFramebuffer(false);
+    }
+    if (isEmuMode()) {
+      pollGamepads();
     }
     terminal.render();
 
@@ -3809,7 +5745,23 @@
         fpsWindowStart = now;
       }
 
-      if (!isX86Mode()) {
+      if (isEmuMode()) {
+        statLastTime = now;
+        const activeCid = emuState.activeSession.console || emuState.selectedConsole;
+        const cInfo = emuConsoleInfo(activeCid);
+        const fpsVal = emuState.activeSession.running
+          ? (isNativeEmuMode(emuState.activeSession.mode)
+            ? Math.round(emuState.activeSession.fps || currentFps)
+            : 60)
+          : 0;
+        dom.statMips.textContent = emuState.activeSession.running
+          ? `${cInfo.core} · ${fpsVal} FPS`
+          : `${cInfo.name} (${cInfo.mode === 'wasm' ? 'WASM' : 'Native'})`;
+        dom.statInsns.textContent = emuState.activeSession.running
+          ? (emuState.activeSession.rom_name || 'Käynnissä')
+          : 'Valitse peli';
+        dom.statDisk.textContent = `${emuCombinedRoms(activeCid).length} ROMia · ${emuCombinedBios(activeCid).length} BIOS`;
+      } else if (!isX86Mode()) {
         const insns = getTotalInstructions();
         const dtSec = (now - statLastTime) / 1000;
         const mips = vmRunning && !vmPaused && dtSec > 0
@@ -3825,7 +5777,7 @@
         if (wasmExports && vmInitialized) {
           const blocks = wasmExports.isovm_disk_allocated_blocks() >>> 0;
           const mib = (blocks * 64) / 1024;
-          dom.statDisk.textContent = `${blocks} blokkia (${mib.toFixed(1)} MiB / ${DEFAULT_DISK_GB} GiB)`;
+          dom.statDisk.textContent = `${blocks} blokkia (${mib.toFixed(1)} MiB / ${activeDiskGb} GiB)`;
         }
       } else {
         statLastTime = now;
@@ -3945,23 +5897,67 @@
     const tabs = [
       ['alpine', dom.osTabAlpine],
       ['ubuntu', dom.osTabUbuntu],
-      ['windows', dom.osTabWindows]
+      ['windows', dom.osTabWindows],
+      ['emulators', dom.osTabEmulators]
     ];
     for (const [id, el] of tabs) {
+      if (!el) continue;
       el.classList.toggle('active', activeOsId === id);
       const isRun = id === 'alpine'
         ? (vmInitialized && vmRunning && !vmPaused)
-        : (x86State.running && x86State.profile_id === id);
+        : (id === 'emulators'
+          ? (emuState.activeSession.running && !emuState.activeSession.paused)
+          : (x86State.running && x86State.profile_id === id));
       el.classList.toggle('is-running', isRun);
     }
   }
 
   function updateOverlayForActiveOs() {
+    if (isEmuMode()) {
+      const sel = emuConsoleInfo(emuState.activeSession.console || emuState.selectedConsole);
+      dom.gpuPaneTitle.textContent = emuHasActiveGame()
+        ? `Emulators — ${sel.name} (${emuState.activeSession.rom_name || sel.core})`
+        : 'Portable Emulators (NES · SNES · GB · GBA · N64 · PS1 · GameCube · PS2 · PS3)';
+
+      if (emuHasActiveGame()) {
+        dom.emuLauncherCard.classList.add('hidden');
+        dom.gpuOverlay.classList.remove('emu-launcher-mode');
+        if (emuState.activeSession.mode === 'wasm' || emuStreamClient.connected) {
+          dom.gpuOverlay.classList.add('hidden');
+        } else {
+          dom.gpuOverlay.classList.remove('hidden');
+          dom.gpuOverlayTitle.classList.remove('hidden');
+          dom.gpuOverlayDesc.classList.remove('hidden');
+          dom.gpuOverlayTitle.textContent = `Yhdistetään ${sel.name} -striimiin...`;
+          dom.gpuOverlayDesc.textContent = 'Portable-emulaattori käynnistyy samassa ikkunassa. Kuva ja ääni ilmestyvät automaattisesti.';
+          dom.gpuOverlayActions.classList.add('hidden');
+        }
+        return;
+      }
+
+      destroyWasmIframe();
+      dom.gpuOverlayTitle.classList.add('hidden');
+      dom.gpuOverlayDesc.classList.add('hidden');
+      dom.gpuOverlayActions.classList.add('hidden');
+      dom.emuLauncherCard.classList.remove('hidden');
+      dom.gpuOverlay.classList.add('emu-launcher-mode');
+      dom.gpuOverlay.classList.remove('hidden');
+      dom.gpuResMeta.textContent = '9 konsolia · samassa ikkunassa';
+      renderEmuPanels();
+      return;
+    }
+
+    // Leaving Emulators overlay mode
+    dom.emuLauncherCard.classList.add('hidden');
+    dom.gpuOverlay.classList.remove('emu-launcher-mode');
+    dom.gpuOverlayTitle.classList.remove('hidden');
+    dom.gpuOverlayDesc.classList.remove('hidden');
+
     if (!isX86Mode()) {
       dom.gpuPaneTitle.textContent = '2D-näyttö (VirtIO-GPU)';
       dom.gpuOverlayTitle.textContent = 'VirtIO-GPU 2D-näyttö valmiustilassa';
       dom.gpuOverlayDesc.textContent =
-        'Alpine Linux käynnistyy oletuksena sarjakonsoliin. 2D-näyttö aktivoituu automaattisesti heti kun vierasjärjestelmä piirtää kehyspuskuriin. Vaihda yläpalkista Ubuntuun tai Windowsiin graafista x86_64-työpöytää varten.';
+        'Alpine Linux käynnistyy oletuksena sarjakonsoliin. 2D-näyttö aktivoituu automaattisesti heti kun vierasjärjestelmä piirtää kehyspuskuriin. Vaihda yläpalkista Ubuntuun, Windowsiin tai Emulators-tilaan.';
       dom.gpuOverlayActions.classList.add('hidden');
       if (lastFbGen === 0) dom.gpuOverlay.classList.remove('hidden');
       return;
@@ -4009,25 +6005,64 @@
 
   function updateUiControls() {
     const x86 = isX86Mode();
+    const emu = isEmuMode();
     const prof = currentProfile();
 
     // Toggle toolbar & drawer panels by engine
-    dom.tbWasmHw.classList.toggle('hidden', x86);
+    dom.tbWasmHw.classList.toggle('hidden', x86 || emu);
     dom.tbX86Hw.classList.toggle('hidden', !x86);
+    dom.tbEmu.classList.toggle('hidden', !emu);
+    dom.tbNetGroup.classList.toggle('hidden', emu);
     dom.btnStopX86.classList.toggle('hidden', !x86);
     dom.selWinPreset.classList.toggle('hidden', activeOsId !== 'windows');
-    dom.btnSnapDl.classList.toggle('hidden', x86);
-    dom.btnSnapUp.classList.toggle('hidden', x86);
-    dom.tbWasmDisk.classList.toggle('hidden', x86);
+    dom.btnSnapDl.classList.toggle('hidden', x86 || emu);
+    dom.btnSnapUp.classList.toggle('hidden', x86 || emu);
+    dom.tbWasmDisk.classList.toggle('hidden', x86 || emu);
     dom.tbX86Media.classList.toggle('hidden', !x86);
     dom.selResMode.classList.toggle('hidden', !x86);
-    dom.btnAudioMute.classList.toggle('hidden', !x86);
-    dom.fsBtnAudio.classList.toggle('hidden', !x86);
-    dom.drawerWasmPanel.classList.toggle('hidden', x86);
+    dom.btnKeysMenu.classList.toggle('hidden', emu);
+    dom.btnClipboard.classList.toggle('hidden', emu);
+    dom.btnShared.classList.toggle('hidden', emu);
+    dom.fsBtnKeys.classList.toggle('hidden', emu);
+    dom.fsBtnClip.classList.toggle('hidden', emu);
+    dom.fsBtnShared.classList.toggle('hidden', emu);
+    dom.fsBtnNet.classList.toggle('hidden', emu);
+    dom.btnAudioMute.classList.toggle('hidden', !x86 && !emu);
+    dom.fsBtnAudio.classList.toggle('hidden', !x86 && !emu);
+    dom.drawerWasmPanel.classList.toggle('hidden', x86 || emu);
     dom.drawerX86Panel.classList.toggle('hidden', !x86);
+    dom.drawerEmuPanel.classList.toggle('hidden', !emu);
     dom.x86DrvCard.classList.toggle('hidden', activeOsId !== 'windows');
+    if (dom.tbSnapLabel) {
+      dom.tbSnapLabel.textContent = emu ? 'Save State' : 'Snapshot';
+    }
 
-    if (!x86) {
+    if (emu) {
+      const sel = emuConsoleInfo(emuState.activeSession.console || emuState.selectedConsole);
+      const running = emuHasActiveGame();
+      dom.brandSub.textContent = running
+        ? `Emulators · ${sel.name} (${emuState.activeSession.rom_name || sel.core})`
+        : 'Portable Emulators · 9 konsolia samassa ikkunassa';
+      dom.drawerTitle.textContent = 'Portable Emulators — Konsolit, ROM-kirjasto & BIOS/Firmware';
+      dom.drawerNote.textContent = 'Kaikki 9 emulaattoria avautuvat suoraan Hypermachine-ikkunaan ilman ponnahdusikkunoita.';
+      dom.statOs.textContent = running ? `${sel.name} (Emu)` : 'Emulators';
+      dom.statSpeedLabel.textContent = 'Moottori:';
+      dom.statInsnsLabel.textContent = 'Peli:';
+
+      dom.btnBoot.textContent = running ? 'Käynnistä uudelleen' : 'Käynnistä peli';
+      dom.btnBoot.disabled = false;
+      dom.btnPause.disabled = !running;
+      dom.btnPause.textContent = emuState.activeSession.paused ? 'Jatka' : 'Tauko';
+      dom.btnPause.className = emuState.activeSession.paused ? 'btn btn-success' : 'btn';
+      dom.btnReset.disabled = !running;
+      dom.btnEmuStop.disabled = !running;
+      dom.btnSnapSave.disabled = !running;
+      dom.btnSnapLoad.disabled = !running;
+      dom.selEmuConsole.value = emuState.selectedConsole;
+      dom.selEmuSlot.value = String(emuState.selectedSlot);
+      dom.statRam.textContent = isNativeEmuMode(emuState.activeSession.mode) ? 'Native 3D' : 'WASM';
+      dom.statNet.textContent = 'Paikallinen';
+    } else if (!x86) {
       dom.brandSub.textContent = 'RV64GC WebAssembly VM · Alpine Linux (offline)';
       dom.drawerTitle.textContent = 'Alpine Linux (RV64GC) — Järjestelmäkuvat';
       dom.statOs.textContent = 'Alpine (RV64)';
@@ -4078,6 +6113,11 @@
       dom.btnSnapLoad.disabled = !runningThis;
       dom.statRam.textContent = `${prof.ram_mb || 2048} MiB · ${prof.cpus || 2} vCPU`;
     }
+
+    dom.fsBtnSnapSave.disabled = dom.btnSnapSave.disabled;
+    dom.fsBtnSnapLoad.disabled = dom.btnSnapLoad.disabled;
+    dom.fsBtnNet.disabled = dom.btnNet.disabled;
+    dom.fsBtnReset.disabled = dom.btnReset.disabled;
 
     updateNetworkUi();
     updateOsTabsUi();
@@ -4270,15 +6310,27 @@
         terminal.writeText(conRes.text);
       }
       if (stRes && stRes.ok && stRes.active_x86) {
-        const wasRunning = x86State.running;
-        x86State = stRes.active_x86;
-        if (wasRunning && !x86State.running && isX86Mode()) {
+        const prev = x86State;
+        const next = stRes.active_x86;
+        const stateChanged =
+          Boolean(prev.running) !== Boolean(next.running) ||
+          Boolean(prev.paused) !== Boolean(next.paused) ||
+          prev.profile_id !== next.profile_id ||
+          Boolean(prev.net_enabled) !== Boolean(next.net_enabled) ||
+          prev.audio_mode !== next.audio_mode ||
+          Boolean(prev.vnc_ready) !== Boolean(next.vnc_ready);
+        x86State = next;
+        if (prev.running && !next.running && isX86Mode()) {
           vncClient.disconnect(true);
           setStatus('paused', 'Pysäytetty');
           updateUiControls();
           showToast('x86_64 virtuaalikone pysähtyi.', 'warn', 3500);
-        } else if (x86State.running && isX86Mode()) {
-          setStatus(x86State.paused ? 'paused' : 'running', x86State.paused ? 'Tauolla' : 'Käynnissä');
+        } else if (stateChanged && isX86Mode()) {
+          if (next.running && next.profile_id === activeOsId) {
+            setStatus(next.paused ? 'paused' : 'running', next.paused ? 'Tauolla' : 'Käynnissä');
+          } else {
+            setStatus('paused', 'Valmis');
+          }
           updateUiControls();
         }
       }
@@ -4372,7 +6424,7 @@
       const qs = new URLSearchParams({ profile: activeOsId, kind, name: file.name });
       const res = await fetch(`/api/x86/upload-media?${qs.toString()}`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/octet-stream' },
+        headers: apiHeaders({ 'Content-Type': 'application/octet-stream' }),
         body: file
       });
       const data = await res.json().catch(() => null);
@@ -4402,12 +6454,14 @@
       await saveCurrentX86Profile(true);
     }
 
-    // 2. Cleanly suspend or stop previous VM
+    // 2. Cleanly suspend or stop previous VM / Emulator
     const prevId = activeOsId;
     if (prevId === 'alpine' && vmInitialized && vmRunning && !vmPaused) {
       vmPaused = true;
       terminal.writeSystemLine('\r\n[IsoVM] Alpine Linux (Wasm) asetettu tauolle OS-vaihdon ajaksi.');
-    } else if (prevId !== 'alpine' && x86State.running && x86State.profile_id === prevId) {
+    } else if (prevId === 'emulators' && emuHasActiveGame()) {
+      await stopEmuSession(true);
+    } else if ((prevId === 'ubuntu' || prevId === 'windows') && x86State.running && x86State.profile_id === prevId) {
       await stopX86Vm(true);
       terminal.writeSystemLine(`\r\n[IsoVM] ${osProfiles[prevId].name} pysäytetty — vaihdetaan käyttöjärjestelmää.`);
     }
@@ -4415,6 +6469,38 @@
     // 3. Activate target OS
     activeOsId = targetId;
     const prof = currentProfile();
+
+    if (targetId === 'emulators') {
+      vncClient.disconnect(true);
+      dom.drawer.classList.remove('open');
+      if (currentViewMode !== 'gpu') {
+        preEmuViewMode = currentViewMode;
+        setViewMode('gpu');
+      }
+      gpuCtx.fillStyle = '#05070c';
+      gpuCtx.fillRect(0, 0, dom.gpuCanvas.width, dom.gpuCanvas.height);
+
+      await refreshEmuStatus(true);
+      pollGamepads();
+
+      if (emuState.activeSession.running && isNativeEmuMode(emuState.activeSession.mode)) {
+        setStatus(emuState.activeSession.paused ? 'paused' : 'running', emuState.activeSession.paused ? 'Tauolla' : 'Käynnissä');
+        emuStreamClient.connect();
+        startEmuNativeStatusPolling();
+      } else if (emuState.activeSession.running && emuState.activeSession.mode === 'wasm') {
+        setStatus(emuState.activeSession.paused ? 'paused' : 'running', emuState.activeSession.paused ? 'Tauolla' : 'Käynnissä');
+      } else {
+        setStatus('paused', 'Valmis');
+      }
+      updateUiControls();
+      showToast('Avattu Portable Emulators (9 konsolia samassa ikkunassa).', 'info', 2600);
+      return;
+    }
+
+    // Leaving Emulators mode: restore previous view mode if we forced full-display gpu mode
+    if (prevId === 'emulators' && preEmuViewMode && preEmuViewMode !== 'gpu' && currentViewMode === 'gpu') {
+      setViewMode(preEmuViewMode);
+    }
 
     if (targetId === 'alpine') {
       vncClient.disconnect(true);
@@ -4523,9 +6609,9 @@
 
       const rc = wasmExports.isovm_create(
         ramMb >>> 0,
-        DEFAULT_DISK_GB >>> 0,
-        DEFAULT_FB_W >>> 0,
-        DEFAULT_FB_H >>> 0,
+        activeDiskGb >>> 0,
+        activeFbW >>> 0,
+        activeFbH >>> 0,
         cpuMode >>> 0,
         seedLo >>> 0,
         seedHi >>> 0
@@ -4554,7 +6640,7 @@
           : ` (isäntä ${detectedHostRamMb} MiB)`)
         : '';
       terminal.writeSystemLine(
-        `[IsoVM] Käynnistetty: RV64GC · ${ramMb} MiB RAM${hostRamNote} · ${cpuMode ? 'BlockCache' : 'Interpreter'} · ${DEFAULT_DISK_GB} GiB sparse .isodisk`
+        `[IsoVM] Käynnistetty: RV64GC · ${ramMb} MiB RAM${hostRamNote} · ${cpuMode ? 'BlockCache' : 'Interpreter'} · ${activeDiskGb} GiB sparse .isodisk`
       );
 
       setProgress('');
@@ -4572,6 +6658,10 @@
   }
 
   async function togglePause() {
+    if (isEmuMode()) {
+      await emuTogglePause();
+      return;
+    }
     if (isX86Mode()) {
       if (!x86State.running) return;
       const next = !x86State.paused;
@@ -4601,6 +6691,10 @@
   }
 
   async function resetVm() {
+    if (isEmuMode()) {
+      await emuResetGame();
+      return;
+    }
     if (isX86Mode()) {
       if (!x86State.running) return;
       const res = await apiPostJson('/api/x86/reset', {});
@@ -4672,6 +6766,10 @@
    * 9. Snapshots (.isosnap / QCOW2) & Storage (.isodisk)
    * ========================================================================= */
   async function saveSnapshot() {
+    if (isEmuMode()) {
+      await emuSaveState();
+      return;
+    }
     if (isX86Mode()) {
       if (!x86State.running) return;
       setProgress('Tallennetaan x86_64 live-snapshotia (QCOW2)...');
@@ -4737,6 +6835,10 @@
   }
 
   async function restoreLatestSnapshot() {
+    if (isEmuMode()) {
+      await emuLoadState();
+      return;
+    }
     if (isX86Mode()) {
       if (!x86State.running) return;
       setProgress('Palautetaan x86_64 live-snapshotia (QCOW2)...');
@@ -4948,9 +7050,10 @@
     }
   });
 
-  // 2D Canvas Keyboard & Mouse (VirtIO-Input for Alpine Wasm, RFB/VNC for Ubuntu & Windows x86_64)
+  // 2D Canvas Keyboard & Mouse (VirtIO-Input for Alpine Wasm, RFB/VNC for x86_64, WS Stream for Native 3D Emulators)
   const heldCanvasKeys = new Set();
-  const heldVncKeysyms = new Set();
+  const heldVncKeysyms = new Map();
+  const heldEmuKeys = new Map();
 
   dom.gpuCanvas.addEventListener('focus', () => {
     dom.gpuFocusPill.textContent = 'Näppäimistö & hiiri aktiivinen';
@@ -4960,8 +7063,13 @@
   dom.gpuCanvas.addEventListener('blur', () => {
     dom.gpuFocusPill.textContent = 'Klikkaa näyttöä syöttääksesi';
     dom.gpuFocusPill.classList.remove('active');
-    if (isX86Mode()) {
-      for (const ks of heldVncKeysyms) {
+    if (isEmuMode()) {
+      for (const [code, key] of heldEmuKeys.entries()) {
+        emuStreamClient.sendKey(code, key, false);
+      }
+      heldEmuKeys.clear();
+    } else if (isX86Mode()) {
+      for (const ks of heldVncKeysyms.values()) {
         vncClient.sendKey(ks, false);
       }
       heldVncKeysyms.clear();
@@ -4979,12 +7087,19 @@
     if (!keyboardCaptureEnabled && (e.key === 'F5' || e.key === 'F6' || e.key === 'F7' || e.key === 'F8' || e.key === 'F11' || e.key === 'F12')) {
       return;
     }
+    if (isEmuMode()) {
+      if (!emuStreamClient.connected) return;
+      e.preventDefault();
+      heldEmuKeys.set(e.code, e.key);
+      emuStreamClient.sendKey(e.code, e.key, true);
+      return;
+    }
     if (isX86Mode()) {
       if (!vncClient.ready) return;
       const ks = domEventToX11Keysym(e);
       if (ks === null) return;
       e.preventDefault();
-      heldVncKeysyms.add(ks);
+      heldVncKeysyms.set(e.code, ks);
       vncClient.sendKey(ks, true);
       return;
     }
@@ -5002,12 +7117,19 @@
     if (!keyboardCaptureEnabled && (e.key === 'F5' || e.key === 'F6' || e.key === 'F7' || e.key === 'F8' || e.key === 'F11' || e.key === 'F12')) {
       return;
     }
+    if (isEmuMode()) {
+      if (!emuStreamClient.connected) return;
+      e.preventDefault();
+      heldEmuKeys.delete(e.code);
+      emuStreamClient.sendKey(e.code, e.key, false);
+      return;
+    }
     if (isX86Mode()) {
       if (!vncClient.ready) return;
-      const ks = domEventToX11Keysym(e);
-      if (ks === null) return;
+      const ks = heldVncKeysyms.has(e.code) ? heldVncKeysyms.get(e.code) : domEventToX11Keysym(e);
+      if (ks === null || ks === undefined) return;
       e.preventDefault();
-      heldVncKeysyms.delete(ks);
+      heldVncKeysyms.delete(e.code);
       vncClient.sendKey(ks, false);
       return;
     }
@@ -5021,6 +7143,12 @@
   });
 
   function currentFbDims() {
+    if (isEmuMode()) {
+      return {
+        fbW: emuStreamClient.fbW || dom.gpuCanvas.width || DEFAULT_FB_W,
+        fbH: emuStreamClient.fbH || dom.gpuCanvas.height || DEFAULT_FB_H
+      };
+    }
     const fbW = isX86Mode()
       ? (vncClient.fbW || dom.gpuCanvas.width || DEFAULT_FB_W)
       : ((wasmExports && vmInitialized ? (wasmExports.isovm_fb_width() >>> 0) : 0) || dom.gpuCanvas.width || DEFAULT_FB_W);
@@ -5049,6 +7177,10 @@
   function pushCanvasPointer(e) {
     const pt = canvasCoords(e);
     if (!pt) return;
+    if (isEmuMode()) {
+      if (emuStreamClient.connected) emuStreamClient.sendMouse(pt.x, pt.y, null, null, 'move');
+      return;
+    }
     if (isX86Mode()) {
       if (vncClient.ready) vncClient.sendPointer(pt.x, pt.y);
       return;
@@ -5065,11 +7197,18 @@
 
   dom.gpuCanvas.addEventListener('mousedown', (e) => {
     dom.gpuCanvas.focus();
-    // Unlock WebAudio context on first user click inside VM canvas
-    if (isX86Mode() && x86State.audio_mode === 'browser' && !displayPrefs.audioMuted) {
+    // Unlock WebAudio context on first user click inside VM / Emulator canvas
+    if (((isX86Mode() && x86State.audio_mode === 'browser') || isEmuMode()) && !displayPrefs.audioMuted) {
       webAudioPlayer.ensureContext();
     }
     const pt = canvasCoords(e);
+    if (isEmuMode()) {
+      if (pt && emuStreamClient.connected) {
+        e.preventDefault();
+        emuStreamClient.sendMouse(pt.x, pt.y, e.button, true, 'down');
+      }
+      return;
+    }
     if (isX86Mode()) {
       if (pt && vncClient.ready) {
         const bit = MOUSE_BUTTON_TO_RFB_BIT[e.button] || 0;
@@ -5088,6 +7227,13 @@
 
   dom.gpuCanvas.addEventListener('mouseup', (e) => {
     const pt = canvasCoords(e);
+    if (isEmuMode()) {
+      if (pt && emuStreamClient.connected) {
+        e.preventDefault();
+        emuStreamClient.sendMouse(pt.x, pt.y, e.button, false, 'up');
+      }
+      return;
+    }
     if (isX86Mode()) {
       if (pt && vncClient.ready) {
         const bit = MOUSE_BUTTON_TO_RFB_BIT[e.button] || 0;
@@ -5131,7 +7277,7 @@
     if (keyboardCaptureEnabled && document.activeElement === dom.gpuCanvas) {
       return;
     }
-    const activeReady = isX86Mode() ? x86State.running : vmInitialized;
+    const activeReady = isEmuMode() ? emuHasActiveGame() : (isX86Mode() ? x86State.running : vmInitialized);
     if (e.key === 'F5') {
       e.preventDefault();
       if (activeReady) saveSnapshot();
@@ -5140,7 +7286,7 @@
       if (activeReady) restoreLatestSnapshot();
     } else if (e.key === 'F7') {
       e.preventDefault();
-      if (activeReady || isX86Mode()) toggleNetwork();
+      if (!isEmuMode() && (activeReady || isX86Mode())) toggleNetwork();
     } else if (e.key === 'F8') {
       e.preventDefault();
       if (activeReady) resetVm();
@@ -5189,6 +7335,17 @@
   }
 
   function scheduleDynamicResize(delayMs = 350) {
+    if (isEmuMode()) {
+      if (!emuState.activeSession.running || !isNativeEmuMode(emuState.activeSession.mode) || !emuStreamClient.connected) return;
+      if (dynamicResizeTimer) clearTimeout(dynamicResizeTimer);
+      dynamicResizeTimer = setTimeout(() => {
+        dynamicResizeTimer = null;
+        if (isEmuMode() && emuState.activeSession.running && isNativeEmuMode(emuState.activeSession.mode) && emuStreamClient.connected) {
+          emuStreamClient.sendResizeForStage();
+        }
+      }, delayMs);
+      return;
+    }
     if (!isX86Mode() || !x86State.running || !vncClient.ready || !vncClient.supportsExtendedDesktopSize) {
       return;
     }
@@ -5215,6 +7372,22 @@
   function updatePerfHud() {
     if (!displayPrefs.showHud) return;
     const { fbW, fbH } = currentFbDims();
+    if (isEmuMode()) {
+      const sel = emuConsoleInfo(emuState.activeSession.console || emuState.selectedConsole);
+      const fpsVal = emuState.activeSession.running
+        ? (isNativeEmuMode(emuState.activeSession.mode) ? Math.round(emuState.activeSession.fps || currentFps) : 60)
+        : 0;
+      dom.phudFps.textContent = `${fpsVal} FPS`;
+      dom.phudSpeed.textContent = `${sel.name} (${sel.core})`;
+      dom.phudRes.textContent = `${fbW}×${fbH}`;
+      dom.phudScale.textContent = isNativeEmuMode(emuState.activeSession.mode) ? 'Striimattu 3D' : 'WASM';
+      dom.phudNet.textContent = emuState.gamepadCount > 0 ? `Ohjain:${emuState.gamepadCount}` : 'Näppäimistö';
+      const eFlags = [];
+      if (isFullscreen) eFlags.push('FULL');
+      eFlags.push(displayPrefs.audioMuted ? 'Mykistetty' : 'Ääni:OK');
+      dom.phudFlags.textContent = eFlags.join(' · ');
+      return;
+    }
     dom.phudFps.textContent = `${Math.round(currentFps)} FPS`;
     dom.phudSpeed.textContent = isX86Mode()
       ? `QEMU ${(x86State.accel || x86Caps.recommended_accel || 'tcg').toUpperCase()}`
@@ -5250,7 +7423,9 @@
 
     const fsLabel = isFullscreen ? '⛶ Poistu <span class="kbd">F11</span>' : '⛶ Koko näyttö <span class="kbd">F11</span>';
     dom.btnFullscreen.innerHTML = fsLabel;
-    dom.fsHudOsText.textContent = activeOsId === 'windows' ? 'Windows' : (activeOsId === 'ubuntu' ? 'Ubuntu' : 'Alpine');
+    dom.fsHudOsText.textContent = isEmuMode()
+      ? emuConsoleInfo(emuState.activeSession.console || emuState.selectedConsole).name
+      : (activeOsId === 'windows' ? 'Windows' : (activeOsId === 'ubuntu' ? 'Ubuntu' : 'Alpine'));
     dom.fsViewGpu.classList.toggle('active', currentViewMode === 'gpu');
     dom.fsViewConsole.classList.toggle('active', currentViewMode === 'console');
     dom.fsViewSplit.classList.toggle('active', currentViewMode === 'split');
@@ -5263,22 +7438,29 @@
     dom.fsBtnPin.className = fsHudPinned ? 'btn btn-sm btn-primary' : 'btn btn-sm';
     dom.fsBtnPin.textContent = fsHudPinned ? 'Kiinnitetty' : 'Kiinnitä';
 
-    const audioMode = (x86State.running && x86State.audio_mode) || currentProfile().audio_mode || 'browser';
-    if (audioMode === 'off') {
-      dom.btnAudioMute.textContent = 'Ääni: Pois';
-      dom.btnAudioMute.className = 'btn';
-      dom.fsBtnAudio.textContent = 'Ääni: Pois';
-      dom.fsBtnAudio.className = 'btn btn-sm';
-    } else if (audioMode === 'host') {
-      dom.btnAudioMute.textContent = 'Ääni: Isäntä';
-      dom.btnAudioMute.className = 'btn btn-success';
-      dom.fsBtnAudio.textContent = 'Ääni: Host';
-      dom.fsBtnAudio.className = 'btn btn-sm btn-success';
-    } else {
-      dom.btnAudioMute.textContent = displayPrefs.audioMuted ? 'Ääni: Mykistetty' : 'Ääni: Selain';
+    if (isEmuMode()) {
+      dom.btnAudioMute.textContent = displayPrefs.audioMuted ? 'Ääni: Mykistetty' : 'Ääni: Päällä';
       dom.btnAudioMute.className = displayPrefs.audioMuted ? 'btn btn-warn' : 'btn btn-success';
       dom.fsBtnAudio.textContent = displayPrefs.audioMuted ? 'Mykistetty' : 'Ääni';
       dom.fsBtnAudio.className = displayPrefs.audioMuted ? 'btn btn-sm btn-warn' : 'btn btn-sm btn-success';
+    } else {
+      const audioMode = (x86State.running && x86State.audio_mode) || currentProfile().audio_mode || 'browser';
+      if (audioMode === 'off') {
+        dom.btnAudioMute.textContent = 'Ääni: Pois';
+        dom.btnAudioMute.className = 'btn';
+        dom.fsBtnAudio.textContent = 'Ääni: Pois';
+        dom.fsBtnAudio.className = 'btn btn-sm';
+      } else if (audioMode === 'host') {
+        dom.btnAudioMute.textContent = 'Ääni: Isäntä';
+        dom.btnAudioMute.className = 'btn btn-success';
+        dom.fsBtnAudio.textContent = 'Ääni: Host';
+        dom.fsBtnAudio.className = 'btn btn-sm btn-success';
+      } else {
+        dom.btnAudioMute.textContent = displayPrefs.audioMuted ? 'Ääni: Mykistetty' : 'Ääni: Selain';
+        dom.btnAudioMute.className = displayPrefs.audioMuted ? 'btn btn-warn' : 'btn btn-success';
+        dom.fsBtnAudio.textContent = displayPrefs.audioMuted ? 'Mykistetty' : 'Ääni';
+        dom.fsBtnAudio.className = displayPrefs.audioMuted ? 'btn btn-sm btn-warn' : 'btn btn-sm btn-success';
+      }
     }
 
     const netEnabled = isX86Mode()
@@ -5381,7 +7563,9 @@
     dom.fsHud.classList.remove('visible');
     if (isFullscreen) {
       if (keyboardCaptureEnabled) applyKeyboardLock(true);
-      if (currentViewMode === 'console') dom.serialTerm.focus();
+      if (isEmuMode() && emuState.activeSession.running && emuState.activeSession.mode === 'wasm' && emuState.wasmIframe) {
+        try { emuState.wasmIframe.focus(); } catch (_) {}
+      } else if (currentViewMode === 'console') dom.serialTerm.focus();
       else dom.gpuCanvas.focus();
       showToast('Koko näyttö päällä — vie hiiri yläreunaan pikapalkkia varten tai paina F11.', 'info', 3000);
     } else {
@@ -5409,6 +7593,20 @@
   }
 
   function toggleAudioMute() {
+    if (isEmuMode()) {
+      displayPrefs.audioMuted = !displayPrefs.audioMuted;
+      saveDisplayPrefs();
+      webAudioPlayer.setMuted(displayPrefs.audioMuted);
+      if (!displayPrefs.audioMuted) {
+        webAudioPlayer.ensureContext();
+      }
+      if (emuState.activeSession.running && emuState.activeSession.mode === 'wasm') {
+        postToEmuWasm({ type: 'mute', muted: displayPrefs.audioMuted });
+      }
+      syncDisplayControlsUi();
+      showToast(displayPrefs.audioMuted ? 'Emulaattorin ääni mykistetty.' : 'Emulaattorin ääni päällä.', 'info', 2000);
+      return;
+    }
     const audioMode = (x86State.running && x86State.audio_mode) || currentProfile().audio_mode || 'browser';
     if (audioMode === 'off') {
       showToast('Ääni on pois päältä. Valitse "Selain (WebAudio)" tai "Isäntäkone" OS-asetuksista.', 'info', 3400);
@@ -5492,8 +7690,13 @@
   }
 
   function takeScreenshot() {
+    if (isEmuMode() && emuState.activeSession.running && emuState.activeSession.mode === 'wasm' && emuState.wasmIframe) {
+      postToEmuWasm({ type: 'screenshot' });
+      return;
+    }
     const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-    const filename = `hypermachine-${activeOsId}-${stamp}.png`;
+    const osTag = isEmuMode() ? (emuState.activeSession.console || emuState.selectedConsole) : activeOsId;
+    const filename = `hypermachine-${osTag}-${stamp}.png`;
 
     if (currentViewMode === 'console') {
       // Render terminal text cleanly to an offscreen canvas PNG
@@ -5554,11 +7757,12 @@
         showToast('VNC-näyttö ei ole vielä yhdistetty.', 'warn', 2400);
         return;
       }
+      const normText = text.replace(/\r\n/g, '\n');
       let idx = 0;
       const step = () => {
-        const batchEnd = Math.min(text.length, idx + 8);
+        const batchEnd = Math.min(normText.length, idx + 8);
         for (; idx < batchEnd; idx++) {
-          const ch = text[idx];
+          const ch = normText[idx];
           let ks = null;
           if (ch === '\n' || ch === '\r') ks = 0xff0d;
           else if (ch === '\t') ks = 0xff09;
@@ -5572,10 +7776,10 @@
             vncClient.sendKey(ks, false);
           }
         }
-        if (idx < text.length) setTimeout(step, 18);
+        if (idx < normText.length) setTimeout(step, 18);
       };
       step();
-      showToast(`Kirjoitetaan ${text.length} merkkiä vieraskoneelle...`, 'ok', 2400);
+      showToast(`Kirjoitetaan ${normText.length} merkkiä vieraskoneelle...`, 'ok', 2400);
       return;
     }
     // Alpine Wasm fallback: send directly to UART serial (always active!)
@@ -5678,7 +7882,7 @@
         const qs = new URLSearchParams({ name: file.name });
         const res = await fetch(`/api/shared/upload?${qs.toString()}`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/octet-stream' },
+          headers: apiHeaders({ 'Content-Type': 'application/octet-stream' }),
           body: file
         });
         const data = await res.json().catch(() => null);
@@ -5710,14 +7914,33 @@
     for (const file of fileList) {
       const lower = (file.name || '').toLowerCase();
       if (lower.endsWith('.isosnap')) {
+        if (isX86Mode() || isEmuMode()) {
+          showToast('.isosnap-snapshotit kuuluvat Alpine (RV64) -tilaan — vaihda ensin Alpine-välilehdelle.', 'warn', 4500);
+          continue;
+        }
         const bytes = new Uint8Array(await file.arrayBuffer());
         await restoreSnapshotBytes(bytes, file.name);
       } else if (lower.endsWith('.isodisk')) {
         await importDiskFile(file);
       } else if (lower.endsWith('.iso') && isX86Mode() && pythonApiAvailable) {
         await uploadX86MediaFile(file, 'iso');
+      } else if (lower.endsWith('.iso') && !isX86Mode() && !isEmuMode()) {
+        showToast('Alpine (RV64) ei käytä .iso-asennuslevyjä — vaihda Ubuntu-, Windows- tai Emulators-välilehdelle.', 'warn', 4500);
       } else {
-        regularFiles.push(file);
+        const emuMatch = detectEmuDropTarget(file.name);
+        if (emuMatch) {
+          if (!isEmuMode()) {
+            await switchOsProfile('emulators');
+          }
+          selectEmuConsole(emuMatch.consoleId);
+          if (emuMatch.kind === 'bios') {
+            await uploadOrAddEmuBios(emuMatch.consoleId, file);
+          } else {
+            await uploadOrAddEmuRom(emuMatch.consoleId, file, true);
+          }
+        } else {
+          regularFiles.push(file);
+        }
       }
     }
     if (regularFiles.length > 0) {
@@ -5782,6 +8005,30 @@
   dom.osTabAlpine.addEventListener('click', () => switchOsProfile('alpine'));
   dom.osTabUbuntu.addEventListener('click', () => switchOsProfile('ubuntu'));
   dom.osTabWindows.addEventListener('click', () => switchOsProfile('windows'));
+  dom.osTabEmulators.addEventListener('click', () => switchOsProfile('emulators'));
+
+  dom.selEmuConsole.addEventListener('change', () => {
+    selectEmuConsole(dom.selEmuConsole.value);
+  });
+  dom.btnEmuMenu.addEventListener('click', () => {
+    renderEmuPanels();
+    dom.drawer.classList.toggle('open');
+  });
+  dom.btnEmuStop.addEventListener('click', () => stopEmuSession(false));
+  dom.selEmuSlot.addEventListener('change', () => {
+    emuState.selectedSlot = parseInt(dom.selEmuSlot.value, 10) || 0;
+    showToast(`Save State -paikka: ${emuState.selectedSlot}`, 'info', 1600);
+  });
+  dom.fileEmuRom.addEventListener('change', async (e) => {
+    const f = e.target.files && e.target.files[0];
+    e.target.value = '';
+    if (f) await uploadOrAddEmuRom(emuState.selectedConsole, f, !pythonApiAvailable);
+  });
+  dom.fileEmuBios.addEventListener('change', async (e) => {
+    const f = e.target.files && e.target.files[0];
+    e.target.value = '';
+    if (f) await uploadOrAddEmuBios(emuState.selectedConsole, f);
+  });
 
   dom.viewSplit.addEventListener('click', () => setViewMode('split'));
   dom.viewConsole.addEventListener('click', () => setViewMode('console'));
@@ -5948,13 +8195,31 @@
     if (url) typeTextToGuest(url + '\n');
   });
 
-  dom.btnDrawer.addEventListener('click', () => dom.drawer.classList.toggle('open'));
+  dom.btnDrawer.addEventListener('click', () => {
+    if (isEmuMode()) renderEmuPanels();
+    dom.drawer.classList.toggle('open');
+  });
   dom.btnDrawerClose.addEventListener('click', () => dom.drawer.classList.remove('open'));
   dom.btnOpenX86Media.addEventListener('click', () => dom.drawer.classList.toggle('open'));
   dom.btnOverlaySettings.addEventListener('click', () => dom.drawer.classList.add('open'));
   dom.btnOverlayBoot.addEventListener('click', () => startX86Vm());
 
   dom.btnBoot.addEventListener('click', () => {
+    if (isEmuMode()) {
+      if (emuHasActiveGame()) {
+        emuResetGame();
+        return;
+      }
+      const roms = emuCombinedRoms(emuState.selectedConsole);
+      if (roms.length > 0) {
+        launchEmuRom(emuState.selectedConsole, roms[0]);
+      } else {
+        const info = emuConsoleInfo(emuState.selectedConsole);
+        dom.fileEmuRom.accept = (info.extensions || []).join(',') || '*';
+        dom.fileEmuRom.click();
+      }
+      return;
+    }
     if (isX86Mode()) startX86Vm();
     else bootVm({ preserveLiveDisk: true });
   });
@@ -6108,7 +8373,10 @@
     payloads.disk = null;
     resetDiskOnNextBoot = true;
     await idbStore.del('saved_disk');
-    showToast('Tallennettu selainlevy nollattu. Seuraava käynnistys luo tuoreen 16 GiB sparse-levyn.', 'warn', 3500);
+    if (pythonApiAvailable) {
+      await apiPostJson('/api/disk/reset', {});
+    }
+    showToast(`Tallennettu levy nollattu. Seuraava käynnistys luo tuoreen ${activeDiskGb} GiB sparse-levyn.`, 'warn', 3500);
   });
 
   // Serial toolbar actions
@@ -6216,15 +8484,39 @@
         return;
       }
 
+      // If a native 3D emulator session is already running on the local server, reconnect to it directly!
+      if (apiOk) {
+        const emuRes = await refreshEmuStatus(true);
+        if (emuRes && emuRes.active_session && emuRes.active_session.running) {
+          activeOsId = 'emulators';
+          if (currentViewMode !== 'gpu') {
+            preEmuViewMode = currentViewMode;
+            setViewMode('gpu');
+          }
+          setProgress('');
+          setStatus(emuState.activeSession.paused ? 'paused' : 'running', emuState.activeSession.paused ? 'Tauolla' : 'Käynnissä');
+          updateUiControls();
+          emuStreamClient.connect();
+          startEmuNativeStatusPolling();
+          pollGamepads();
+          terminal.writeSystemLine(`[IsoVM] Yhdistetty käynnissä olevaan ${emuConsoleInfo(emuState.activeSession.console).name} -emulaattoriin.`);
+          return;
+        }
+      }
+
       if (hasEmbedded) {
         await bootVm({ preserveLiveDisk: false });
+        if (startFullscreenRequested) {
+          startFullscreenRequested = false;
+          try { await toggleFullscreen(); } catch (_) {}
+        }
       } else {
         setProgress('');
         setStatus('paused', 'Odottaa kuvia');
         dom.drawer.classList.add('open');
         dom.drawerNote.textContent =
-          'Upotetut kuvat puuttuvat (templaatti avattu sellaisenaan). Valitse .wasm, firmware, Linux-ydin ja initramfs alta tai vaihda yläpalkista Ubuntuun / Windowsiin.';
-        terminal.writeSystemLine('[IsoVM] Templaatti avattu ilman upotettuja kuvia. Valitse kuvat tai vaihda OS yläpalkista.');
+          'Upotetut kuvat puuttuvat (templaatti avattu sellaisenaan). Valitse .wasm, firmware, Linux-ydin ja initramfs alta tai vaihda yläpalkista Ubuntuun, Windowsiin tai Emulators-tilaan.';
+        terminal.writeSystemLine('[IsoVM] Templaatti avattu ilman upotettuja kuvia. Valitse kuvat tai vaihda OS / Emulators yläpalkista.');
       }
     } catch (err) {
       setProgress('');
@@ -6238,6 +8530,8 @@
   window.addEventListener('pagehide', () => {
     vmRunning = false;
     vncClient.disconnect(true);
+    emuStreamClient.disconnect(true);
+    destroyWasmIframe();
     if (wasmExports && vmInitialized) {
       try { wasmExports.isovm_destroy(); } catch (_) {}
     }

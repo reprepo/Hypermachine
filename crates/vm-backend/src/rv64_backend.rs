@@ -3,6 +3,8 @@
 use std::io::Read;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rv64_core::{
     memmap, ClintSnapshot, Cpu, CpuMode, CpuSnapshot, MmioDevice, PlicSnapshot, SystemBus,
@@ -15,9 +17,26 @@ use vm_devices::{
     VirtioMmioState, VirtioNet, VirtioRng,
 };
 use vm_net::UserNet;
-use vm_storage::{BlockDevice, CowDisk, RawDisk, SnapshotData, SnapshotStats, StorageError, ISODISK_MAGIC};
+use vm_storage::{BlockDevice, CowDisk, RawDisk, SnapshotStats, StorageError, ISODISK_MAGIC};
 
 use crate::{BackendError, Rv64Config, VmBackend};
+
+/// Maximum allowed VirtIO-GPU display width or height in pixels.
+pub const MAX_DISPLAY_DIM: u32 = 8192;
+
+fn current_unix_timestamp() -> u64 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        0u64
+    }
+}
 
 /// Deterministic serialized snapshot of all non-DRAM machine state.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -225,10 +244,15 @@ impl Rv64Backend {
                 config.ram_bytes
             )));
         }
-        if config.display_width == 0 || config.display_height == 0 {
-            return Err(BackendError::Config(
-                "display width and height must be non-zero".to_string(),
-            ));
+        if config.display_width == 0
+            || config.display_height == 0
+            || config.display_width > MAX_DISPLAY_DIM
+            || config.display_height > MAX_DISPLAY_DIM
+        {
+            return Err(BackendError::Config(format!(
+                "display dimensions {}x{} out of allowed range (1..={MAX_DISPLAY_DIM})",
+                config.display_width, config.display_height
+            )));
         }
 
         let mut bus = SystemBus::new(dram_len);
@@ -393,7 +417,7 @@ impl Rv64Backend {
         Some((fb.width, fb.height, rgba))
     }
 
-    /// Serializes a live `.isosnap` snapshot into an in-memory byte vector.
+    /// Serializes a live `.isosnap` snapshot into an in-memory byte vector without cloning DRAM.
     pub fn save_snapshot_bytes(
         &mut self,
         timestamp_unix: u64,
@@ -412,21 +436,21 @@ impl Rv64Backend {
             .disk_path
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned());
-        let data = SnapshotData {
-            ram_bytes: self.bus.dram.len() as u64,
-            disk_ref,
-            machine_state,
-            ram: self.bus.dram.clone(),
-        };
-        vm_storage::save_snapshot_to_vec(&data, timestamp_unix)
-            .map_err(|e| BackendError::Snapshot(format!("failed to encode snapshot: {e}")))
+        vm_storage::save_snapshot_to_vec_from_slice_with_meta(
+            &self.bus.dram,
+            &machine_state,
+            disk_ref.as_deref(),
+            timestamp_unix,
+        )
+        .map_err(|e| BackendError::Snapshot(format!("failed to encode snapshot: {e}")))
     }
 
-    /// Restores full live VM state from an in-memory `.isosnap` byte slice.
+    /// Restores full live VM state from an in-memory `.isosnap` byte slice, updating DRAM in-place.
     pub fn load_snapshot_bytes(&mut self, bytes: &[u8]) -> Result<(), BackendError> {
-        let snap = vm_storage::load_snapshot_from_bytes(bytes)
-            .map_err(|e| BackendError::Snapshot(format!("failed to decode snapshot: {e}")))?;
-        self.apply_snapshot_data(snap)
+        let machine_state =
+            vm_storage::load_snapshot_from_bytes_into_ram(bytes, &mut self.bus.dram)
+                .map_err(|e| BackendError::Snapshot(format!("failed to decode snapshot: {e}")))?;
+        self.apply_machine_state_bytes(&machine_state)
     }
 
     /// Exports the attached in-memory CoW disk as a binary `.isodisk` image.
@@ -467,14 +491,13 @@ impl Rv64Backend {
             .reset();
     }
 
-    fn apply_snapshot_data(&mut self, snap: SnapshotData) -> Result<(), BackendError> {
-        let state: MachineStateSnapshot = bincode::deserialize(&snap.machine_state).map_err(|e| {
+    fn apply_machine_state_bytes(&mut self, machine_state: &[u8]) -> Result<(), BackendError> {
+        let state: MachineStateSnapshot = bincode::deserialize(machine_state).map_err(|e| {
             BackendError::Snapshot(format!("failed to deserialize machine state: {e}"))
         })?;
 
-        // Auto-adapt guest DRAM size to match the restored snapshot (ARCHITECTURE.md §4.6).
-        self.bus.dram = snap.ram;
-        self.config.ram_bytes = snap.ram_bytes;
+        // Guest DRAM was already updated in-place (and resized if needed) by `vm_storage`.
+        self.config.ram_bytes = self.bus.dram.len() as u64;
         self.bus
             .set_boot_rom(state.boot_rom)
             .map_err(BackendError::Snapshot)?;
@@ -711,22 +734,21 @@ impl VmBackend for Rv64Backend {
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned());
 
-        let data = SnapshotData {
-            ram_bytes: self.bus.dram.len() as u64,
-            disk_ref,
-            machine_state,
-            ram: self.bus.dram.clone(),
-        };
-
-        vm_storage::save_snapshot(path, &data)
-            .map_err(|e| BackendError::Snapshot(format!("failed to write snapshot: {e}")))?;
+        vm_storage::save_snapshot_from_slice_with_meta(
+            path,
+            &self.bus.dram,
+            &machine_state,
+            disk_ref.as_deref(),
+            current_unix_timestamp(),
+        )
+        .map_err(|e| BackendError::Snapshot(format!("failed to write snapshot: {e}")))?;
         Ok(())
     }
 
     fn load_snapshot(&mut self, path: &Path) -> Result<(), BackendError> {
-        let snap = vm_storage::load_snapshot(path)
+        let machine_state = vm_storage::load_snapshot_into_ram(path, &mut self.bus.dram)
             .map_err(|e| BackendError::Snapshot(format!("failed to read snapshot: {e}")))?;
-        self.apply_snapshot_data(snap)
+        self.apply_machine_state_bytes(&machine_state)
     }
 
     fn set_network_enabled(&mut self, enabled: bool) {
@@ -1387,5 +1409,68 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&snap_path);
+    }
+
+    #[test]
+    fn rv64_snapshot_restore_reuses_dram_buffer_in_place() {
+        let program = build_uart_rng_counter_program();
+        let mut backend =
+            Rv64Backend::from_raw_program(256 * 1024, &program, CpuMode::Interpreter).unwrap();
+        backend.step_batch(1_200).unwrap();
+
+        let snap_path = temp_test_path("inplace_reuse", "isosnap");
+        backend.save_snapshot(&snap_path).unwrap();
+        let (snap_bytes, _) = backend.save_snapshot_bytes(1_700_000_000).unwrap();
+
+        let dram_ptr_before = backend.bus().dram.as_ptr();
+        let dram_cap_before = backend.bus().dram.capacity();
+        backend.step_batch(500).unwrap();
+
+        // Restoring a same-size snapshot from file must reuse the existing DRAM buffer in-place.
+        backend.load_snapshot(&snap_path).unwrap();
+        assert_eq!(backend.bus().dram.as_ptr(), dram_ptr_before);
+        assert_eq!(backend.bus().dram.capacity(), dram_cap_before);
+
+        // Restoring a same-size snapshot from bytes must also reuse the DRAM buffer in-place.
+        backend.step_batch(500).unwrap();
+        backend.load_snapshot_bytes(&snap_bytes).unwrap();
+        assert_eq!(backend.bus().dram.as_ptr(), dram_ptr_before);
+        assert_eq!(backend.bus().dram.capacity(), dram_cap_before);
+
+        let _ = std::fs::remove_file(&snap_path);
+    }
+
+    #[test]
+    fn rv64_backend_rejects_out_of_range_display_dimensions() {
+        for (w, h) in [
+            (0, 480),
+            (640, 0),
+            (MAX_DISPLAY_DIM + 1, 480),
+            (640, MAX_DISPLAY_DIM + 1),
+            (100_000, 100_000),
+        ] {
+            let cfg = Rv64Config {
+                ram_bytes: 128 * 1024,
+                display_width: w,
+                display_height: h,
+                ..Rv64Config::default()
+            };
+            let err = Rv64Backend::new(cfg)
+                .err()
+                .expect("out-of-range display dimensions should fail");
+            assert!(
+                matches!(err, BackendError::Config(_)),
+                "unexpected error for {w}x{h}: {err}"
+            );
+        }
+
+        // Exact upper bound (8192x1) is permitted.
+        let ok_cfg = Rv64Config {
+            ram_bytes: 128 * 1024,
+            display_width: MAX_DISPLAY_DIM,
+            display_height: 1,
+            ..Rv64Config::default()
+        };
+        assert!(Rv64Backend::new(ok_cfg).is_ok());
     }
 }

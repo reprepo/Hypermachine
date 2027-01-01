@@ -34,7 +34,15 @@ const BASE_ALLOWED_ENV_KEYS: &[&str] = &[
     "PATHEXT",
     "COMSPEC",
     "LOCALAPPDATA",
+    "USERPROFILE",
+    "APPDATA",
+    "SYSTEMDRIVE",
+    "PROGRAMDATA",
 ];
+
+fn default_true() -> bool {
+    true
+}
 
 /// Configuration for process-level VM sandboxing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -42,19 +50,43 @@ pub struct SandboxConfig {
     pub guest_ram_bytes: u64,
     pub allow_jit: bool,
     pub two_process_isolation: bool,
+    /// Enforce strict Win32 Job Object UI restrictions (`JOB_OBJECT_UILIMIT_*`).
+    ///
+    /// Defaults to `true` in [`SandboxConfig::for_guest_ram`] / [`Default`] for headless
+    /// and worker processes. GUI host processes that create Win32 windows, DPI/DWM surfaces,
+    /// or IME contexts should set this to `false`.
+    #[serde(default = "default_true")]
+    pub restrict_ui: bool,
+    /// Drop the Windows worker token integrity level to Low IL (`S-1-16-4096`).
+    ///
+    /// Defaults to `false` because Low-IL processes cannot open user-writable Medium-IL
+    /// `.isodisk` / `.isosnap` files for read/write under Windows Mandatory Integrity Control
+    /// (`NO_WRITE_UP`). Even when `false`, the worker still runs under a Restricted Token
+    /// (`DISABLE_MAX_PRIVILEGE`), hardened Job Object limits, sanitized environment, and
+    /// Process Mitigation Policies. Callers that do not require RW host file access may opt
+    /// into `low_integrity = true`.
+    #[serde(default)]
+    pub low_integrity: bool,
 }
 
 impl Default for SandboxConfig {
     fn default() -> Self {
-        Self {
-            guest_ram_bytes: 512 * 1024 * 1024,
-            allow_jit: false,
-            two_process_isolation: false,
-        }
+        Self::for_guest_ram(512 * 1024 * 1024)
     }
 }
 
 impl SandboxConfig {
+    /// Construct a hardened default [`SandboxConfig`] for `guest_ram_bytes`.
+    pub fn for_guest_ram(guest_ram_bytes: u64) -> Self {
+        Self {
+            guest_ram_bytes,
+            allow_jit: false,
+            two_process_isolation: false,
+            restrict_ui: true,
+            low_integrity: false,
+        }
+    }
+
     /// Total memory ceiling enforced by the sandbox (`guest_ram_bytes + SANDBOX_OVERHEAD_BYTES`).
     pub fn memory_limit_bytes(&self) -> u64 {
         self.guest_ram_bytes.saturating_add(SANDBOX_OVERHEAD_BYTES)
@@ -160,7 +192,8 @@ pub struct SandboxJobGuard {
 /// - **Unix:** `PATH`, `LANG`, `LC_ALL`, `TERM`, `TZ`, plus `DISPLAY`, `WAYLAND_DISPLAY`,
 ///   `XDG_RUNTIME_DIR`, `XAUTHORITY` when `allow_gui_env` is `true`.
 /// - **Windows:** `SystemRoot`, `WINDIR`, `TEMP`, `TMP`, `PATH`, `PATHEXT`, `COMSPEC`,
-///   `LOCALAPPDATA` (matched ASCII case-insensitively).
+///   `LOCALAPPDATA`, `USERPROFILE`, `APPDATA`, `SYSTEMDRIVE`, `PROGRAMDATA`
+///   (matched ASCII case-insensitively).
 ///
 /// Sensitive host variables such as `LD_PRELOAD`, `LD_LIBRARY_PATH`, `SSH_AUTH_SOCK`,
 /// `HTTP_PROXY`, `HTTPS_PROXY`, cloud credentials (`AWS_*`), and tokens are never leaked
@@ -434,27 +467,18 @@ mod tests {
     #[test]
     fn memory_limit_adds_overhead_without_overflow() {
         let cfg = SandboxConfig {
-            guest_ram_bytes: 512 * 1024 * 1024,
-            allow_jit: false,
             two_process_isolation: true,
+            ..SandboxConfig::for_guest_ram(512 * 1024 * 1024)
         };
         assert_eq!(cfg.memory_limit_bytes(), 640 * 1024 * 1024);
 
-        let max_cfg = SandboxConfig {
-            guest_ram_bytes: u64::MAX,
-            allow_jit: false,
-            two_process_isolation: false,
-        };
+        let max_cfg = SandboxConfig::for_guest_ram(u64::MAX);
         assert_eq!(max_cfg.memory_limit_bytes(), u64::MAX);
     }
 
     #[test]
     fn zero_ram_config_is_rejected() {
-        let cfg = SandboxConfig {
-            guest_ram_bytes: 0,
-            allow_jit: false,
-            two_process_isolation: false,
-        };
+        let cfg = SandboxConfig::for_guest_ram(0);
         assert!(matches!(
             apply_self_sandbox(&cfg),
             Err(SandboxError::InvalidConfig(_))
@@ -689,9 +713,8 @@ mod tests {
     #[test]
     fn unix_spawn_sandboxed_worker_runs_harmless_command() {
         let cfg = SandboxConfig {
-            guest_ram_bytes: 64 * 1024 * 1024,
-            allow_jit: false,
             two_process_isolation: true,
+            ..SandboxConfig::for_guest_ram(64 * 1024 * 1024)
         };
         let true_path = if Path::new("/bin/true").exists() {
             Path::new("/bin/true")
@@ -796,9 +819,8 @@ mod tests {
     #[test]
     fn unix_spawn_sandboxed_worker_reports_signal_exit_as_128_plus_signal() {
         let cfg = SandboxConfig {
-            guest_ram_bytes: 64 * 1024 * 1024,
-            allow_jit: false,
             two_process_isolation: true,
+            ..SandboxConfig::for_guest_ram(64 * 1024 * 1024)
         };
         let args = vec!["-c".to_string(), "kill -TERM $$".to_string()];
         let mut child = spawn_sandboxed_worker(Path::new("/bin/sh"), &args, &cfg)
@@ -832,5 +854,60 @@ mod tests {
             .expect("expected Ok(None) on Unix");
         assert!(guard.is_none());
         let _ = child.wait();
+    }
+
+    #[test]
+    fn sandbox_config_for_guest_ram_and_serde_defaults() {
+        let cfg = SandboxConfig::for_guest_ram(256 * 1024 * 1024);
+        assert_eq!(cfg.guest_ram_bytes, 256 * 1024 * 1024);
+        assert!(!cfg.allow_jit);
+        assert!(!cfg.two_process_isolation);
+        assert!(cfg.restrict_ui);
+        assert!(!cfg.low_integrity);
+
+        let def = SandboxConfig::default();
+        assert!(def.restrict_ui);
+        assert!(!def.low_integrity);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_rlimit_as_includes_headroom_and_768mib_floor() {
+        let small = SandboxConfig::for_guest_ram(64 * 1024 * 1024);
+        assert_eq!(
+            crate::unix_impl::unix_rlimit_as_bytes(&small),
+            768 * 1024 * 1024
+        );
+
+        let mid = SandboxConfig::for_guest_ram(512 * 1024 * 1024);
+        assert_eq!(
+            crate::unix_impl::unix_rlimit_as_bytes(&mid),
+            (512 + 384) * 1024 * 1024
+        );
+
+        let large = SandboxConfig::for_guest_ram(1024 * 1024 * 1024);
+        assert_eq!(
+            crate::unix_impl::unix_rlimit_as_bytes(&large),
+            (1024 + 384) * 1024 * 1024
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_sanitized_env_allowlist_includes_profile_and_system_keys() {
+        let mock_env: Vec<(String, String)> = vec![
+            ("USERPROFILE".into(), r"C:\Users\alice".into()),
+            ("APPDATA".into(), r"C:\Users\alice\AppData\Roaming".into()),
+            ("SYSTEMDRIVE".into(), "C:".into()),
+            ("PROGRAMDATA".into(), r"C:\ProgramData".into()),
+            ("AWS_SECRET_ACCESS_KEY".into(), "secret".into()),
+        ];
+        let allowed = sanitized_env_allowlist_from(mock_env, false, &[]);
+        let keys: Vec<&str> = allowed.iter().map(|(k, _)| k.as_str()).collect();
+        assert!(keys.contains(&"USERPROFILE"));
+        assert!(keys.contains(&"APPDATA"));
+        assert!(keys.contains(&"SYSTEMDRIVE"));
+        assert!(keys.contains(&"PROGRAMDATA"));
+        assert!(!keys.contains(&"AWS_SECRET_ACCESS_KEY"));
     }
 }

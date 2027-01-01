@@ -670,3 +670,152 @@ fn test_privilege_transitions_m_s_u_delegation_and_csr_guards() {
     assert_eq!(bus2.clint.snapshot(), clint_snap);
     assert_eq!(bus2.plic.snapshot(), plic_snap);
 }
+
+#[test]
+fn test_sfence_vma_does_not_invalidate_jit_module() {
+    let mut bus = SystemBus::new(64 * 1024);
+    let base = memmap::DRAM_BASE;
+
+    // Hot loop at +0x000:
+    //   x1 = x1 + 1
+    //   if x1 < 40 -> branch back to +0x000
+    //   sfence.vma x0, x0
+    //   fence.i
+    let code = [
+        i_type(0x13, 1, 0, 1, 1),  // ADDI x1, x1, 1
+        b_type(4, 1, 2, -4),       // BLT x1, x2, -4
+        0x1200_0073,               // SFENCE.VMA x0, x0
+        0x0000_100F,               // FENCE.I
+    ];
+    write_program(&mut bus, 0, &code);
+
+    let mut cpu = Cpu::with_mode(base, CpuMode::Jit);
+    cpu.x[2] = 40;
+
+    // Run until the loop finishes (40 iterations * 2 insns = 80 insns), landing on SFENCE.VMA.
+    cpu.run_batch(&mut bus, 80);
+    assert_eq!(cpu.x[1], 40);
+    assert_eq!(cpu.pc, base + 8);
+
+    let jit_available = cpu.jit.as_ref().unwrap().is_available();
+    let compiled_before = cpu.jit.as_ref().unwrap().compiled_blocks();
+    if jit_available {
+        assert!(
+            compiled_before > 0,
+            "expected hot loop to compile at least one JIT block"
+        );
+    }
+
+    // Execute SFENCE.VMA: must flush TLB only, NOT invalidate Cranelift JITModule.
+    cpu.step(&mut bus);
+    assert_eq!(cpu.pc, base + 12);
+    assert_eq!(
+        cpu.jit.as_ref().unwrap().compiled_blocks(),
+        compiled_before,
+        "SFENCE.VMA must not invalidate JIT compiled blocks"
+    );
+
+    // Execute FENCE.I: MUST still invalidate JIT compiled blocks.
+    cpu.step(&mut bus);
+    assert_eq!(cpu.pc, base + 16);
+    assert_eq!(
+        cpu.jit.as_ref().unwrap().compiled_blocks(),
+        0,
+        "FENCE.I must invalidate JIT compiled blocks"
+    );
+}
+
+#[test]
+fn test_misaligned_mmio_access_fault_reports_virtual_tval() {
+    let mut bus = SystemBus::new(64 * 1024);
+    let base = memmap::DRAM_BASE;
+
+    // Build an Sv39 3-level page table inside DRAM:
+    //   Root (L2) at base + 0x1000
+    //   L1        at base + 0x2000
+    //   L0        at base + 0x3000
+    // Map:
+    //   VA 0x0000_0000_4000_0000 -> PA 0x0000_0000_2000_0000 (unmapped bus hole, R|W|V|A|D)
+    //   VA 0x0000_0000_4000_1000 -> PA 0x0000_0000_2000_1000 (unmapped bus hole, R|W|V|A|D)
+    //   VA 0x0000_0000_4000_2000 -> PA base (code page, R|W|X|V|A|D)
+    let root_pa = base + 0x1000;
+    let l1_pa = base + 0x2000;
+    let l0_pa = base + 0x3000;
+
+    let make_ptr_pte = |next_pa: u64| -> u64 { ((next_pa >> 12) << 10) | 0x01 };
+    let make_leaf_pte = |pa: u64, x: bool| -> u64 {
+        let mut flags = 0x01 | 0x02 | 0x04 | 0x40 | 0x80; // V|R|W|A|D
+        if x {
+            flags |= 0x08; // X
+        }
+        ((pa >> 12) << 10) | flags
+    };
+
+    // VA 0x4000_0000 has VPN[2] = 1, VPN[1] = 0, VPN[0] = 0/1/2.
+    bus.write64(root_pa + 1 * 8, make_ptr_pte(l1_pa)).unwrap();
+    bus.write64(l1_pa + 0 * 8, make_ptr_pte(l0_pa)).unwrap();
+    bus.write64(l0_pa + 0 * 8, make_leaf_pte(0x2000_0000, false))
+        .unwrap();
+    bus.write64(l0_pa + 1 * 8, make_leaf_pte(0x2000_1000, false))
+        .unwrap();
+    bus.write64(l0_pa + 2 * 8, make_leaf_pte(base, true))
+        .unwrap();
+
+    // Code at PA `base` (mapped at VA 0x4000_2000):
+    //   0x00: LW x10, 0(x5)    (misaligned same-page load from unmapped PA)
+    //   0x04: SW x6, 0(x5)     (misaligned same-page store to unmapped PA)
+    //   0x08: SW x6, 0(x7)     (misaligned cross-page store to unmapped PA)
+    let code = [
+        i_type(0x03, 10, 2, 5, 0), // LW x10, 0(x5)
+        s_type(0x23, 2, 5, 6, 0),  // SW x6, 0(x5)
+        s_type(0x23, 2, 7, 6, 0),  // SW x6, 0(x7)
+    ];
+    write_program(&mut bus, 0, &code);
+
+    let satp = (SATP_MODE_SV39 << 60) | (root_pa >> 12);
+    let m_trap = base + 0x400;
+
+    // 1. Misaligned same-page load access fault -> mtval must be virtual address 0x4000_0001.
+    let mut cpu = Cpu::new(0x4000_2000);
+    cpu.priv_mode = Privilege::Supervisor;
+    cpu.csr.satp = satp;
+    cpu.csr.mtvec = m_trap;
+    cpu.x[5] = 0x4000_0001;
+    cpu.step(&mut bus);
+    assert_eq!(cpu.pc, m_trap);
+    assert_eq!(cpu.csr.mcause, 5, "expected LoadAccessFault (cause 5)");
+    assert_eq!(
+        cpu.csr.mtval, 0x4000_0001,
+        "misaligned load access fault must report virtual address in mtval, not physical"
+    );
+
+    // 2. Misaligned same-page store access fault -> mtval must be virtual address 0x4000_0001.
+    let mut cpu = Cpu::new(0x4000_2004);
+    cpu.priv_mode = Privilege::Supervisor;
+    cpu.csr.satp = satp;
+    cpu.csr.mtvec = m_trap;
+    cpu.x[5] = 0x4000_0001;
+    cpu.x[6] = 0x1234_5678;
+    cpu.step(&mut bus);
+    assert_eq!(cpu.pc, m_trap);
+    assert_eq!(cpu.csr.mcause, 7, "expected StoreAmoAccessFault (cause 7)");
+    assert_eq!(
+        cpu.csr.mtval, 0x4000_0001,
+        "misaligned store access fault must report virtual address in mtval, not physical"
+    );
+
+    // 3. Misaligned cross-page store access fault -> mtval must be virtual address 0x4000_0FFF.
+    let mut cpu = Cpu::new(0x4000_2008);
+    cpu.priv_mode = Privilege::Supervisor;
+    cpu.csr.satp = satp;
+    cpu.csr.mtvec = m_trap;
+    cpu.x[6] = 0xDEAD_BEEF;
+    cpu.x[7] = 0x4000_0FFF;
+    cpu.step(&mut bus);
+    assert_eq!(cpu.pc, m_trap);
+    assert_eq!(cpu.csr.mcause, 7, "expected StoreAmoAccessFault (cause 7)");
+    assert_eq!(
+        cpu.csr.mtval, 0x4000_0FFF,
+        "cross-page misaligned store access fault must report virtual address in mtval"
+    );
+}

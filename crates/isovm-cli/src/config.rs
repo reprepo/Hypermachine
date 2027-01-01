@@ -1,10 +1,15 @@
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use thiserror::Error;
+use vm_backend::{DiskBus, FirmwareMode, GuestOs, NicModel, QemuAccel, MAX_DISPLAY_DIM};
 use vm_sandbox::SandboxConfig;
+use vm_ui::ScaleMode;
 
 pub const MIN_RAM_MB: u64 = 64;
 pub const MAX_RAM_MB: u64 = 32768;
+pub const MIN_CPUS: u32 = 1;
+pub const MAX_CPUS: u32 = 64;
+pub const MIN_DISPLAY_DIM: u32 = 1;
 /// Fallback guest RAM (in MiB) when host physical memory cannot be detected.
 pub const DEFAULT_RAM_MB: u64 = 512;
 
@@ -144,6 +149,14 @@ pub enum ConfigError {
     InvalidRam(String, String),
     #[error("RAM size {0} MiB is outside allowed range ({MIN_RAM_MB}..={MAX_RAM_MB} MiB)")]
     RamOutOfRange(u64),
+    #[error("CPU count {0} is outside allowed range ({MIN_CPUS}..={MAX_CPUS})")]
+    CpusOutOfRange(u32),
+    #[error(
+        "Display dimensions {0}x{1} are outside allowed range ({MIN_DISPLAY_DIM}..={MAX_DISPLAY_DIM})"
+    )]
+    DisplayDimOutOfRange(u32, u32),
+    #[error("Invalid configuration field '{0}': {1}")]
+    InvalidField(&'static str, String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -408,6 +421,99 @@ impl VmConfigFile {
         if self.vm.ram_mb < MIN_RAM_MB || self.vm.ram_mb > MAX_RAM_MB {
             return Err(ConfigError::RamOutOfRange(self.vm.ram_mb));
         }
+        if self.vm.cpus < MIN_CPUS || self.vm.cpus > MAX_CPUS {
+            return Err(ConfigError::CpusOutOfRange(self.vm.cpus));
+        }
+        if self.display.width < MIN_DISPLAY_DIM
+            || self.display.width > MAX_DISPLAY_DIM
+            || self.display.height < MIN_DISPLAY_DIM
+            || self.display.height > MAX_DISPLAY_DIM
+        {
+            return Err(ConfigError::DisplayDimOutOfRange(
+                self.display.width,
+                self.display.height,
+            ));
+        }
+        match self.vm.cpu_mode.trim().to_ascii_lowercase().as_str() {
+            "interpreter" | "interp" | "blockcache" | "block-cache" | "block_cache" | "jit" => {}
+            other => {
+                return Err(ConfigError::InvalidField(
+                    "vm.cpu_mode",
+                    format!(
+                        "invalid cpu_mode '{other}' (expected 'interpreter', 'blockcache', or 'jit')"
+                    ),
+                ));
+            }
+        }
+        match self.vm.backend.trim().to_ascii_lowercase().as_str() {
+            "rv64" | "qemu-tcg" | "qemu" => {}
+            other => {
+                return Err(ConfigError::InvalidField(
+                    "vm.backend",
+                    format!("unsupported backend '{other}' (expected 'rv64' or 'qemu-tcg')"),
+                ));
+            }
+        }
+        if GuestOs::parse(&self.vm.os).is_none() {
+            return Err(ConfigError::InvalidField(
+                "vm.os",
+                format!(
+                    "invalid vm.os '{}' (expected 'linux' or 'windows')",
+                    self.vm.os
+                ),
+            ));
+        }
+        if QemuAccel::parse(&self.vm.accel).is_none() {
+            return Err(ConfigError::InvalidField(
+                "vm.accel",
+                format!(
+                    "invalid accel '{}' (expected 'auto', 'kvm', 'whpx', 'hvf', or 'tcg')",
+                    self.vm.accel
+                ),
+            ));
+        }
+        if FirmwareMode::parse(&self.vm.firmware_mode).is_none() {
+            return Err(ConfigError::InvalidField(
+                "vm.firmware_mode",
+                format!(
+                    "invalid firmware_mode '{}' (expected 'auto', 'uefi', or 'bios')",
+                    self.vm.firmware_mode
+                ),
+            ));
+        }
+        if let Some(bus) = &self.vm.disk_bus {
+            if DiskBus::parse(bus).is_none() {
+                return Err(ConfigError::InvalidField(
+                    "vm.disk_bus",
+                    format!("invalid disk_bus '{bus}' (expected 'sata', 'virtio', or 'ide')"),
+                ));
+            }
+        }
+        if let Some(nic) = &self.vm.nic_model {
+            if NicModel::parse(nic).is_none() {
+                return Err(ConfigError::InvalidField(
+                    "vm.nic_model",
+                    format!("invalid nic_model '{nic}' (expected 'e1000e' or 'virtio')"),
+                ));
+            }
+        }
+        if ScaleMode::parse(&self.display.scale_mode).is_none() {
+            return Err(ConfigError::InvalidField(
+                "display.scale_mode",
+                format!(
+                    "invalid scale_mode '{}' (expected 'fit', 'fill', or 'native')",
+                    self.display.scale_mode
+                ),
+            ));
+        }
+        if let Some(vnc) = &self.display.vnc {
+            if vnc.trim().is_empty() {
+                return Err(ConfigError::InvalidField(
+                    "display.vnc",
+                    "VNC listen address must not be empty".to_string(),
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -422,6 +528,8 @@ impl VmConfigFile {
             guest_ram_bytes: self.ram_bytes(),
             allow_jit: self.vm.cpu_mode.eq_ignore_ascii_case("jit"),
             two_process_isolation: self.sandbox.enabled && self.sandbox.two_process,
+            restrict_ui: self.display.headless,
+            low_integrity: false,
         }
     }
 }
@@ -552,6 +660,95 @@ height = 600
         let sb = cfg.sandbox_config();
         assert_eq!(sb.memory_limit_bytes(), (1024 + 128) * 1024 * 1024);
         assert!(!sb.allow_jit);
+        assert!(sb.restrict_ui);
+        assert!(!sb.low_integrity);
+
+        let mut gui_cfg = cfg.clone();
+        gui_cfg.display.headless = false;
+        let gui_sb = gui_cfg.sandbox_config();
+        assert!(!gui_sb.restrict_ui);
+        assert!(!gui_sb.low_integrity);
+    }
+
+    #[test]
+    fn test_validate_rejects_invalid_fields() {
+        let mut cfg = VmConfigFile::default();
+        cfg.vm.cpus = 0;
+        assert!(matches!(cfg.validate(), Err(ConfigError::CpusOutOfRange(0))));
+
+        let mut cfg = VmConfigFile::default();
+        cfg.vm.cpus = 65;
+        assert!(matches!(cfg.validate(), Err(ConfigError::CpusOutOfRange(65))));
+
+        let mut cfg = VmConfigFile::default();
+        cfg.display.width = 0;
+        assert!(matches!(
+            cfg.validate(),
+            Err(ConfigError::DisplayDimOutOfRange(0, _))
+        ));
+
+        let mut cfg = VmConfigFile::default();
+        cfg.display.height = MAX_DISPLAY_DIM + 1;
+        assert!(matches!(
+            cfg.validate(),
+            Err(ConfigError::DisplayDimOutOfRange(_, 8193))
+        ));
+
+        let mut cfg = VmConfigFile::default();
+        cfg.vm.cpu_mode = "bogus".to_string();
+        assert!(matches!(
+            cfg.validate(),
+            Err(ConfigError::InvalidField("vm.cpu_mode", _))
+        ));
+
+        let mut cfg = VmConfigFile::default();
+        cfg.vm.backend = "virtualbox".to_string();
+        assert!(matches!(
+            cfg.validate(),
+            Err(ConfigError::InvalidField("vm.backend", _))
+        ));
+
+        let mut cfg = VmConfigFile::default();
+        cfg.display.scale_mode = "invalid-scale".to_string();
+        assert!(matches!(
+            cfg.validate(),
+            Err(ConfigError::InvalidField("display.scale_mode", _))
+        ));
+
+        let mut cfg = VmConfigFile::default();
+        cfg.vm.os = "plan9".to_string();
+        assert!(matches!(
+            cfg.validate(),
+            Err(ConfigError::InvalidField("vm.os", _))
+        ));
+
+        let mut cfg = VmConfigFile::default();
+        cfg.vm.accel = "nitro".to_string();
+        assert!(matches!(
+            cfg.validate(),
+            Err(ConfigError::InvalidField("vm.accel", _))
+        ));
+
+        let mut cfg = VmConfigFile::default();
+        cfg.vm.firmware_mode = "coreboot".to_string();
+        assert!(matches!(
+            cfg.validate(),
+            Err(ConfigError::InvalidField("vm.firmware_mode", _))
+        ));
+
+        let mut cfg = VmConfigFile::default();
+        cfg.vm.disk_bus = Some("scsi".to_string());
+        assert!(matches!(
+            cfg.validate(),
+            Err(ConfigError::InvalidField("vm.disk_bus", _))
+        ));
+
+        let mut cfg = VmConfigFile::default();
+        cfg.vm.nic_model = Some("rtl8139".to_string());
+        assert!(matches!(
+            cfg.validate(),
+            Err(ConfigError::InvalidField("vm.nic_model", _))
+        ));
     }
 
     #[test]

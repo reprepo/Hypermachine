@@ -14,13 +14,14 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton as WinitMouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
+use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::keymap::winit_keycode_to_linux;
 use crate::screenshot::save_png_0rgb;
 use crate::{
-    ControlAction, Framebuffer, InputEvent, MouseButton, ScaleMode, UiError, UiHostHandle,
-    UiStatus, WindowConfig,
+    ControlAction, EmulatorAction, EmulatorMenuData, Framebuffer, InputEvent, MouseButton,
+    ScaleMode, UiError, UiHostHandle, UiStatus, WindowConfig,
 };
 
 /// Height of the top control toolbar in pixels.
@@ -52,6 +53,16 @@ const COLOR_WAIT_CARD_BG: u32 = 0x001B_202B;
 const COLOR_WAIT_CARD_BORDER: u32 = 0x0034_3D4F;
 const COLOR_HUD_BG: u32 = 0x0010_1622;
 const COLOR_HUD_BORDER: u32 = 0x0038_4E6C;
+const COLOR_EMU_PANEL_BG: u32 = 0x0016_1B24;
+const COLOR_EMU_PANEL_BORDER: u32 = 0x003B_4559;
+const COLOR_EMU_ROW_BG: u32 = 0x001E_2430;
+const COLOR_EMU_ROW_HOVER: u32 = 0x0028_3040;
+const COLOR_EMU_ROW_SEL: u32 = 0x0022_4060;
+const COLOR_EMU_BADGE_READY: u32 = 0x0043_A067;
+const COLOR_EMU_BADGE_MISSING: u32 = 0x00D0_8770;
+const COLOR_EMU_STOP_BG: u32 = 0x005A_262E;
+const COLOR_EMU_STOP_HOVER: u32 = 0x0075_323D;
+const COLOR_EMU_STOP_BORDER: u32 = 0x00BF_616A;
 
 const FONT_GLYPH_W: u32 = 5;
 const FONT_GLYPH_H: u32 = 7;
@@ -66,6 +77,7 @@ pub enum ToolbarAction {
     Screenshot,
     ToggleHud,
     ToggleFullscreen,
+    ToggleEmulatorsMenu,
 }
 
 /// Rectangle and action for a clickable toolbar button.
@@ -105,6 +117,8 @@ pub struct CanvasRenderOptions {
     pub scale_mode: ScaleMode,
     pub input_captured: bool,
     pub show_hud: bool,
+    pub show_emulators_menu: bool,
+    pub emulator_active: bool,
     pub fps: f64,
     pub toast_message: Option<String>,
 }
@@ -117,6 +131,8 @@ impl Default for CanvasRenderOptions {
             scale_mode: ScaleMode::Fit,
             input_captured: false,
             show_hud: false,
+            show_emulators_menu: false,
+            emulator_active: false,
             fps: 0.0,
             toast_message: None,
         }
@@ -130,8 +146,8 @@ pub fn compute_toolbar_layout_ex(
     input_captured: bool,
     show_hud: bool,
     is_fullscreen: bool,
-) -> [(ToolbarButtonRect, &'static str); 9] {
-    let labels_and_actions: [(&'static str, ToolbarAction); 9] = [
+) -> [(ToolbarButtonRect, &'static str); 10] {
+    let labels_and_actions: [(&'static str, ToolbarAction); 10] = [
         ("F5 Snap", ToolbarAction::Vm(ControlAction::SaveSnapshot)),
         ("F6 Load", ToolbarAction::Vm(ControlAction::LoadSnapshot)),
         (
@@ -161,6 +177,7 @@ pub fn compute_toolbar_layout_ex(
             },
             ToolbarAction::ToggleFullscreen,
         ),
+        ("Emulators", ToolbarAction::ToggleEmulatorsMenu),
     ];
 
     let mut x: u32 = 6;
@@ -180,7 +197,7 @@ pub fn compute_toolbar_layout_ex(
             },
             "",
         );
-        9
+        10
     ];
 
     for (idx, &(label, action)) in labels_and_actions.iter().enumerate() {
@@ -203,7 +220,7 @@ pub fn compute_toolbar_layout_ex(
 }
 
 /// Computes the toolbar button rectangles using default windowed display options.
-pub fn compute_toolbar_layout(net_enabled: bool) -> [(ToolbarButtonRect, &'static str); 9] {
+pub fn compute_toolbar_layout(net_enabled: bool) -> [(ToolbarButtonRect, &'static str); 10] {
     compute_toolbar_layout_ex(net_enabled, ScaleMode::Fit, false, false, false)
 }
 
@@ -473,7 +490,9 @@ pub fn render_toolbar_ex(
         let is_net_on =
             rect.action == ToolbarAction::Vm(ControlAction::ToggleNetwork) && status.net_enabled;
         let is_active = (rect.action == ToolbarAction::ToggleFullscreen && opts.is_fullscreen)
-            || (rect.action == ToolbarAction::ToggleHud && opts.show_hud);
+            || (rect.action == ToolbarAction::ToggleHud && opts.show_hud)
+            || (rect.action == ToolbarAction::ToggleEmulatorsMenu
+                && (opts.show_emulators_menu || opts.emulator_active));
         let is_warn = rect.action == ToolbarAction::ToggleCapture && opts.input_captured;
 
         let (bg, border) = if is_net_on {
@@ -1050,6 +1069,659 @@ const FONT_5X7: [[u8; 7]; 95] = [
     [0x00, 0x08, 0x15, 0x02, 0x00, 0x00, 0x00], // 0x7E '~'
 ];
 
+/// Hit target inside the in-window Emulators menu overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmulatorsMenuHit {
+    ConsoleRow(usize),
+    RomRow(usize),
+    InstallAll,
+    InstallSelected,
+    RefreshRoms,
+    ToggleMute,
+    StopEmulator,
+    CloseMenu,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Rect {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+}
+
+impl Rect {
+    fn contains(&self, px: u32, py: u32) -> bool {
+        px >= self.x
+            && px < self.x.saturating_add(self.w)
+            && py >= self.y
+            && py < self.y.saturating_add(self.h)
+    }
+}
+
+/// Interactive state for the in-window Emulators menu overlay.
+#[derive(Debug, Clone, Default)]
+pub struct EmulatorsMenuUiState {
+    pub selected_console: usize,
+    pub selected_rom: usize,
+    pub rom_scroll: usize,
+    pub focus_roms: bool,
+    pub hovered: Option<EmulatorsMenuHit>,
+}
+
+struct EmulatorsMenuLayout {
+    panel: Rect,
+    left_col: Rect,
+    right_col: Rect,
+    console_rows: Vec<(Rect, usize)>,
+    action_buttons: Vec<(Rect, &'static str, EmulatorsMenuHit)>,
+    rom_rows: Vec<(Rect, usize)>,
+    visible_rom_capacity: usize,
+}
+
+fn compute_emulators_menu_layout(
+    width: u32,
+    height: u32,
+    top_inset: u32,
+    menu: &EmulatorMenuData,
+    ui: &EmulatorsMenuUiState,
+) -> Option<EmulatorsMenuLayout> {
+    let view_h = height.saturating_sub(top_inset);
+    if width < 320 || view_h < 200 {
+        return None;
+    }
+
+    let margin = 14u32.min(width / 20).min(view_h / 20);
+    let panel = Rect {
+        x: margin,
+        y: top_inset + margin,
+        w: width.saturating_sub(margin * 2),
+        h: view_h.saturating_sub(margin * 2),
+    };
+
+    let header_h = 34u32;
+    let footer_h = 22u32;
+    let content_y = panel.y + header_h;
+    let content_h = panel.h.saturating_sub(header_h + footer_h);
+    let left_w = (panel.w / 3).clamp(170, 236);
+    let gap = 10u32;
+
+    let left_col = Rect {
+        x: panel.x + 10,
+        y: content_y,
+        w: left_w,
+        h: content_h,
+    };
+    let right_x = left_col.x + left_col.w + gap;
+    let right_col = Rect {
+        x: right_x,
+        y: content_y,
+        w: (panel.x + panel.w).saturating_sub(right_x + 10),
+        h: content_h,
+    };
+
+    // Left column: 9 consoles.
+    let mut console_rows = Vec::new();
+    let row_h = 24u32;
+    let row_gap = 3u32;
+    for idx in 0..menu.consoles.len() {
+        let ry = left_col.y + 4 + (idx as u32) * (row_h + row_gap);
+        if ry + row_h > left_col.y + left_col.h {
+            break;
+        }
+        console_rows.push((
+            Rect {
+                x: left_col.x + 4,
+                y: ry,
+                w: left_col.w.saturating_sub(8),
+                h: row_h,
+            },
+            idx,
+        ));
+    }
+
+    // Right column: action buttons row(s) starting below details block (56px).
+    let buttons_spec: [(&'static str, EmulatorsMenuHit); 6] = [
+        ("Install All Portable", EmulatorsMenuHit::InstallAll),
+        ("Install Selected", EmulatorsMenuHit::InstallSelected),
+        ("Refresh ROMs", EmulatorsMenuHit::RefreshRoms),
+        (
+            if menu.muted { "Unmute" } else { "Mute" },
+            EmulatorsMenuHit::ToggleMute,
+        ),
+        ("Stop / Back to VM", EmulatorsMenuHit::StopEmulator),
+        ("Close", EmulatorsMenuHit::CloseMenu),
+    ];
+
+    let mut action_buttons = Vec::with_capacity(buttons_spec.len());
+    let mut bx = right_col.x + 8;
+    let mut by = right_col.y + 52;
+    let btn_h = 20u32;
+    let btn_gap = 6u32;
+    let right_limit = right_col.x + right_col.w.saturating_sub(8);
+
+    for (label, hit) in buttons_spec {
+        let bw = measure_text_width(label, 1) + 12;
+        if bx + bw > right_limit && bx > right_col.x + 8 {
+            bx = right_col.x + 8;
+            by += btn_h + 5;
+        }
+        action_buttons.push((
+            Rect {
+                x: bx,
+                y: by,
+                w: bw.min(right_col.w.saturating_sub(16)),
+                h: btn_h,
+            },
+            label,
+            hit,
+        ));
+        bx = bx.saturating_add(bw + btn_gap);
+    }
+
+    // Scrollable ROM list below the buttons.
+    let rom_list_top = by + btn_h + 22;
+    let rom_list_bottom = right_col.y + right_col.h.saturating_sub(6);
+    let rom_row_h = 20u32;
+    let rom_row_gap = 2u32;
+    let visible_rom_capacity = if rom_list_bottom > rom_list_top {
+        ((rom_list_bottom - rom_list_top) / (rom_row_h + rom_row_gap)) as usize
+    } else {
+        0
+    };
+
+    let mut rom_rows = Vec::new();
+    if let Some(console) = menu.consoles.get(ui.selected_console) {
+        let start = ui.rom_scroll.min(console.roms.len());
+        for (slot, rom_idx) in (start..console.roms.len()).take(visible_rom_capacity).enumerate() {
+            let ry = rom_list_top + (slot as u32) * (rom_row_h + rom_row_gap);
+            rom_rows.push((
+                Rect {
+                    x: right_col.x + 8,
+                    y: ry,
+                    w: right_col.w.saturating_sub(16),
+                    h: rom_row_h,
+                },
+                rom_idx,
+            ));
+        }
+    }
+
+    Some(EmulatorsMenuLayout {
+        panel,
+        left_col,
+        right_col,
+        console_rows,
+        action_buttons,
+        rom_rows,
+        visible_rom_capacity,
+    })
+}
+
+/// Hit-tests pixel `(px, py)` against the in-window Emulators menu overlay.
+pub fn hit_test_emulators_menu(
+    px: u32,
+    py: u32,
+    width: u32,
+    height: u32,
+    top_inset: u32,
+    menu: &EmulatorMenuData,
+    ui: &EmulatorsMenuUiState,
+) -> Option<EmulatorsMenuHit> {
+    let layout = compute_emulators_menu_layout(width, height, top_inset, menu, ui)?;
+    for (rect, idx) in &layout.console_rows {
+        if rect.contains(px, py) {
+            return Some(EmulatorsMenuHit::ConsoleRow(*idx));
+        }
+    }
+    for (rect, _, hit) in &layout.action_buttons {
+        if rect.contains(px, py) {
+            return Some(*hit);
+        }
+    }
+    for (rect, rom_idx) in &layout.rom_rows {
+        if rect.contains(px, py) {
+            return Some(EmulatorsMenuHit::RomRow(*rom_idx));
+        }
+    }
+    None
+}
+
+fn format_size_short(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 * 1024 {
+        format!("{:.1} GB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+    } else if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{} KB", bytes / 1024)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Renders the dark-themed in-window Emulators menu overlay directly into the `softbuffer` canvas.
+pub fn render_emulators_menu(
+    canvas: &mut [u32],
+    width: u32,
+    height: u32,
+    top_inset: u32,
+    menu: &EmulatorMenuData,
+    ui: &EmulatorsMenuUiState,
+) {
+    let expected = (width as usize).saturating_mul(height as usize);
+    if width == 0 || height == 0 || canvas.len() < expected {
+        return;
+    }
+    let view_h = height.saturating_sub(top_inset);
+    fill_rect(canvas, width, height, 0, top_inset, width, view_h, COLOR_WAIT_BG);
+
+    let Some(layout) = compute_emulators_menu_layout(width, height, top_inset, menu, ui) else {
+        return;
+    };
+
+    // Main outer card.
+    fill_rect(
+        canvas,
+        width,
+        height,
+        layout.panel.x,
+        layout.panel.y,
+        layout.panel.w,
+        layout.panel.h,
+        COLOR_EMU_PANEL_BG,
+    );
+    stroke_rect(
+        canvas,
+        width,
+        height,
+        layout.panel.x,
+        layout.panel.y,
+        layout.panel.w,
+        layout.panel.h,
+        COLOR_EMU_PANEL_BORDER,
+    );
+
+    // Header bar.
+    let title = "Hypermachine Portable Emulators (Zero-Extra-Window)";
+    draw_text(
+        canvas,
+        width,
+        height,
+        layout.panel.x + 12,
+        layout.panel.y + 11,
+        title,
+        COLOR_TEXT_ACCENT,
+        1,
+    );
+    let banner = if menu.installing {
+        "Installing portable emulators...".to_string()
+    } else if let Some(active) = &menu.active_console {
+        let rom_name = menu.active_rom.as_deref().unwrap_or("");
+        format!("ACTIVE: {active} {rom_name}")
+    } else if !menu.status_banner.is_empty() {
+        menu.status_banner.clone()
+    } else {
+        format!("{} Consoles", menu.consoles.len())
+    };
+    let title_right = layout.panel.x + 12 + measure_text_width(title, 1) + 16;
+    let panel_right = layout.panel.x + layout.panel.w.saturating_sub(12);
+    if panel_right > title_right + 40 {
+        let max_chars = ((panel_right - title_right) / FONT_CHAR_STEP) as usize;
+        let b_disp = truncate_text(&banner, max_chars);
+        let bw = measure_text_width(&b_disp, 1);
+        draw_text(
+            canvas,
+            width,
+            height,
+            panel_right.saturating_sub(bw),
+            layout.panel.y + 11,
+            &b_disp,
+            if menu.active_console.is_some() {
+                COLOR_EMU_BADGE_READY
+            } else {
+                COLOR_TEXT_MUTED
+            },
+            1,
+        );
+    }
+
+    // Divider line under header.
+    fill_rect(
+        canvas,
+        width,
+        height,
+        layout.panel.x + 1,
+        layout.panel.y + 28,
+        layout.panel.w.saturating_sub(2),
+        1,
+        COLOR_EMU_PANEL_BORDER,
+    );
+
+    // Left column container.
+    fill_rect(
+        canvas,
+        width,
+        height,
+        layout.left_col.x,
+        layout.left_col.y,
+        layout.left_col.w,
+        layout.left_col.h,
+        COLOR_WAIT_CARD_BG,
+    );
+    stroke_rect(
+        canvas,
+        width,
+        height,
+        layout.left_col.x,
+        layout.left_col.y,
+        layout.left_col.w,
+        layout.left_col.h,
+        if !ui.focus_roms {
+            COLOR_BTN_ACTIVE_BORDER
+        } else {
+            COLOR_EMU_PANEL_BORDER
+        },
+    );
+
+    for (rect, idx) in &layout.console_rows {
+        let Some(console) = menu.consoles.get(*idx) else {
+            continue;
+        };
+        let is_sel = *idx == ui.selected_console;
+        let is_hov = ui.hovered == Some(EmulatorsMenuHit::ConsoleRow(*idx));
+        let bg = if is_sel {
+            COLOR_EMU_ROW_SEL
+        } else if is_hov {
+            COLOR_EMU_ROW_HOVER
+        } else {
+            COLOR_EMU_ROW_BG
+        };
+        fill_rect(canvas, width, height, rect.x, rect.y, rect.w, rect.h, bg);
+        if is_sel {
+            stroke_rect(
+                canvas,
+                width,
+                height,
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                COLOR_BTN_ACTIVE_BORDER,
+            );
+        }
+
+        let badge = if console.installed { "[READY]" } else { "[MISSING]" };
+        let badge_color = if console.installed {
+            COLOR_EMU_BADGE_READY
+        } else {
+            COLOR_EMU_BADGE_MISSING
+        };
+        let badge_w = measure_text_width(badge, 1);
+        let ty = rect.y + rect.h.saturating_sub(FONT_GLYPH_H) / 2;
+
+        let name_max = ((rect.w.saturating_sub(badge_w + 18)) / FONT_CHAR_STEP) as usize;
+        let name_disp = truncate_text(&console.name, name_max);
+        draw_text(
+            canvas,
+            width,
+            height,
+            rect.x + 8,
+            ty,
+            &name_disp,
+            COLOR_TEXT_PRIMARY,
+            1,
+        );
+        draw_text(
+            canvas,
+            width,
+            height,
+            rect.x + rect.w.saturating_sub(badge_w + 6),
+            ty,
+            badge,
+            badge_color,
+            1,
+        );
+    }
+
+    // Right column container.
+    fill_rect(
+        canvas,
+        width,
+        height,
+        layout.right_col.x,
+        layout.right_col.y,
+        layout.right_col.w,
+        layout.right_col.h,
+        COLOR_WAIT_CARD_BG,
+    );
+    stroke_rect(
+        canvas,
+        width,
+        height,
+        layout.right_col.x,
+        layout.right_col.y,
+        layout.right_col.w,
+        layout.right_col.h,
+        if ui.focus_roms {
+            COLOR_BTN_ACTIVE_BORDER
+        } else {
+            COLOR_EMU_PANEL_BORDER
+        },
+    );
+
+    let max_right_chars = (layout.right_col.w.saturating_sub(20) / FONT_CHAR_STEP) as usize;
+    if let Some(console) = menu.consoles.get(ui.selected_console) {
+        let status_str = if console.installed { "INSTALLED" } else { "NOT INSTALLED" };
+        let hdr = format!("{}  -  {} [{}]", console.name, console.engine_label, status_str);
+        draw_text(
+            canvas,
+            width,
+            height,
+            layout.right_col.x + 10,
+            layout.right_col.y + 10,
+            &truncate_text(&hdr, max_right_chars),
+            COLOR_TEXT_PRIMARY,
+            1,
+        );
+
+        let engine_line = match &console.engine_path {
+            Some(p) => format!("Engine: {p}"),
+            None => format!("Engine: Missing (click Install Selected or Install All)"),
+        };
+        draw_text(
+            canvas,
+            width,
+            height,
+            layout.right_col.x + 10,
+            layout.right_col.y + 24,
+            &truncate_text(&engine_line, max_right_chars),
+            COLOR_TEXT_MUTED,
+            1,
+        );
+
+        let bios_line = if console.bios_required {
+            if console.bios_found {
+                "BIOS: Found".to_string()
+            } else {
+                format!("BIOS: Required ({})", console.bios_hint)
+            }
+        } else {
+            format!("BIOS: {}", console.bios_hint)
+        };
+        draw_text(
+            canvas,
+            width,
+            height,
+            layout.right_col.x + 10,
+            layout.right_col.y + 38,
+            &truncate_text(&bios_line, max_right_chars),
+            if console.bios_required && !console.bios_found {
+                COLOR_EMU_BADGE_MISSING
+            } else {
+                COLOR_TEXT_MUTED
+            },
+            1,
+        );
+    }
+
+    // Action buttons.
+    for (rect, label, hit) in &layout.action_buttons {
+        let is_hov = ui.hovered == Some(*hit);
+        let (bg, border) = match hit {
+            EmulatorsMenuHit::StopEmulator if menu.active_console.is_some() => (
+                if is_hov { COLOR_EMU_STOP_HOVER } else { COLOR_EMU_STOP_BG },
+                COLOR_EMU_STOP_BORDER,
+            ),
+            EmulatorsMenuHit::InstallAll | EmulatorsMenuHit::InstallSelected => (
+                if is_hov { COLOR_BTN_ACTIVE_HOVER } else { COLOR_BTN_ACTIVE_BG },
+                COLOR_BTN_ACTIVE_BORDER,
+            ),
+            _ => (
+                if is_hov { COLOR_BTN_HOVER } else { COLOR_BTN_BG },
+                COLOR_BTN_BORDER,
+            ),
+        };
+        fill_rect(canvas, width, height, rect.x, rect.y, rect.w, rect.h, bg);
+        stroke_rect(canvas, width, height, rect.x, rect.y, rect.w, rect.h, border);
+        let tw = measure_text_width(label, 1);
+        let tx = rect.x + rect.w.saturating_sub(tw) / 2;
+        let ty = rect.y + rect.h.saturating_sub(FONT_GLYPH_H) / 2;
+        draw_text(canvas, width, height, tx, ty, label, COLOR_TEXT_PRIMARY, 1);
+    }
+
+    // ROM list header + rows.
+    if let Some(console) = menu.consoles.get(ui.selected_console) {
+        let list_hdr_y = layout
+            .action_buttons
+            .last()
+            .map(|(r, _, _)| r.y + r.h + 8)
+            .unwrap_or(layout.right_col.y + 84);
+        let rom_hdr = format!(
+            "ROMs ({}) - Click or press Enter to launch in this window:",
+            console.roms.len()
+        );
+        draw_text(
+            canvas,
+            width,
+            height,
+            layout.right_col.x + 10,
+            list_hdr_y,
+            &truncate_text(&rom_hdr, max_right_chars),
+            COLOR_TEXT_ACCENT,
+            1,
+        );
+
+        if console.roms.is_empty() {
+            let empty_y = list_hdr_y + 20;
+            let msg1 = format!(
+                "No ROMs found for {}. Drop files in emulators/roms/{}/",
+                console.name, console.id
+            );
+            let msg2 = "or ~/ROMs, ~/Games, ~/Downloads and click [Refresh ROMs].";
+            draw_text(
+                canvas,
+                width,
+                height,
+                layout.right_col.x + 10,
+                empty_y,
+                &truncate_text(&msg1, max_right_chars),
+                COLOR_TEXT_MUTED,
+                1,
+            );
+            draw_text(
+                canvas,
+                width,
+                height,
+                layout.right_col.x + 10,
+                empty_y + 14,
+                &truncate_text(msg2, max_right_chars),
+                COLOR_TEXT_MUTED,
+                1,
+            );
+        } else {
+            for (rect, rom_idx) in &layout.rom_rows {
+                let Some(rom) = console.roms.get(*rom_idx) else {
+                    continue;
+                };
+                let is_sel = ui.focus_roms && *rom_idx == ui.selected_rom;
+                let is_hov = ui.hovered == Some(EmulatorsMenuHit::RomRow(*rom_idx));
+                let bg = if is_sel {
+                    COLOR_EMU_ROW_SEL
+                } else if is_hov {
+                    COLOR_EMU_ROW_HOVER
+                } else {
+                    COLOR_EMU_ROW_BG
+                };
+                fill_rect(canvas, width, height, rect.x, rect.y, rect.w, rect.h, bg);
+                if is_sel {
+                    stroke_rect(
+                        canvas,
+                        width,
+                        height,
+                        rect.x,
+                        rect.y,
+                        rect.w,
+                        rect.h,
+                        COLOR_BTN_ACTIVE_BORDER,
+                    );
+                }
+
+                let size_str = format_size_short(rom.size_bytes);
+                let size_w = measure_text_width(&size_str, 1);
+                let name_max = ((rect.w.saturating_sub(size_w + 20)) / FONT_CHAR_STEP) as usize;
+                let name_disp = truncate_text(&rom.name, name_max);
+                let ty = rect.y + rect.h.saturating_sub(FONT_GLYPH_H) / 2;
+                draw_text(
+                    canvas,
+                    width,
+                    height,
+                    rect.x + 8,
+                    ty,
+                    &name_disp,
+                    COLOR_TEXT_PRIMARY,
+                    1,
+                );
+                draw_text(
+                    canvas,
+                    width,
+                    height,
+                    rect.x + rect.w.saturating_sub(size_w + 8),
+                    ty,
+                    &size_str,
+                    COLOR_TEXT_MUTED,
+                    1,
+                );
+            }
+        }
+    }
+
+    // Footer keyboard hints.
+    let footer = "Up/Down: Select  |  Tab/Left/Right: Switch Pane  |  Enter: Launch  |  F5/F6: Save/Load State  |  Esc: Close";
+    let footer_max = (layout.panel.w.saturating_sub(24) / FONT_CHAR_STEP) as usize;
+    draw_text(
+        canvas,
+        width,
+        height,
+        layout.panel.x + 12,
+        layout.panel.y + layout.panel.h.saturating_sub(14),
+        &truncate_text(footer, footer_max),
+        COLOR_TEXT_MUTED,
+        1,
+    );
+}
+
+fn extract_native_window_handle(window: &Window) -> (Option<u64>, Option<isize>) {
+    let Ok(handle) = window.window_handle() else {
+        return (None, None);
+    };
+    match handle.as_raw() {
+        RawWindowHandle::Xlib(h) => (Some(h.window as u64), None),
+        RawWindowHandle::Xcb(h) => (Some(h.window.get() as u64), None),
+        RawWindowHandle::Win32(h) => (None, Some(h.hwnd.get())),
+        _ => (None, None),
+    }
+}
+
 // Field declaration order ensures `surface` drops before `_context`, which drops before `window`.
 struct WindowState {
     surface: Surface<Arc<Window>, Arc<Window>>,
@@ -1064,8 +1736,10 @@ struct VmWindowApp {
     state: Option<WindowState>,
     framebuffer: Option<Framebuffer>,
     status: UiStatus,
+    emulator_menu: EmulatorMenuData,
     last_frame_gen: u64,
     last_status_gen: u64,
+    last_emu_menu_gen: u64,
     cursor_pos: (f64, f64),
     hovered_action: Option<ToolbarAction>,
     is_fullscreen: bool,
@@ -1073,6 +1747,8 @@ struct VmWindowApp {
     scale_mode: ScaleMode,
     input_captured: bool,
     show_hud: bool,
+    show_emulators_menu: bool,
+    emu_ui: EmulatorsMenuUiState,
     modifiers: ModifiersState,
     frame_counter: u32,
     fps_window_start: Instant,
@@ -1085,6 +1761,8 @@ impl VmWindowApp {
     fn new(config: WindowConfig, host: UiHostHandle) -> Self {
         let status = host.status();
         let last_status_gen = host.status_generation();
+        let emulator_menu = host.emulator_menu();
+        let last_emu_menu_gen = host.emulator_menu_generation();
         let is_fullscreen = config.fullscreen;
         let scale_mode = config.scale_mode;
         let show_hud = config.show_hud;
@@ -1094,8 +1772,10 @@ impl VmWindowApp {
             state: None,
             framebuffer: None,
             status,
+            emulator_menu,
             last_frame_gen: 0,
             last_status_gen,
+            last_emu_menu_gen,
             cursor_pos: (0.0, 0.0),
             hovered_action: None,
             is_fullscreen,
@@ -1103,6 +1783,8 @@ impl VmWindowApp {
             scale_mode,
             input_captured: false,
             show_hud,
+            show_emulators_menu: false,
+            emu_ui: EmulatorsMenuUiState::default(),
             modifiers: ModifiersState::empty(),
             frame_counter: 0,
             fps_window_start: Instant::now(),
@@ -1113,7 +1795,39 @@ impl VmWindowApp {
     }
 
     fn is_toolbar_visible(&self) -> bool {
-        !self.is_fullscreen || self.fullscreen_hud_visible
+        !self.is_fullscreen || self.fullscreen_hud_visible || self.show_emulators_menu
+    }
+
+    fn emulators_menu_top_inset(&self) -> u32 {
+        if self.is_toolbar_visible() {
+            TOOLBAR_HEIGHT
+        } else {
+            0
+        }
+    }
+
+    fn send_window_geometry(&self) {
+        let Some(ws) = &self.state else {
+            return;
+        };
+        let (parent_x11_window, parent_win32_hwnd) = extract_native_window_handle(&ws.window);
+        let sz = ws.window.inner_size();
+        let top_inset = if self.is_fullscreen { 0 } else { TOOLBAR_HEIGHT };
+        // When the Emulators menu overlay is open, report 0x0 so any reparented native 3D
+        // emulator window temporarily hides behind the menu overlay.
+        let (w, h) = if self.show_emulators_menu {
+            (0, 0)
+        } else {
+            (sz.width, sz.height.saturating_sub(top_inset))
+        };
+        let _ = self.host.send_control(ControlAction::WindowGeometry {
+            parent_x11_window,
+            parent_win32_hwnd,
+            x: 0,
+            y: top_inset,
+            width: w,
+            height: h,
+        });
     }
 
     fn set_toast(&mut self, msg: impl Into<String>) {
@@ -1143,11 +1857,209 @@ impl VmWindowApp {
             ws.window.set_fullscreen(mode);
             ws.window.request_redraw();
         }
+        self.send_window_geometry();
         self.set_toast(if self.is_fullscreen {
             "Fullscreen ON (top edge = HUD, F11 = exit)"
         } else {
             "Fullscreen OFF"
         });
+    }
+
+    fn toggle_emulators_menu(&mut self) {
+        self.show_emulators_menu = !self.show_emulators_menu;
+        self.emu_ui.hovered = None;
+        if self.show_emulators_menu {
+            let _ = self.host.send_control(ControlAction::RefreshEmulators);
+        }
+        self.send_window_geometry();
+        if let Some(ws) = &self.state {
+            ws.window.request_redraw();
+        }
+    }
+
+    fn clamp_emu_selection(&mut self) {
+        let n_consoles = self.emulator_menu.consoles.len();
+        if n_consoles == 0 {
+            self.emu_ui.selected_console = 0;
+            self.emu_ui.selected_rom = 0;
+            self.emu_ui.rom_scroll = 0;
+            return;
+        }
+        if self.emu_ui.selected_console >= n_consoles {
+            self.emu_ui.selected_console = n_consoles - 1;
+        }
+        let n_roms = self.emulator_menu.consoles[self.emu_ui.selected_console]
+            .roms
+            .len();
+        if n_roms == 0 {
+            self.emu_ui.selected_rom = 0;
+            self.emu_ui.rom_scroll = 0;
+        } else {
+            if self.emu_ui.selected_rom >= n_roms {
+                self.emu_ui.selected_rom = n_roms - 1;
+            }
+            if self.emu_ui.rom_scroll >= n_roms {
+                self.emu_ui.rom_scroll = n_roms - 1;
+            }
+        }
+    }
+
+    fn launch_selected_rom(&mut self) {
+        self.clamp_emu_selection();
+        let Some(console) = self.emulator_menu.consoles.get(self.emu_ui.selected_console) else {
+            return;
+        };
+        let Some(rom) = console.roms.get(self.emu_ui.selected_rom) else {
+            self.set_toast(format!("No ROMs found for {}", console.name));
+            return;
+        };
+        let console_id = console.id.clone();
+        let rom_path = rom.path.clone();
+        let rom_name = rom.name.clone();
+        let _ = self.host.send_emulator_action(EmulatorAction::LaunchEmulator {
+            console_id,
+            rom_path,
+        });
+        self.show_emulators_menu = false;
+        self.send_window_geometry();
+        self.set_toast(format!("Launching {rom_name}..."));
+    }
+
+    fn activate_emulators_menu_hit(&mut self, hit: EmulatorsMenuHit) {
+        match hit {
+            EmulatorsMenuHit::ConsoleRow(idx) => {
+                self.emu_ui.selected_console = idx;
+                self.emu_ui.selected_rom = 0;
+                self.emu_ui.rom_scroll = 0;
+                self.emu_ui.focus_roms = false;
+                self.clamp_emu_selection();
+            }
+            EmulatorsMenuHit::RomRow(rom_idx) => {
+                self.emu_ui.selected_rom = rom_idx;
+                self.emu_ui.focus_roms = true;
+                self.launch_selected_rom();
+            }
+            EmulatorsMenuHit::InstallAll => {
+                let _ = self.host.send_emulator_action(EmulatorAction::InstallEmulators {
+                    target: "all".to_string(),
+                });
+                self.set_toast("Installing all portable emulators...");
+            }
+            EmulatorsMenuHit::InstallSelected => {
+                if let Some(console) = self.emulator_menu.consoles.get(self.emu_ui.selected_console)
+                {
+                    let target = console.id.clone();
+                    let name = console.name.clone();
+                    let _ = self
+                        .host
+                        .send_emulator_action(EmulatorAction::InstallEmulators { target });
+                    self.set_toast(format!("Installing {name} emulator..."));
+                }
+            }
+            EmulatorsMenuHit::RefreshRoms => {
+                let _ = self.host.send_control(ControlAction::RefreshEmulators);
+                self.set_toast("Refreshing emulators & ROMs...");
+            }
+            EmulatorsMenuHit::ToggleMute => {
+                let _ = self.host.send_control(ControlAction::ToggleMute);
+            }
+            EmulatorsMenuHit::StopEmulator => {
+                let _ = self.host.send_control(ControlAction::StopEmulator);
+                self.show_emulators_menu = false;
+                self.send_window_geometry();
+                self.set_toast("Returned to VM");
+            }
+            EmulatorsMenuHit::CloseMenu => {
+                self.show_emulators_menu = false;
+                self.send_window_geometry();
+            }
+        }
+    }
+
+    fn handle_emulators_menu_key(&mut self, code: KeyCode) {
+        self.clamp_emu_selection();
+        match code {
+            KeyCode::Escape => {
+                self.show_emulators_menu = false;
+                self.send_window_geometry();
+            }
+            KeyCode::Tab => {
+                self.emu_ui.focus_roms = !self.emu_ui.focus_roms;
+            }
+            KeyCode::ArrowLeft => {
+                self.emu_ui.focus_roms = false;
+            }
+            KeyCode::ArrowRight => {
+                self.emu_ui.focus_roms = true;
+            }
+            KeyCode::ArrowUp => {
+                if self.emu_ui.focus_roms {
+                    if self.emu_ui.selected_rom > 0 {
+                        self.emu_ui.selected_rom -= 1;
+                        if self.emu_ui.selected_rom < self.emu_ui.rom_scroll {
+                            self.emu_ui.rom_scroll = self.emu_ui.selected_rom;
+                        }
+                    }
+                } else if self.emu_ui.selected_console > 0 {
+                    self.emu_ui.selected_console -= 1;
+                    self.emu_ui.selected_rom = 0;
+                    self.emu_ui.rom_scroll = 0;
+                }
+            }
+            KeyCode::ArrowDown => {
+                if self.emu_ui.focus_roms {
+                    let count = self
+                        .emulator_menu
+                        .consoles
+                        .get(self.emu_ui.selected_console)
+                        .map(|c| c.roms.len())
+                        .unwrap_or(0);
+                    if self.emu_ui.selected_rom + 1 < count {
+                        self.emu_ui.selected_rom += 1;
+                        if let Some(ws) = &self.state {
+                            let sz = ws.window.inner_size();
+                            let top_inset = self.emulators_menu_top_inset();
+                            if let Some(layout) = compute_emulators_menu_layout(
+                                sz.width,
+                                sz.height,
+                                top_inset,
+                                &self.emulator_menu,
+                                &self.emu_ui,
+                            ) {
+                                let cap = layout.visible_rom_capacity.max(1);
+                                if self.emu_ui.selected_rom >= self.emu_ui.rom_scroll + cap {
+                                    self.emu_ui.rom_scroll = self.emu_ui.selected_rom + 1 - cap;
+                                }
+                            }
+                        }
+                    }
+                } else if self.emu_ui.selected_console + 1 < self.emulator_menu.consoles.len() {
+                    self.emu_ui.selected_console += 1;
+                    self.emu_ui.selected_rom = 0;
+                    self.emu_ui.rom_scroll = 0;
+                }
+            }
+            KeyCode::Enter | KeyCode::NumpadEnter => {
+                if !self.emu_ui.focus_roms {
+                    let has_roms = self
+                        .emulator_menu
+                        .consoles
+                        .get(self.emu_ui.selected_console)
+                        .map(|c| !c.roms.is_empty())
+                        .unwrap_or(false);
+                    if has_roms {
+                        self.emu_ui.focus_roms = true;
+                        self.launch_selected_rom();
+                    }
+                } else {
+                    self.launch_selected_rom();
+                }
+            }
+            _ => {}
+        }
+        if let Some(ws) = &self.state {
+            ws.window.request_redraw();
+        }
     }
 
     fn cycle_scale_mode(&mut self) {
@@ -1191,7 +2103,14 @@ impl VmWindowApp {
         } else {
             let w = self.config.width.max(320);
             let h = self.config.height.max(200);
-            let mut buf = vec![0u32; (w * h) as usize];
+            let Some(pixel_count) = checked_pixel_count(w, h) else {
+                self.set_toast("PNG error: display dimensions overflow");
+                if let Some(ws) = &self.state {
+                    ws.window.request_redraw();
+                }
+                return;
+            };
+            let mut buf = vec![0u32; pixel_count];
             render_waiting_screen_ex(&mut buf, w, h, 0, &self.status);
             save_png_0rgb(&path, w, h, &buf)
         };
@@ -1215,6 +2134,7 @@ impl VmWindowApp {
             ToolbarAction::Screenshot => self.take_screenshot(),
             ToolbarAction::ToggleHud => self.toggle_hud(),
             ToolbarAction::ToggleFullscreen => self.toggle_fullscreen(),
+            ToolbarAction::ToggleEmulatorsMenu => self.toggle_emulators_menu(),
         }
     }
 
@@ -1249,6 +2169,13 @@ impl VmWindowApp {
             self.status = self.host.status();
             dirty = true;
         }
+        let egen = self.host.emulator_menu_generation();
+        if egen != self.last_emu_menu_gen {
+            self.last_emu_menu_gen = egen;
+            self.emulator_menu = self.host.emulator_menu();
+            self.clamp_emu_selection();
+            dirty = true;
+        }
         dirty
     }
 
@@ -1261,6 +2188,8 @@ impl VmWindowApp {
             scale_mode: self.scale_mode,
             input_captured: self.input_captured,
             show_hud: self.show_hud,
+            show_emulators_menu: self.show_emulators_menu,
+            emulator_active: self.emulator_menu.active_console.is_some(),
             fps: self.current_fps,
             toast_message: toast,
         };
@@ -1295,6 +2224,28 @@ impl VmWindowApp {
             self.hovered_action,
             &opts,
         );
+
+        if self.show_emulators_menu {
+            let top_inset = if opts.show_toolbar { TOOLBAR_HEIGHT } else { 0 };
+            render_emulators_menu(
+                &mut buffer,
+                size.width,
+                size.height,
+                top_inset,
+                &self.emulator_menu,
+                &self.emu_ui,
+            );
+            if opts.show_toolbar {
+                render_toolbar_ex(
+                    &mut buffer,
+                    size.width,
+                    size.height,
+                    &self.status,
+                    self.hovered_action,
+                    &opts,
+                );
+            }
+        }
 
         buffer
             .present()
@@ -1367,6 +2318,7 @@ impl ApplicationHandler for VmWindowApp {
             window,
             surface_size: (0, 0),
         });
+        self.send_window_geometry();
     }
 
     fn window_event(
@@ -1388,6 +2340,7 @@ impl ApplicationHandler for VmWindowApp {
                     self.is_fullscreen = ws.window.fullscreen().is_some();
                     ws.window.request_redraw();
                 }
+                self.send_window_geometry();
             }
             WindowEvent::RedrawRequested => {
                 if let Err(err) = self.redraw() {
@@ -1427,14 +2380,36 @@ impl ApplicationHandler for VmWindowApp {
                     None
                 };
 
-                if new_hover != self.hovered_action || hud_changed {
+                let mut menu_hover_changed = false;
+                if self.show_emulators_menu && !in_toolbar && position.x >= 0.0 && position.y >= 0.0
+                {
+                    if let Some(ws) = &self.state {
+                        let sz = ws.window.inner_size();
+                        let top_inset = if toolbar_vis { TOOLBAR_HEIGHT } else { 0 };
+                        let hit = hit_test_emulators_menu(
+                            position.x as u32,
+                            position.y as u32,
+                            sz.width,
+                            sz.height,
+                            top_inset,
+                            &self.emulator_menu,
+                            &self.emu_ui,
+                        );
+                        if hit != self.emu_ui.hovered {
+                            self.emu_ui.hovered = hit;
+                            menu_hover_changed = true;
+                        }
+                    }
+                }
+
+                if new_hover != self.hovered_action || hud_changed || menu_hover_changed {
                     self.hovered_action = new_hover;
                     if let Some(ws) = &self.state {
                         ws.window.request_redraw();
                     }
                 }
 
-                if !in_toolbar {
+                if !in_toolbar && !self.show_emulators_menu {
                     if let Some(ws) = &self.state {
                         let sz = ws.window.inner_size();
                         let (fb_w, fb_h) = self.guest_fb_dimensions();
@@ -1480,6 +2455,28 @@ impl ApplicationHandler for VmWindowApp {
                             }
                         }
                     }
+                } else if self.show_emulators_menu {
+                    if pressed && button == WinitMouseButton::Left && cx >= 0.0 && cy >= 0.0 {
+                        let hit = self.state.as_ref().and_then(|ws| {
+                            let sz = ws.window.inner_size();
+                            let top_inset = if toolbar_vis { TOOLBAR_HEIGHT } else { 0 };
+                            hit_test_emulators_menu(
+                                cx as u32,
+                                cy as u32,
+                                sz.width,
+                                sz.height,
+                                top_inset,
+                                &self.emulator_menu,
+                                &self.emu_ui,
+                            )
+                        });
+                        if let Some(h) = hit {
+                            self.activate_emulators_menu_hit(h);
+                            if let Some(ws) = &self.state {
+                                ws.window.request_redraw();
+                            }
+                        }
+                    }
                 } else {
                     let mapped = match button {
                         WinitMouseButton::Left => Some(MouseButton::Left),
@@ -1497,18 +2494,40 @@ impl ApplicationHandler for VmWindowApp {
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let toolbar_vis = self.is_toolbar_visible();
-                if !toolbar_vis || self.cursor_pos.1 >= TOOLBAR_HEIGHT as f64 {
-                    let steps = match delta {
-                        MouseScrollDelta::LineDelta(_x, y) => y.round() as i32,
-                        MouseScrollDelta::PixelDelta(pos) => {
-                            let scaled = (pos.y / 15.0).round() as i32;
-                            if scaled == 0 && pos.y != 0.0 {
-                                pos.y.signum() as i32
+                let steps = match delta {
+                    MouseScrollDelta::LineDelta(_x, y) => y.round() as i32,
+                    MouseScrollDelta::PixelDelta(pos) => {
+                        let scaled = (pos.y / 15.0).round() as i32;
+                        if scaled == 0 && pos.y != 0.0 {
+                            pos.y.signum() as i32
+                        } else {
+                            scaled
+                        }
+                    }
+                };
+                if self.show_emulators_menu {
+                    if steps != 0 {
+                        let count = self
+                            .emulator_menu
+                            .consoles
+                            .get(self.emu_ui.selected_console)
+                            .map(|c| c.roms.len())
+                            .unwrap_or(0);
+                        if count > 0 {
+                            if steps > 0 {
+                                self.emu_ui.rom_scroll =
+                                    self.emu_ui.rom_scroll.saturating_sub(steps as usize);
                             } else {
-                                scaled
+                                let delta_down = (-steps) as usize;
+                                self.emu_ui.rom_scroll =
+                                    (self.emu_ui.rom_scroll + delta_down).min(count - 1);
+                            }
+                            if let Some(ws) = &self.state {
+                                ws.window.request_redraw();
                             }
                         }
-                    };
+                    }
+                } else if !toolbar_vis || self.cursor_pos.1 >= TOOLBAR_HEIGHT as f64 {
                     if steps != 0 {
                         let _ = self.host.send_input(InputEvent::MouseWheel { delta: steps });
                     }
@@ -1517,6 +2536,13 @@ impl ApplicationHandler for VmWindowApp {
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(code) = event.physical_key {
                     let pressed = event.state == ElementState::Pressed;
+
+                    if self.show_emulators_menu {
+                        if pressed {
+                            self.handle_emulators_menu_key(code);
+                        }
+                        return;
+                    }
 
                     // Right Ctrl or Ctrl+Shift+G always toggles keyboard capture.
                     let ctrl_shift = self.modifiers.control_key() && self.modifiers.shift_key();
@@ -1587,6 +2613,11 @@ impl ApplicationHandler for VmWindowApp {
     }
 }
 
+/// Computes `width * height` in `usize` without `u32` multiplication overflow.
+pub(crate) fn checked_pixel_count(width: u32, height: u32) -> Option<usize> {
+    (width as usize).checked_mul(height as usize)
+}
+
 /// Opens the host 2D display window and runs the `winit` event loop on the calling thread
 /// until the user closes the window or the VM worker signals shutdown.
 pub fn run_window(config: WindowConfig, host: UiHostHandle) -> Result<(), UiError> {
@@ -1610,7 +2641,7 @@ mod tests {
     fn toolbar_layout_non_overlapping_and_hit_test() {
         for net_enabled in [false, true] {
             let layout = compute_toolbar_layout(net_enabled);
-            assert_eq!(layout.len(), 9);
+            assert_eq!(layout.len(), 10);
 
             // Buttons must fit within TOOLBAR_HEIGHT and never overlap horizontally.
             let mut prev_right = 0u32;
@@ -1654,11 +2685,92 @@ mod tests {
         assert_eq!(layout[6].0.action, ToolbarAction::Screenshot);
         assert_eq!(layout[7].0.action, ToolbarAction::ToggleHud);
         assert_eq!(layout[8].0.action, ToolbarAction::ToggleFullscreen);
+        assert_eq!(layout[9].0.action, ToolbarAction::ToggleEmulatorsMenu);
+        assert_eq!(layout[9].1, "Emulators");
         assert_eq!(layout[2].1, "F7 Net:OFF");
         assert_eq!(compute_toolbar_layout(true)[2].1, "F7 Net:ON");
         assert_eq!(
             compute_toolbar_layout_ex(false, ScaleMode::Fit, false, false, true)[8].1,
             "F11 Exit"
+        );
+    }
+
+    #[test]
+    fn emulators_menu_renders_and_hit_tests() {
+        use crate::{EmulatorConsoleItem, EmulatorRomItem};
+        let menu = EmulatorMenuData {
+            consoles: vec![
+                EmulatorConsoleItem {
+                    id: "nes".to_string(),
+                    name: "NES".to_string(),
+                    engine_label: "Libretro In-Window".to_string(),
+                    installed: true,
+                    engine_path: Some("/emulators/cores/fceumm_libretro.so".to_string()),
+                    bios_required: false,
+                    bios_found: false,
+                    bios_hint: "No BIOS required".to_string(),
+                    roms: vec![EmulatorRomItem {
+                        name: "Super Mario.nes".to_string(),
+                        path: "/roms/nes/Super Mario.nes".to_string(),
+                        size_bytes: 40_960,
+                    }],
+                },
+                EmulatorConsoleItem {
+                    id: "gamecube".to_string(),
+                    name: "GameCube".to_string(),
+                    engine_label: "Dolphin (Embedded)".to_string(),
+                    installed: false,
+                    engine_path: None,
+                    bios_required: false,
+                    bios_found: false,
+                    bios_hint: "No BIOS required".to_string(),
+                    roms: Vec::new(),
+                },
+            ],
+            active_console: None,
+            active_rom: None,
+            status_banner: "Ready".to_string(),
+            installing: false,
+            muted: false,
+        };
+        let ui = EmulatorsMenuUiState::default();
+        let w = 960u32;
+        let h = 600u32;
+        let mut canvas = vec![0u32; (w * h) as usize];
+        render_emulators_menu(&mut canvas, w, h, TOOLBAR_HEIGHT, &menu, &ui);
+
+        assert!(canvas.iter().any(|&p| p == COLOR_EMU_BADGE_READY));
+        assert!(canvas.iter().any(|&p| p == COLOR_EMU_BADGE_MISSING));
+
+        let layout =
+            compute_emulators_menu_layout(w, h, TOOLBAR_HEIGHT, &menu, &ui).expect("layout");
+        assert_eq!(layout.console_rows.len(), 2);
+        assert_eq!(layout.rom_rows.len(), 1);
+        let (c0_rect, _) = layout.console_rows[0];
+        assert_eq!(
+            hit_test_emulators_menu(
+                c0_rect.x + 5,
+                c0_rect.y + 5,
+                w,
+                h,
+                TOOLBAR_HEIGHT,
+                &menu,
+                &ui
+            ),
+            Some(EmulatorsMenuHit::ConsoleRow(0))
+        );
+        let (r0_rect, _) = layout.rom_rows[0];
+        assert_eq!(
+            hit_test_emulators_menu(
+                r0_rect.x + 5,
+                r0_rect.y + 5,
+                w,
+                h,
+                TOOLBAR_HEIGHT,
+                &menu,
+                &ui
+            ),
+            Some(EmulatorsMenuHit::RomRow(0))
         );
     }
 
@@ -1729,6 +2841,7 @@ mod tests {
             show_hud: true,
             fps: 60.0,
             toast_message: None,
+            ..CanvasRenderOptions::default()
         };
         render_canvas_ex(&mut canvas, w, h, Some(&fb), &UiStatus::default(), None, &opts);
 
@@ -1874,5 +2987,33 @@ mod tests {
             map_cursor_to_guest_ex(240.0, 0.0, 1920, 1080, 800, 600, true, false, ScaleMode::Fit),
             Some((0, 0, 799, 599))
         );
+    }
+
+    #[test]
+    fn checked_pixel_count_avoids_u32_multiplication_overflow() {
+        // 70_000 * 70_000 overflows u32 (4_900_000_000 > u32::MAX), but succeeds safely in 64-bit usize.
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(checked_pixel_count(70_000, 70_000), Some(4_900_000_000));
+        assert_eq!(checked_pixel_count(1024, 768), Some(786_432));
+        assert_eq!(checked_pixel_count(0, 768), Some(0));
+    }
+
+    #[test]
+    fn emulators_menu_top_inset_matches_toolbar_visibility_in_fullscreen() {
+        let (host, _vm) = crate::create_ui_channels();
+        let cfg = WindowConfig {
+            fullscreen: true,
+            ..WindowConfig::default()
+        };
+        let mut app = VmWindowApp::new(cfg, host);
+        assert!(app.is_fullscreen);
+        assert!(!app.is_toolbar_visible());
+        assert_eq!(app.emulators_menu_top_inset(), 0);
+
+        // Opening the Emulators menu in fullscreen makes the toolbar visible, so top_inset
+        // used for keyboard scrolling must equal TOOLBAR_HEIGHT to match rendering/hit-testing.
+        app.show_emulators_menu = true;
+        assert!(app.is_toolbar_visible());
+        assert_eq!(app.emulators_menu_top_inset(), TOOLBAR_HEIGHT);
     }
 }

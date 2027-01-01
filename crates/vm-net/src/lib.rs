@@ -955,4 +955,144 @@ mod tests {
         let eth = EthernetFrame::new_checked(&reply).unwrap();
         assert_eq!(eth.ethertype(), EthernetProtocol::Arp);
     }
+
+    fn build_tcp_segment(
+        dst_ip: Ipv4Addr,
+        src_port: u16,
+        dst_port: u16,
+        control: TcpControl,
+        seq: u32,
+        ack: Option<u32>,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let tcp = TcpRepr {
+            src_port,
+            dst_port,
+            control,
+            seq_number: TcpSeqNumber(seq as i32),
+            ack_number: ack.map(|a| TcpSeqNumber(a as i32)),
+            window_len: 32_768,
+            window_scale: None,
+            max_seg_size: None,
+            sack_permitted: false,
+            sack_ranges: [None, None, None],
+            timestamp: None,
+            payload,
+        };
+        let tcp_len = tcp.buffer_len();
+        let mut buf = vec![0u8; 14 + 20 + tcp_len];
+        let eth = EthernetRepr {
+            src_addr: EthernetAddress(GUEST_MAC),
+            dst_addr: EthernetAddress(GATEWAY_MAC),
+            ethertype: EthernetProtocol::Ipv4,
+        };
+        let mut eth_frame = EthernetFrame::new_unchecked(&mut buf[..]);
+        eth.emit(&mut eth_frame);
+
+        let caps = ChecksumCapabilities::default();
+        let src_ip = Ipv4Addr::from(GUEST_IP);
+        let ip = Ipv4Repr {
+            src_addr: src_ip,
+            dst_addr: dst_ip,
+            next_header: IpProtocol::Tcp,
+            payload_len: tcp_len,
+            hop_limit: 64,
+        };
+        let mut ip_pkt = Ipv4Packet::new_unchecked(eth_frame.payload_mut());
+        ip.emit(&mut ip_pkt, &caps);
+
+        let mut tcp_pkt = TcpPacket::new_unchecked(ip_pkt.payload_mut());
+        tcp.emit(
+            &mut tcp_pkt,
+            &IpAddress::Ipv4(src_ip),
+            &IpAddress::Ipv4(dst_ip),
+            &caps,
+        );
+        buf
+    }
+
+    #[test]
+    fn tcp_payload_with_i32_min_relative_seq_does_not_panic() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dst_port = listener.local_addr().unwrap().port();
+
+        let mut net = UserNet::new(NetConfig {
+            enabled: true,
+            block_lan: false,
+            upstream_dns: None,
+        });
+
+        let src_port = 51_234u16;
+        let guest_isn = 10_000u32;
+        let syn = build_tcp_syn(Ipv4Addr::LOCALHOST, src_port, dst_port, guest_isn);
+        net.send_frame(&syn);
+
+        let (_accepted, _) = listener.accept().expect("TCP NAT should connect to listener");
+
+        // Wait for SYN-ACK from NAT to capture host ISN.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let syn_ack_raw = loop {
+            net.poll();
+            if let Some(frame) = net.recv_frame() {
+                break frame;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for SYN-ACK");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let eth = EthernetFrame::new_checked(&syn_ack_raw).unwrap();
+        let ip = Ipv4Packet::new_checked(eth.payload()).unwrap();
+        let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+        let syn_ack = TcpRepr::parse(
+            &tcp,
+            &IpAddress::Ipv4(Ipv4Addr::LOCALHOST),
+            &IpAddress::Ipv4(Ipv4Addr::from(GUEST_IP)),
+            &ChecksumCapabilities::default(),
+        )
+        .unwrap();
+        let host_next_seq = (syn_ack.seq_number.0 as u32).wrapping_add(1);
+        let guest_next_seq = guest_isn.wrapping_add(1);
+
+        // Complete 3-way handshake -> Established.
+        let ack = build_tcp_segment(
+            Ipv4Addr::LOCALHOST,
+            src_port,
+            dst_port,
+            TcpControl::None,
+            guest_next_seq,
+            Some(host_next_seq),
+            &[],
+        );
+        net.send_frame(&ack);
+        while net.recv_frame().is_some() {}
+
+        // Send a payload with seq = guest_next_seq + 0x8000_0000 so (seq - guest_next_seq) as i32 == i32::MIN.
+        // Previously `(-rel) as usize` panicked with integer negation overflow!
+        let evil_seq = guest_next_seq.wrapping_add(0x8000_0000);
+        let evil_pkt = build_tcp_segment(
+            Ipv4Addr::LOCALHOST,
+            src_port,
+            dst_port,
+            TcpControl::None,
+            evil_seq,
+            Some(host_next_seq),
+            b"overflow-trigger",
+        );
+        net.send_frame(&evil_pkt);
+
+        // Must not panic and must emit a duplicate ACK for `guest_next_seq`.
+        let dup_ack_raw = net
+            .recv_frame()
+            .expect("expected duplicate ACK for i32::MIN relative sequence number");
+        let eth2 = EthernetFrame::new_checked(&dup_ack_raw).unwrap();
+        let ip2 = Ipv4Packet::new_checked(eth2.payload()).unwrap();
+        let tcp2 = TcpPacket::new_checked(ip2.payload()).unwrap();
+        let dup_ack = TcpRepr::parse(
+            &tcp2,
+            &IpAddress::Ipv4(Ipv4Addr::LOCALHOST),
+            &IpAddress::Ipv4(Ipv4Addr::from(GUEST_IP)),
+            &ChecksumCapabilities::default(),
+        )
+        .unwrap();
+        assert_eq!(dup_ack.ack_number, Some(TcpSeqNumber(guest_next_seq as i32)));
+    }
 }

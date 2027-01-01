@@ -9,10 +9,23 @@ use std::process::{Child, Command};
 
 use crate::{ChildProcessSandbox, SandboxConfig, SandboxError, SandboxStatus};
 
-/// Minimum virtual address space ceiling (512 MiB) so Rust's allocator and thread stacks work.
-const MIN_UNIX_RLIMIT_AS_BYTES: u64 = 512 * 1024 * 1024;
+/// Virtual address space headroom added to `guest_ram_bytes` for Unix `RLIMIT_AS` (384 MiB).
+/// Accounts for Rust/glibc allocator arenas, thread stacks, zstd encoder/decoder working memory,
+/// and Cranelift JIT executable mappings (virtual address space, not resident RAM).
+pub(crate) const UNIX_RLIMIT_AS_OVERHEAD_BYTES: u64 = 384 * 1024 * 1024;
+/// Minimum virtual address space ceiling (768 MiB) so Rust's allocator arenas, thread stacks,
+/// zstd streaming buffers, and Cranelift JIT mappings work reliably under `RLIMIT_AS`.
+pub(crate) const MIN_UNIX_RLIMIT_AS_BYTES: u64 = 768 * 1024 * 1024;
 /// Maximum open file descriptors permitted inside the sandboxed worker.
 const SANDBOX_MAX_NOFILE: u64 = 256;
+
+/// Compute the virtual address space (`RLIMIT_AS`) ceiling for a Unix sandboxed process.
+pub(crate) fn unix_rlimit_as_bytes(config: &SandboxConfig) -> u64 {
+    config
+        .guest_ram_bytes
+        .saturating_add(UNIX_RLIMIT_AS_OVERHEAD_BYTES)
+        .max(MIN_UNIX_RLIMIT_AS_BYTES)
+}
 
 /// Sandboxed Unix worker process handle.
 pub(crate) struct UnixChild {
@@ -244,7 +257,7 @@ unsafe fn set_non_dumpable() -> Result<(), std::io::Error> {
 
 fn apply_rlimits(config: &SandboxConfig, notes: &mut Vec<String>) -> bool {
     let mut applied_any = false;
-    let mem_limit = config.memory_limit_bytes().max(MIN_UNIX_RLIMIT_AS_BYTES);
+    let mem_limit = unix_rlimit_as_bytes(config);
 
     unsafe {
         if set_rlimit_capped(libc::RLIMIT_CORE as libc::c_int, 0).is_ok() {
@@ -614,7 +627,7 @@ pub(crate) fn apply_self_sandbox(
 
     Ok(SandboxStatus {
         platform,
-        memory_limit_bytes: config.memory_limit_bytes(),
+        memory_limit_bytes: unix_rlimit_as_bytes(config),
         job_or_rlimit_applied: rlimit_applied,
         restricted_token_or_no_new_privs: no_new_privs_applied,
         mitigations_or_seccomp_applied: seccomp_applied,
@@ -688,7 +701,7 @@ pub(crate) fn spawn_sandboxed_worker(
     config: &SandboxConfig,
     strict: bool,
 ) -> Result<UnixChild, SandboxError> {
-    let mem_limit = config.memory_limit_bytes().max(MIN_UNIX_RLIMIT_AS_BYTES);
+    let mem_limit = unix_rlimit_as_bytes(config);
     #[cfg(target_os = "linux")]
     let parent_pid = unsafe { libc::getpid() };
 

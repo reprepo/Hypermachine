@@ -163,7 +163,7 @@ mod backend {
 
         /// Invalidates all compiled blocks and frees JIT code memory.
         ///
-        /// Invoked on `FENCE.I`, `SFENCE.VMA`, `Cpu::reset()`, and `Cpu::restore()`.
+        /// Invoked on `FENCE.I`, `Cpu::reset()`, and `Cpu::restore()`.
         pub fn invalidate_all(&mut self) {
             self.hot_counts.clear();
             self.compiled.clear();

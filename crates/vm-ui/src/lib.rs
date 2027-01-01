@@ -117,7 +117,7 @@ pub enum InputEvent {
     MouseWheel { delta: i32 },
 }
 
-/// Host-level VM control actions triggered by toolbar buttons, hotkeys, or serial escapes.
+/// Host-level VM & emulator control actions triggered by toolbar buttons, hotkeys, or serial escapes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ControlAction {
     SaveSnapshot,
@@ -125,7 +125,61 @@ pub enum ControlAction {
     ToggleNetwork,
     Reset,
     Quit,
+    RefreshEmulators,
+    StopEmulator,
+    ToggleMute,
+    WindowGeometry {
+        parent_x11_window: Option<u64>,
+        parent_win32_hwnd: Option<isize>,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    },
 }
+
+/// String-carrying emulator actions sent from the in-window Emulators menu to the worker thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EmulatorAction {
+    LaunchEmulator { console_id: String, rom_path: String },
+    InstallEmulators { target: String },
+}
+
+/// ROM entry displayed inside the in-window Emulators menu.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmulatorRomItem {
+    pub name: String,
+    pub path: String,
+    pub size_bytes: u64,
+}
+
+/// Console entry displayed inside the in-window Emulators menu.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmulatorConsoleItem {
+    pub id: String,
+    pub name: String,
+    pub engine_label: String,
+    pub installed: bool,
+    pub engine_path: Option<String>,
+    pub bios_required: bool,
+    pub bios_found: bool,
+    pub bios_hint: String,
+    pub roms: Vec<EmulatorRomItem>,
+}
+
+/// Shared state for the in-window portable Emulators menu overlay.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmulatorMenuData {
+    pub consoles: Vec<EmulatorConsoleItem>,
+    pub active_console: Option<String>,
+    pub active_rom: Option<String>,
+    pub status_banner: String,
+    pub installing: bool,
+    pub muted: bool,
+}
+
+/// Alias for [`EmulatorMenuData`].
+pub type EmulatorsMenuState = EmulatorMenuData;
 
 /// Live VM status displayed in the UI toolbar and waiting screen.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -225,10 +279,13 @@ impl Default for WindowConfig {
 pub struct UiHostHandle {
     input_tx: mpsc::Sender<InputEvent>,
     control_tx: mpsc::Sender<ControlAction>,
+    emulator_action_tx: mpsc::Sender<EmulatorAction>,
     framebuffer: Arc<Mutex<Option<Framebuffer>>>,
     frame_gen: Arc<AtomicU64>,
     status: Arc<Mutex<UiStatus>>,
     status_gen: Arc<AtomicU64>,
+    emulator_menu: Arc<Mutex<EmulatorMenuData>>,
+    emulator_menu_gen: Arc<AtomicU64>,
     vm_shutdown: Arc<AtomicBool>,
 }
 
@@ -241,6 +298,13 @@ impl UiHostHandle {
     /// Sends a host control action to the VM worker.
     pub fn send_control(&self, action: ControlAction) -> Result<(), UiError> {
         self.control_tx
+            .send(action)
+            .map_err(|_| UiError::ChannelClosed)
+    }
+
+    /// Sends an emulator action (launch ROM / install portable engine) to the worker.
+    pub fn send_emulator_action(&self, action: EmulatorAction) -> Result<(), UiError> {
+        self.emulator_action_tx
             .send(action)
             .map_err(|_| UiError::ChannelClosed)
     }
@@ -263,6 +327,15 @@ impl UiHostHandle {
         guard.clone()
     }
 
+    /// Returns a snapshot of the current `EmulatorMenuData`.
+    pub fn emulator_menu(&self) -> EmulatorMenuData {
+        let guard = self
+            .emulator_menu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.clone()
+    }
+
     /// Monotonically increasing counter incremented each time the VM publishes a new frame.
     pub fn frame_generation(&self) -> u64 {
         self.frame_gen.load(Ordering::Acquire)
@@ -271,6 +344,11 @@ impl UiHostHandle {
     /// Monotonically increasing counter incremented each time the VM updates `UiStatus`.
     pub fn status_generation(&self) -> u64 {
         self.status_gen.load(Ordering::Acquire)
+    }
+
+    /// Monotonically increasing counter incremented each time `EmulatorMenuData` is updated.
+    pub fn emulator_menu_generation(&self) -> u64 {
+        self.emulator_menu_gen.load(Ordering::Acquire)
     }
 
     /// Returns `true` if the VM worker has signaled that it has shut down.
@@ -284,10 +362,13 @@ impl UiHostHandle {
 pub struct UiVmHandle {
     input_rx: mpsc::Receiver<InputEvent>,
     control_rx: mpsc::Receiver<ControlAction>,
+    emulator_action_rx: mpsc::Receiver<EmulatorAction>,
     framebuffer: Arc<Mutex<Option<Framebuffer>>>,
     frame_gen: Arc<AtomicU64>,
     status: Arc<Mutex<UiStatus>>,
     status_gen: Arc<AtomicU64>,
+    emulator_menu: Arc<Mutex<EmulatorMenuData>>,
+    emulator_menu_gen: Arc<AtomicU64>,
     vm_shutdown: Arc<AtomicBool>,
 }
 
@@ -315,6 +396,29 @@ impl UiVmHandle {
         let mut guard = self.status.lock().unwrap_or_else(|e| e.into_inner());
         f(&mut guard);
         self.status_gen.fetch_add(1, Ordering::Release);
+    }
+
+    /// Replaces the shared `EmulatorMenuData`.
+    pub fn update_emulator_menu(&self, menu: EmulatorMenuData) {
+        let mut guard = self
+            .emulator_menu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = menu;
+        self.emulator_menu_gen.fetch_add(1, Ordering::Release);
+    }
+
+    /// Mutates the shared `EmulatorMenuData` in place and marks it updated.
+    pub fn modify_emulator_menu<F>(&self, f: F)
+    where
+        F: FnOnce(&mut EmulatorMenuData),
+    {
+        let mut guard = self
+            .emulator_menu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        f(&mut guard);
+        self.emulator_menu_gen.fetch_add(1, Ordering::Release);
     }
 
     /// Non-blocking receive of a single `InputEvent`.
@@ -345,6 +449,20 @@ impl UiVmHandle {
         out
     }
 
+    /// Non-blocking receive of a single `EmulatorAction`.
+    pub fn try_recv_emulator_action(&self) -> Option<EmulatorAction> {
+        self.emulator_action_rx.try_recv().ok()
+    }
+
+    /// Drains all currently queued `EmulatorAction`s without blocking.
+    pub fn drain_emulator_actions(&self) -> Vec<EmulatorAction> {
+        let mut out = Vec::new();
+        while let Ok(action) = self.emulator_action_rx.try_recv() {
+            out.push(action);
+        }
+        out
+    }
+
     /// Signals the host UI window to exit cleanly.
     pub fn notify_shutdown(&self) {
         self.vm_shutdown.store(true, Ordering::Release);
@@ -355,29 +473,38 @@ impl UiVmHandle {
 pub fn create_ui_channels() -> (UiHostHandle, UiVmHandle) {
     let (input_tx, input_rx) = mpsc::channel();
     let (control_tx, control_rx) = mpsc::channel();
+    let (emulator_action_tx, emulator_action_rx) = mpsc::channel();
     let framebuffer = Arc::new(Mutex::new(None));
     let frame_gen = Arc::new(AtomicU64::new(0));
     let status = Arc::new(Mutex::new(UiStatus::default()));
     let status_gen = Arc::new(AtomicU64::new(0));
+    let emulator_menu = Arc::new(Mutex::new(EmulatorMenuData::default()));
+    let emulator_menu_gen = Arc::new(AtomicU64::new(0));
     let vm_shutdown = Arc::new(AtomicBool::new(false));
 
     let host = UiHostHandle {
         input_tx,
         control_tx,
+        emulator_action_tx,
         framebuffer: Arc::clone(&framebuffer),
         frame_gen: Arc::clone(&frame_gen),
         status: Arc::clone(&status),
         status_gen: Arc::clone(&status_gen),
+        emulator_menu: Arc::clone(&emulator_menu),
+        emulator_menu_gen: Arc::clone(&emulator_menu_gen),
         vm_shutdown: Arc::clone(&vm_shutdown),
     };
 
     let vm = UiVmHandle {
         input_rx,
         control_rx,
+        emulator_action_rx,
         framebuffer,
         frame_gen,
         status,
         status_gen,
+        emulator_menu,
+        emulator_menu_gen,
         vm_shutdown,
     };
 

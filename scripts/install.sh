@@ -17,6 +17,7 @@ REPO="${ISOVM_REPO:-reprepo/Hypermachine}"
 RAM="auto"
 SKIP_IMAGES=0
 NO_NATIVE=0
+ALLOW_UNVERIFIED=0
 
 SCRIPT_DIR=""
 REPO_ROOT=""
@@ -36,9 +37,10 @@ Options:
   --bin-dir PATH    PATH symlink directory (default: ~/.local/bin)
   --ram SIZE        Default VM RAM size (default: auto = half of host RAM)
   --repo OWNER/REPO GitHub repository for release downloads (default: ${REPO})
-  --skip-images     Skip downloading/copying guest images
-  --no-native       Install without native Rust binary (Web/Python engine only)
-  -h, --help        Show this help message
+  --skip-images       Skip downloading/copying guest images
+  --no-native         Install without native Rust binary (Web/Python engine only)
+  --allow-unverified  Allow remote downloads when SHA256SUMS.txt or an entry is missing
+  -h, --help          Show this help message
 EOF
 }
 
@@ -56,9 +58,10 @@ while [ $# -gt 0 ]; do
     --repo)
       [ $# -ge 2 ] || { echo "error: --repo requires OWNER/REPO" >&2; exit 1; }
       REPO="$2"; shift 2 ;;
-    --skip-images) SKIP_IMAGES=1; shift ;;
-    --no-native)   NO_NATIVE=1; shift ;;
-    -h|--help)     usage; exit 0 ;;
+    --skip-images)      SKIP_IMAGES=1; shift ;;
+    --no-native)        NO_NATIVE=1; shift ;;
+    --allow-unverified) ALLOW_UNVERIFIED=1; shift ;;
+    -h|--help)          usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
   esac
 done
@@ -74,6 +77,7 @@ TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 
 RELEASE_JSON=""
+RELEASE_TAG=""
 SUMS_PATH=""
 RELEASE_EXTRACTED_DIR=""
 
@@ -85,6 +89,9 @@ ensure_release_metadata() {
   echo "      Fetching latest release metadata from GitHub (${REPO})..."
   curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" -o "${RELEASE_JSON}"
 
+  RELEASE_TAG="$(grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"[^"]+"' "${RELEASE_JSON}" \
+    | head -n 1 | sed -E 's/.*"tag_name"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/' || true)"
+
   local sums_url
   sums_url="$(grep -oE '"browser_download_url"[[:space:]]*:[[:space:]]*"https://[^"]+/SHA256SUMS\.txt"' "${RELEASE_JSON}" \
     | grep -oE 'https://[^"]+' | head -n 1 || true)"
@@ -92,7 +99,14 @@ ensure_release_metadata() {
     SUMS_PATH="${TMP_DIR}/SHA256SUMS.txt"
     curl -fsSL "${sums_url}" -o "${SUMS_PATH}"
   else
-    echo "      Warning: SHA256SUMS.txt not found in latest release of ${REPO}; skipping checksum verification." >&2
+    SUMS_PATH=""
+    if [ "${ALLOW_UNVERIFIED}" -eq 1 ]; then
+      echo "      Warning: SHA256SUMS.txt not found in latest release of ${REPO}; proceeding because --allow-unverified was specified." >&2
+    else
+      echo "error: SHA256SUMS.txt not found in latest release of ${REPO}." >&2
+      echo "Refusing to install unverified remote assets (pass --allow-unverified to override)." >&2
+      exit 1
+    fi
   fi
 }
 
@@ -102,15 +116,12 @@ find_release_asset_url() {
     | grep -oE 'https://[^"]+' | head -n 1 || true
 }
 
-verify_sha256_file() {
-  local file_path="$1"
-  local asset_name="$2"
+lookup_sha256_entry() {
+  local asset_name="$1"
   if [ -z "${SUMS_PATH}" ] || [ ! -f "${SUMS_PATH}" ]; then
     return 0
   fi
-
-  local expected_hash actual_hash=""
-  expected_hash="$(awk -v target="${asset_name}" '
+  awk -v target="${asset_name}" '
     {
       sub(/\r$/, "")
       if (length($1) == 64 && $1 ~ /^[0-9a-fA-F]+$/ && NF >= 2) {
@@ -123,20 +134,50 @@ verify_sha256_file() {
         }
       }
     }
-  ' "${SUMS_PATH}")"
+  ' "${SUMS_PATH}"
+}
+
+verify_sha256_file() {
+  local file_path="$1"
+  local asset_name="$2"
+  if [ -z "${SUMS_PATH}" ] || [ ! -f "${SUMS_PATH}" ]; then
+    if [ "${ALLOW_UNVERIFIED}" -eq 1 ]; then
+      echo "      Warning: SHA256SUMS.txt unavailable for ${asset_name}; proceeding because --allow-unverified was specified." >&2
+      return 0
+    fi
+    rm -f "${file_path}"
+    echo "error: SHA256SUMS.txt unavailable; refusing unverified asset ${asset_name} (pass --allow-unverified to override)." >&2
+    exit 1
+  fi
+
+  local expected_hash actual_hash=""
+  expected_hash="$(lookup_sha256_entry "${asset_name}")"
 
   if [ -z "${expected_hash}" ]; then
-    echo "      Warning: SHA256SUMS.txt did not contain an entry for ${asset_name}; skipping checksum verification." >&2
-    return 0
+    if [ "${ALLOW_UNVERIFIED}" -eq 1 ]; then
+      echo "      Warning: SHA256SUMS.txt did not contain an entry for ${asset_name}; proceeding because --allow-unverified was specified." >&2
+      return 0
+    fi
+    rm -f "${file_path}"
+    echo "error: SHA256SUMS.txt does not contain a checksum entry for ${asset_name}." >&2
+    echo "Refusing to install unverified remote asset (pass --allow-unverified to override)." >&2
+    exit 1
   fi
 
   if command -v sha256sum >/dev/null 2>&1; then
     actual_hash="$(sha256sum "${file_path}" | awk '{print tolower($1)}')"
   elif command -v shasum >/dev/null 2>&1; then
     actual_hash="$(shasum -a 256 "${file_path}" | awk '{print tolower($1)}')"
+  elif [ -n "${PYTHON_BIN}" ]; then
+    actual_hash="$("${PYTHON_BIN}" -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "${file_path}")"
   else
-    echo "      Warning: neither sha256sum nor shasum found; skipping SHA-256 verification." >&2
-    return 0
+    if [ "${ALLOW_UNVERIFIED}" -eq 1 ]; then
+      echo "      Warning: neither sha256sum nor shasum found; proceeding because --allow-unverified was specified." >&2
+      return 0
+    fi
+    rm -f "${file_path}"
+    echo "error: neither sha256sum nor shasum found; cannot verify SHA-256 for ${asset_name} (pass --allow-unverified to override)." >&2
+    exit 1
   fi
 
   if [ "${actual_hash}" = "${expected_hash}" ]; then
@@ -161,8 +202,56 @@ download_release_asset() {
     return 1
   fi
   asset_name="$(basename "${url}")"
-  curl -fSL "${url}" -o "${dest_path}"
+  if ! curl -fSL "${url}" -o "${dest_path}"; then
+    rm -f "${dest_path}"
+    echo "error: failed to download release asset ${asset_name} (${url})." >&2
+    exit 1
+  fi
   verify_sha256_file "${dest_path}" "${asset_name}"
+  return 0
+}
+
+download_release_or_tagged_file() {
+  local suffix_regex="$1"
+  local repo_rel_path="$2"
+  local dest_path="$3"
+  local required="${4:-1}"
+  local asset_name
+  asset_name="$(basename "${repo_rel_path}")"
+
+  if download_release_asset "${suffix_regex}" "${dest_path}"; then
+    return 0
+  fi
+
+  ensure_release_metadata
+  if [ -z "${RELEASE_TAG}" ] || [[ ! "${RELEASE_TAG}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    if [ "${required}" -eq 1 ]; then
+      echo "error: latest release of ${REPO} did not expose a valid tag_name for ${asset_name}." >&2
+      exit 1
+    fi
+    return 1
+  fi
+
+  if [ "${required}" -eq 0 ] && [ "${ALLOW_UNVERIFIED}" -eq 0 ]; then
+    if [ -z "$(lookup_sha256_entry "${asset_name}")" ]; then
+      echo "      Skipping optional ${asset_name} (not listed in SHA256SUMS.txt; pass --allow-unverified to fetch from tag ${RELEASE_TAG})." >&2
+      return 1
+    fi
+  fi
+
+  local tagged_url="https://raw.githubusercontent.com/${REPO}/${RELEASE_TAG}/${repo_rel_path}"
+  local tmp_file="${TMP_DIR}/${asset_name}.download"
+  if ! curl -fsSL "${tagged_url}" -o "${tmp_file}"; then
+    rm -f "${tmp_file}"
+    if [ "${required}" -eq 1 ]; then
+      echo "error: failed to download ${asset_name} from release tag ${RELEASE_TAG} (${tagged_url})." >&2
+      exit 1
+    fi
+    return 1
+  fi
+
+  verify_sha256_file "${tmp_file}" "${asset_name}"
+  mv -f "${tmp_file}" "${dest_path}"
   return 0
 }
 
@@ -250,7 +339,7 @@ if [ -n "${REPO_ROOT}" ] && [ -f "${REPO_ROOT}/installer/isovm.sh" ]; then
 elif [ -n "${RELEASE_EXTRACTED_DIR}" ] && [ -f "${RELEASE_EXTRACTED_DIR}/isovm.sh" ]; then
   cp -f "${RELEASE_EXTRACTED_DIR}/isovm.sh" "${INSTALL_DIR}/isovm.sh"
 else
-  curl -fsSL "https://raw.githubusercontent.com/${REPO}/main/installer/isovm.sh" -o "${INSTALL_DIR}/isovm.sh"
+  download_release_or_tagged_file "/isovm\\.sh" "installer/isovm.sh" "${INSTALL_DIR}/isovm.sh" 1
 fi
 chmod +x "${INSTALL_DIR}/isovm.sh"
 
@@ -290,6 +379,8 @@ else
     chmod +x "${INSTALL_DIR}/scripts/setup-x86.sh"
   elif [ -n "${RELEASE_EXTRACTED_DIR}" ] && [ -f "${RELEASE_EXTRACTED_DIR}/setup-x86.sh" ]; then
     cp -f "${RELEASE_EXTRACTED_DIR}/setup-x86.sh" "${INSTALL_DIR}/scripts/setup-x86.sh"
+    chmod +x "${INSTALL_DIR}/scripts/setup-x86.sh"
+  elif download_release_or_tagged_file "/setup-x86\\.sh" "scripts/setup-x86.sh" "${INSTALL_DIR}/scripts/setup-x86.sh" 0; then
     chmod +x "${INSTALL_DIR}/scripts/setup-x86.sh"
   fi
 fi
@@ -347,25 +438,21 @@ VM_DIR="${INSTALL_DIR}/vms/default"
 VM_TOML="${VM_DIR}/vm.toml"
 DISK_IMG="${VM_DIR}/disk.isodisk"
 
-if [ -x "${INSTALL_DIR}/bin/isovm" ]; then
-  if [ ! -f "${VM_TOML}" ]; then
-    "${INSTALL_DIR}/bin/isovm" --ram "${RAM}" init "${VM_DIR}"
-  elif [ ! -f "${DISK_IMG}" ]; then
-    "${INSTALL_DIR}/bin/isovm" disk create "${DISK_IMG}" --size-gb 16
+write_default_vm_toml() {
+  local target="$1"
+  local ram_arg="$2"
+  local ram_upper="${ram_arg^^}"
+  ram_upper="${ram_upper// /}"
+  local ram_toml_val
+  if [ "${ram_upper}" = "AUTO" ] || [ -z "${ram_upper}" ]; then
+    ram_toml_val='"auto"'
+  else
+    ram_toml_val="$(parse_ram_to_mb "${ram_arg}")"
   fi
-elif [ -n "${PYTHON_BIN}" ] && [ -f "${INSTALL_DIR}/isovm.py" ]; then
-  if [ ! -f "${VM_TOML}" ]; then
-    "${PYTHON_BIN}" "${INSTALL_DIR}/isovm.py" init "${VM_DIR}" --ram "${RAM}" --disk-size-gb 16
-  elif [ ! -f "${DISK_IMG}" ]; then
-    "${PYTHON_BIN}" "${INSTALL_DIR}/isovm.py" disk create "${DISK_IMG}" --size-gb 16
-  fi
-else
-  if [ ! -f "${VM_TOML}" ]; then
-    RAM_MB="$(parse_ram_to_mb "${RAM}")"
-    cat << EOF > "${VM_TOML}"
+  cat << EOF > "${target}"
 [vm]
 name = "default"
-ram_mb = ${RAM_MB}
+ram_mb = ${ram_toml_val}
 cpu_mode = "jit"
 backend = "rv64"
 
@@ -382,8 +469,20 @@ height = 768
 enabled = true
 two_process = true
 EOF
+}
+
+if [ ! -f "${VM_TOML}" ]; then
+  write_default_vm_toml "${VM_TOML}" "${RAM}"
+fi
+
+if [ ! -f "${DISK_IMG}" ]; then
+  if [ -x "${INSTALL_DIR}/bin/isovm" ]; then
+    "${INSTALL_DIR}/bin/isovm" disk create "${DISK_IMG}" --size-gb 16
+  elif [ -n "${PYTHON_BIN}" ] && [ -f "${INSTALL_DIR}/isovm.py" ]; then
+    "${PYTHON_BIN}" "${INSTALL_DIR}/isovm.py" disk create "${DISK_IMG}" --size-gb 16
+  else
+    echo "      Warning: neither bin/isovm nor Python 3 found; disk.isodisk will be created on first launch." >&2
   fi
-  echo "      Warning: neither bin/isovm nor Python 3 found; disk.isodisk will be created on first launch." >&2
 fi
 
 # ---------------------------------------------------------------------------

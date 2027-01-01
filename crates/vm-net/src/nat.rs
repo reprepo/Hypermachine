@@ -704,7 +704,7 @@ impl UserNet {
             {
                 let rel = guest_seq.wrapping_sub(flow.guest_next_seq) as i32;
                 if rel <= 0 {
-                    let skip = (-rel) as usize;
+                    let skip = rel.unsigned_abs() as usize;
                     if skip < tcp_repr.payload.len() {
                         let new_data = &tcp_repr.payload[skip..];
                         let avail = MAX_TCP_TX_BUF_BYTES.saturating_sub(flow.tx_buf.len());

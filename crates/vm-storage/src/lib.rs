@@ -9,8 +9,11 @@ pub use cow_disk::{
 };
 pub use snapshot::{
     inspect_snapshot, inspect_snapshot_from_bytes, load_snapshot, load_snapshot_from_bytes,
-    save_snapshot, save_snapshot_to_vec, SnapshotData, SnapshotHeader, SnapshotStats,
-    ISOSNAP_MAGIC, ISOSNAP_VERSION, PAGE_SIZE,
+    load_snapshot_from_bytes_into_ram, load_snapshot_into_ram, save_snapshot,
+    save_snapshot_from_slice, save_snapshot_from_slice_with_meta, save_snapshot_to_vec,
+    save_snapshot_to_vec_from_slice, save_snapshot_to_vec_from_slice_with_meta, SnapshotData,
+    SnapshotHeader, SnapshotStats, ISOSNAP_MAGIC, ISOSNAP_VERSION, MAX_SNAPSHOT_RAM_BYTES,
+    MAX_SNAPSHOT_STATE_BYTES, PAGE_SIZE,
 };
 
 /// Errors returned by storage and snapshot operations.

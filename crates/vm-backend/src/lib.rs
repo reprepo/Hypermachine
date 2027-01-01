@@ -12,11 +12,11 @@ use thiserror::Error;
 pub use qemu_backend::{
     build_qemu_args, build_qemu_args_with_sockets, build_qemu_args_with_tpm, create_x86_disk,
     detect_disk_format, ensure_persistent_ovmf_vars, escape_qemu_value, find_ovmf_pair_for_profile,
-    probe_x86_host, resolve_accel, resolve_qemu_binary, validate_vnc_addr, DiskBus, FirmwareMode,
-    GuestOs, NicModel, QemuAccel, QemuConfig, QemuDisplay, QemuTcgBackend, WindowsProfile,
-    X86HostCapabilities,
+    is_legacy_pc_machine, probe_x86_host, resolve_accel, resolve_qemu_binary, validate_vnc_addr,
+    DiskBus, FirmwareMode, GuestOs, NicModel, QemuAccel, QemuConfig, QemuDisplay, QemuTcgBackend,
+    WindowsProfile, X86HostCapabilities,
 };
-pub use rv64_backend::{InMemoryImages, MachineStateSnapshot, Rv64Backend};
+pub use rv64_backend::{InMemoryImages, MachineStateSnapshot, Rv64Backend, MAX_DISPLAY_DIM};
 pub use rv64_core::CpuMode;
 pub use vm_net::NetConfig;
 

@@ -212,7 +212,9 @@ impl CowDisk {
     /// Create a new CoW delta `.isodisk` backed by `backing_path`.
     ///
     /// The backing image is opened read-only to verify its format and inherit its
-    /// virtual capacity.
+    /// virtual capacity. Relative `backing_path` inputs are normalized relative to
+    /// `delta_path`'s parent directory so reopening the delta works from any working
+    /// directory.
     pub fn create_delta(
         delta_path: impl AsRef<Path>,
         backing_path: impl AsRef<Path>,
@@ -226,24 +228,74 @@ impl CowDisk {
             ));
         }
 
-        let backing_str = backing_path.to_str().ok_or_else(|| {
+        let backing_input_str = backing_path.to_str().ok_or_else(|| {
             StorageError::CorruptImage("backing path is not valid UTF-8".into())
         })?;
-        if backing_str.len() > MAX_BACKING_PATH_LEN {
+
+        // Resolve existing backing file: prefer CWD-relative / absolute path when it exists,
+        // falling back to delta-parent-relative resolution for callers passing a stored relative path.
+        let resolved_backing = if backing_path.is_absolute() || backing_path.exists() {
+            backing_path.to_path_buf()
+        } else {
+            resolve_backing_path(delta_path, backing_input_str)
+        };
+        let canonical_backing = std::fs::canonicalize(&resolved_backing)?;
+
+        // Determine canonical parent directory and canonical target path for `delta_path`
+        // BEFORE creating/truncating `delta_path` so path aliases (`.`, `..`, symlinks,
+        // hardlinks) pointing at the backing disk can never destroy it.
+        let delta_file_name = delta_path.file_name().ok_or_else(|| {
+            StorageError::CorruptImage("delta path must include a file name".into())
+        })?;
+        let delta_parent_raw = match delta_path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let canonical_delta_parent = std::fs::canonicalize(delta_parent_raw)?;
+        let canonical_delta = if delta_path.exists() {
+            std::fs::canonicalize(delta_path)?
+        } else {
+            canonical_delta_parent.join(delta_file_name)
+        };
+
+        if canonical_delta == canonical_backing || is_same_file_unix(delta_path, &canonical_backing)
+        {
+            return Err(StorageError::CorruptImage(
+                "delta path must not refer to the same file as backing path".into(),
+            ));
+        }
+
+        // Preserve absolute backing paths as-is; rewrite relative backing paths relative to
+        // `delta_path`'s parent directory so `CowDisk::open` works from any later CWD.
+        let stored_backing_str = if backing_path.is_absolute() {
+            backing_input_str.to_owned()
+        } else {
+            let rel_path = relative_path_from(&canonical_delta_parent, &canonical_backing)
+                .unwrap_or_else(|| canonical_backing.clone());
+            rel_path
+                .to_str()
+                .ok_or_else(|| {
+                    StorageError::CorruptImage(
+                        "computed relative backing path is not valid UTF-8".into(),
+                    )
+                })?
+                .to_owned()
+        };
+
+        if stored_backing_str.len() > MAX_BACKING_PATH_LEN {
             return Err(StorageError::BackingPathTooLong {
-                len: backing_str.len(),
+                len: stored_backing_str.len(),
                 max: MAX_BACKING_PATH_LEN,
             });
         }
 
-        let resolved = resolve_backing_path(delta_path, backing_str);
-        let backing = Self::open_with_depth(&resolved, true, 1)?;
+        let backing = Self::open_with_depth(&canonical_backing, true, 1)?;
         let virtual_size = backing.size_bytes();
 
         Self::create_internal(
             delta_path,
             virtual_size,
-            Some(backing_str.to_owned()),
+            Some(stored_backing_str),
             Some(Box::new(backing)),
         )
     }
@@ -1018,6 +1070,54 @@ fn check_bounds(offset: u64, len: usize, size: u64) -> Result<(), StorageError> 
     Ok(())
 }
 
+fn is_same_file_unix(path_a: &Path, path_b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(meta_a), Ok(meta_b)) = (std::fs::metadata(path_a), std::fs::metadata(path_b)) {
+            return meta_a.dev() == meta_b.dev() && meta_a.ino() == meta_b.ino();
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path_a, path_b);
+        false
+    }
+}
+
+/// Compute a relative path from canonical directory `from_dir` to canonical file `to_file`.
+/// Returns `None` if the two paths do not share the same root/prefix (e.g. different drive letters).
+fn relative_path_from(from_dir: &Path, to_file: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+
+    let from_comps: Vec<Component<'_>> = from_dir.components().collect();
+    let to_comps: Vec<Component<'_>> = to_file.components().collect();
+
+    let mut common = 0usize;
+    while common < from_comps.len()
+        && common < to_comps.len()
+        && from_comps[common] == to_comps[common]
+    {
+        common += 1;
+    }
+
+    if common == 0 {
+        return None;
+    }
+
+    let mut rel = PathBuf::new();
+    for comp in &from_comps[common..] {
+        if matches!(comp, Component::Normal(_)) {
+            rel.push(Component::ParentDir);
+        }
+    }
+    for comp in &to_comps[common..] {
+        rel.push(comp.as_os_str());
+    }
+    Some(rel)
+}
+
 fn resolve_backing_path(disk_path: &Path, stored_backing: &str) -> PathBuf {
     let bp = PathBuf::from(stored_backing);
     if bp.is_absolute() {
@@ -1319,5 +1419,121 @@ mod tests {
             assert!(ro.is_read_only());
             assert!(matches!(ro.write_at(0, &[0]), Err(StorageError::ReadOnly)));
         }
+    }
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let pid = std::process::id();
+            let path = std::env::temp_dir().join(format!("isovm_cow_dir_{label}_{pid}_{id}"));
+            std::fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn create_delta_rejects_path_aliases_and_preserves_base_disk() {
+        let dir = TempDir::new("alias");
+        let sub = dir.path.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let base_path = dir.path.join("base.isodisk");
+
+        let sentinel = b"CRITICAL_BASE_IMAGE_SENTINEL_1234";
+        {
+            let mut base = CowDisk::create(&base_path, 4 * BLOCK_SIZE as u64).unwrap();
+            base.write_at(512, sentinel).unwrap();
+            base.flush().unwrap();
+        }
+
+        // 1. Dot-segment alias: dir/./base.isodisk
+        let dot_alias = dir.path.join(".").join("base.isodisk");
+        assert!(matches!(
+            CowDisk::create_delta(&dot_alias, &base_path),
+            Err(StorageError::CorruptImage(_))
+        ));
+
+        // 2. Parent-segment alias: dir/sub/../base.isodisk
+        let parent_alias = sub.join("..").join("base.isodisk");
+        assert!(matches!(
+            CowDisk::create_delta(&parent_alias, &base_path),
+            Err(StorageError::CorruptImage(_))
+        ));
+
+        // 3. Symlink and hardlink aliases (Unix)
+        #[cfg(unix)]
+        {
+            let sym_alias = dir.path.join("sym_base.isodisk");
+            std::os::unix::fs::symlink(&base_path, &sym_alias).unwrap();
+            assert!(matches!(
+                CowDisk::create_delta(&sym_alias, &base_path),
+                Err(StorageError::CorruptImage(_))
+            ));
+
+            let hard_alias = dir.path.join("hard_base.isodisk");
+            std::fs::hard_link(&base_path, &hard_alias).unwrap();
+            assert!(matches!(
+                CowDisk::create_delta(&hard_alias, &base_path),
+                Err(StorageError::CorruptImage(_))
+            ));
+        }
+
+        // Verify base disk was NOT truncated or modified by any alias rejection.
+        let mut base = CowDisk::open_readonly(&base_path).unwrap();
+        let mut verify = vec![0u8; sentinel.len()];
+        base.read_at(512, &mut verify).unwrap();
+        assert_eq!(&verify, sentinel);
+    }
+
+    #[test]
+    fn create_delta_stores_delta_relative_backing_path_for_any_cwd() {
+        let root = TempDir::new("rel_backing");
+        let sub_a = root.path.join("sub_a");
+        let sub_b = root.path.join("sub_b");
+        let other = root.path.join("other");
+        std::fs::create_dir_all(&sub_a).unwrap();
+        std::fs::create_dir_all(&sub_b).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+
+        let base_abs = sub_a.join("base.isodisk");
+        let sentinel = b"BASE_FROM_SUB_A";
+        {
+            let mut base = CowDisk::create(&base_abs, 2 * BLOCK_SIZE as u64).unwrap();
+            base.write_at(0, sentinel).unwrap();
+            base.flush().unwrap();
+        }
+
+        struct CwdGuard(PathBuf);
+        impl Drop for CwdGuard {
+            fn drop(&mut self) {
+                let _ = std::env::set_current_dir(&self.0);
+            }
+        }
+        let _cwd_guard = CwdGuard(std::env::current_dir().unwrap());
+
+        std::env::set_current_dir(&root.path).unwrap();
+        {
+            let delta =
+                CowDisk::create_delta(Path::new("sub_b/delta.isodisk"), Path::new("sub_a/base.isodisk"))
+                    .unwrap();
+            let expected_rel = PathBuf::from("..").join("sub_a").join("base.isodisk");
+            assert_eq!(delta.backing_path(), Some(expected_rel.as_path()));
+        }
+
+        // Switch to an unrelated working directory and reopen the delta -> must still find base!
+        std::env::set_current_dir(&other).unwrap();
+        let mut reopened = CowDisk::open(sub_b.join("delta.isodisk")).unwrap();
+        let mut buf = vec![0u8; sentinel.len()];
+        reopened.read_at(0, &mut buf).unwrap();
+        assert_eq!(&buf, sentinel);
     }
 }

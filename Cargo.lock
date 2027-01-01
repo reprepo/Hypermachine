@@ -852,6 +852,7 @@ dependencies = [
  "thiserror 2.0.28",
  "toml",
  "vm-backend",
+ "vm-emulator",
  "vm-sandbox",
  "vm-storage",
  "vm-ui",
@@ -2066,6 +2067,16 @@ dependencies = [
  "thiserror 2.0.28",
  "vm-net",
  "vm-storage",
+]
+
+[[package]]
+name = "vm-emulator"
+version = "0.3.2"
+dependencies = [
+ "libc",
+ "serde",
+ "thiserror 2.0.28",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

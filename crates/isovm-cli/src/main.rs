@@ -8,22 +8,54 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use clap::{Args, Parser, Subcommand};
-use config::{default_host_half_ram_mb, parse_ram_mb, VmConfigFile};
+use config::{
+    default_host_half_ram_mb, parse_ram_mb, VmConfigFile, MAX_CPUS, MIN_CPUS, MIN_DISPLAY_DIM,
+};
 use vm_backend::{
-    create_x86_disk, find_ovmf_pair_for_profile, probe_x86_host, resolve_accel, CpuMode, DiskBus,
-    FirmwareMode, GuestOs, NetConfig, NicModel, QemuAccel, QemuConfig, QemuTcgBackend, Rv64Backend,
-    Rv64Config, VmBackend, WindowsProfile,
+    create_x86_disk, find_ovmf_pair_for_profile, is_legacy_pc_machine, probe_x86_host,
+    resolve_accel, validate_vnc_addr, CpuMode, DiskBus, FirmwareMode, GuestOs, NetConfig, NicModel,
+    QemuAccel, QemuConfig, QemuTcgBackend, Rv64Backend, Rv64Config, VmBackend, WindowsProfile,
+    MAX_DISPLAY_DIM,
+};
+use vm_emulator::{
+    probe_all_consoles, run_setup_installer, ConsoleId, EmbeddedEmulatorProcess, EmulatorPaths,
+    GamepadReader, LibretroSession, ParentWindowHandle, RetroPadState,
 };
 use vm_sandbox::SandboxConfig;
 use vm_storage::{CowDisk, RawDisk, ISODISK_MAGIC};
 use vm_ui::{
-    ControlAction, Framebuffer, InputEvent, MouseButton, ScaleMode, SerialEscapeDecoder, UiStatus,
-    WindowConfig,
+    ControlAction, EmulatorAction, EmulatorConsoleItem, EmulatorMenuData, EmulatorRomItem,
+    Framebuffer, InputEvent, MouseButton, ScaleMode, SerialEscapeDecoder, UiStatus, WindowConfig,
 };
 
 const BTN_LEFT: u16 = 0x110;
 const BTN_RIGHT: u16 = 0x111;
 const BTN_MIDDLE: u16 = 0x112;
+
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
+    SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+#[cfg(unix)]
+fn install_shutdown_signal_handlers() {
+    SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = handle_shutdown_signal as *const () as usize;
+        libc::sigemptyset(&mut sa.sa_mask);
+        sa.sa_flags = 0;
+        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+    }
+}
+
+#[cfg(not(unix))]
+fn install_shutdown_signal_handlers() {
+    SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -56,6 +88,9 @@ enum Commands {
         /// Initial sparse CoW disk size in GiB (0 to skip creating disk.isodisk)
         #[arg(long, default_value_t = 16)]
         disk_size_gb: u64,
+        /// Overwrite existing vm.toml and disk.isodisk if they already exist
+        #[arg(long)]
+        force: bool,
     },
     /// Check x86_64 host support or initialize Windows 10/11/Legacy VM profiles
     Windows {
@@ -71,6 +106,11 @@ enum Commands {
     Snapshot {
         #[command(subcommand)]
         action: SnapshotCommands,
+    },
+    /// Manage and run portable game console emulators (NES/SNES/GB/GBA/N64/PS1/GC/PS2/PS3)
+    Emulators {
+        #[command(subcommand)]
+        action: EmulatorsCommands,
     },
     /// Boot and run the virtual machine
     Run(RunArgs),
@@ -115,6 +155,9 @@ enum WindowsCommands {
         /// Configure VNC display address (e.g. 127.0.0.1:0)
         #[arg(long)]
         vnc: Option<String>,
+        /// Explicitly enable software TPM 2.0 (Unix hosts with swtpm)
+        #[arg(long)]
+        tpm: bool,
         /// Disable software TPM 2.0 even on the win11 profile
         #[arg(long)]
         no_tpm: bool,
@@ -152,6 +195,34 @@ enum SnapshotCommands {
     Inspect {
         /// Snapshot file path (.isosnap)
         path: PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum EmulatorsCommands {
+    /// List all 9 portable consoles, installation status, engine paths, ROM counts, and BIOS status
+    List,
+    /// Download and install portable emulator cores and binaries via scripts/setup-emulators.py
+    Setup {
+        /// Target to install (all, nes, snes, gb, gba, n64, ps1, dolphin/gamecube, pcsx2/ps2, rpcs3/ps3)
+        #[arg(long, default_value = "all")]
+        target: String,
+    },
+    /// Launch a console ROM directly inside the Hypermachine GUI window (no VM boot required)
+    Run {
+        /// Console ID (nes, snes, gb, gba, n64, ps1, gamecube, ps2, ps3)
+        console: String,
+        /// Path to the ROM or disc image file
+        rom: PathBuf,
+        /// Start in fullscreen mode
+        #[arg(long)]
+        fullscreen: bool,
+        /// Display scaling mode: fit, fill, or native (1:1)
+        #[arg(long)]
+        scale: Option<String>,
+        /// Show live performance HUD overlay
+        #[arg(long)]
+        hud: bool,
     },
 }
 
@@ -338,6 +409,8 @@ impl ResolvedRun {
             two_process_isolation: self.sandbox_enabled
                 && self.sandbox_two_process
                 && !self.single_process,
+            restrict_ui: self.headless,
+            low_integrity: false,
         }
     }
 }
@@ -437,8 +510,12 @@ fn resolve_run(
 
     let width = args.width.unwrap_or(cfg.display.width);
     let height = args.height.unwrap_or(cfg.display.height);
-    if width == 0 || height == 0 {
-        return Err("display width and height must be greater than zero".to_string());
+    if !(MIN_DISPLAY_DIM..=MAX_DISPLAY_DIM).contains(&width)
+        || !(MIN_DISPLAY_DIM..=MAX_DISPLAY_DIM).contains(&height)
+    {
+        return Err(format!(
+            "display dimensions {width}x{height} out of allowed range ({MIN_DISPLAY_DIM}..={MAX_DISPLAY_DIM})"
+        ));
     }
 
     let scale_str = args.scale.as_deref().unwrap_or(&cfg.display.scale_mode);
@@ -483,8 +560,10 @@ fn resolve_run(
     });
 
     let cpus = args.cpus.unwrap_or(cfg.vm.cpus);
-    if cpus == 0 {
-        return Err("cpus must be at least 1".to_string());
+    if !(MIN_CPUS..=MAX_CPUS).contains(&cpus) {
+        return Err(format!(
+            "cpus {cpus} out of allowed range ({MIN_CPUS}..={MAX_CPUS})"
+        ));
     }
 
     let accel_str = args.accel.as_deref().unwrap_or(&cfg.vm.accel);
@@ -950,6 +1029,10 @@ fn run_headless(mut backend: Box<dyn VmBackend>, snapshot_dir: &Path) -> Result<
                         }
                         let _ = io::stderr().flush();
                     }
+                    ControlAction::RefreshEmulators
+                    | ControlAction::StopEmulator
+                    | ControlAction::ToggleMute
+                    | ControlAction::WindowGeometry { .. } => {}
                 }
             }
             if quit {
@@ -987,6 +1070,168 @@ fn run_headless(mut backend: Box<dyn VmBackend>, snapshot_dir: &Path) -> Result<
     Ok(())
 }
 
+enum ActiveEmulator {
+    Libretro {
+        console: ConsoleId,
+        rom_path: PathBuf,
+        session: LibretroSession,
+        kb_pad: RetroPadState,
+        gamepad: GamepadReader,
+        next_frame_at: Instant,
+    },
+    Embedded {
+        console: ConsoleId,
+        rom_path: PathBuf,
+        process: EmbeddedEmulatorProcess,
+    },
+}
+
+impl ActiveEmulator {
+    fn console(&self) -> ConsoleId {
+        match self {
+            ActiveEmulator::Libretro { console, .. } => *console,
+            ActiveEmulator::Embedded { console, .. } => *console,
+        }
+    }
+
+    fn rom_name(&self) -> String {
+        let p = match self {
+            ActiveEmulator::Libretro { rom_path, .. } => rom_path,
+            ActiveEmulator::Embedded { rom_path, .. } => rom_path,
+        };
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("ROM")
+            .to_string()
+    }
+
+    fn state_file_path(&self, paths: &EmulatorPaths) -> PathBuf {
+        let p = match self {
+            ActiveEmulator::Libretro { rom_path, .. } => rom_path,
+            ActiveEmulator::Embedded { rom_path, .. } => rom_path,
+        };
+        let stem = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("quick");
+        paths
+            .states_dir(self.console())
+            .join(format!("{stem}.state"))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct HostWindowGeom {
+    parent: ParentWindowHandle,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    received: bool,
+}
+
+impl Default for HostWindowGeom {
+    fn default() -> Self {
+        Self {
+            parent: ParentWindowHandle::None,
+            x: 0,
+            y: vm_ui::TOOLBAR_HEIGHT as i32,
+            width: 1024,
+            height: 768,
+            received: false,
+        }
+    }
+}
+
+fn build_emulator_menu_data(
+    paths: &EmulatorPaths,
+    active: Option<&ActiveEmulator>,
+    installing: bool,
+    muted: bool,
+    banner: String,
+) -> EmulatorMenuData {
+    let statuses = probe_all_consoles(paths);
+    let consoles = statuses
+        .into_iter()
+        .map(|st| EmulatorConsoleItem {
+            id: st.id.as_str().to_string(),
+            name: st.name,
+            engine_label: st.id.engine_label().to_string(),
+            installed: st.installed,
+            engine_path: st.engine_path.map(|p| p.display().to_string()),
+            bios_required: st.bios_required,
+            bios_found: !st.bios_files.is_empty(),
+            bios_hint: st.id.bios_hint().to_string(),
+            roms: st
+                .roms
+                .into_iter()
+                .map(|r| EmulatorRomItem {
+                    name: r.name,
+                    path: r.path.display().to_string(),
+                    size_bytes: r.size_bytes,
+                })
+                .collect(),
+        })
+        .collect();
+
+    EmulatorMenuData {
+        consoles,
+        active_console: active.map(|a| a.console().display_name().to_string()),
+        active_rom: active.map(|a| a.rom_name()),
+        status_banner: banner,
+        installing,
+        muted,
+    }
+}
+
+fn launch_emulator_session(
+    paths: &EmulatorPaths,
+    console: ConsoleId,
+    rom_path: &Path,
+    geom: HostWindowGeom,
+    muted: bool,
+) -> Result<ActiveEmulator, String> {
+    let engine_path = paths.find_engine(console).ok_or_else(|| {
+        format!(
+            "{} engine not installed (run `isovm emulators setup --target {}` or click Install in the Emulators menu)",
+            console.display_name(),
+            console.setup_target()
+        )
+    })?;
+
+    if console.is_libretro() {
+        let sys_dir = paths.bios_dir_for_console(console);
+        let save_dir = paths.saves_dir(console);
+        let mut session = LibretroSession::load(&engine_path, rom_path, &sys_dir, &save_dir)
+            .map_err(|e| format!("failed to start {}: {e}", console.display_name()))?;
+        session.set_muted(muted);
+        Ok(ActiveEmulator::Libretro {
+            console,
+            rom_path: rom_path.to_path_buf(),
+            session,
+            kb_pad: RetroPadState::default(),
+            gamepad: GamepadReader::new(),
+            next_frame_at: Instant::now(),
+        })
+    } else {
+        let rect = (geom.x, geom.y, geom.width.max(320), geom.height.max(200));
+        let process = EmbeddedEmulatorProcess::spawn(
+            console,
+            &engine_path,
+            rom_path,
+            paths,
+            geom.parent,
+            rect,
+        )
+        .map_err(|e| format!("failed to start {}: {e}", console.display_name()))?;
+        Ok(ActiveEmulator::Embedded {
+            console,
+            rom_path: rom_path.to_path_buf(),
+            process,
+        })
+    }
+}
+
 fn run_gui(
     mut backend: Box<dyn VmBackend>,
     vm_name: String,
@@ -1010,6 +1255,15 @@ fn run_gui(
         last_message: "Running".to_string(),
     });
 
+    let emu_paths = EmulatorPaths::detect();
+    ui_vm.update_emulator_menu(build_emulator_menu_data(
+        &emu_paths,
+        None,
+        false,
+        false,
+        "Ready".to_string(),
+    ));
+
     let live_snap_path = snapshot_dir.join("live.isosnap");
 
     let vm_thread = thread::Builder::new()
@@ -1018,36 +1272,103 @@ fn run_gui(
             let mut stdout = io::stdout();
             let mut last_mips_instant = Instant::now();
             let mut last_insns = backend.total_instructions();
+            let mut active_emu: Option<ActiveEmulator> = None;
+            let mut win_geom = HostWindowGeom {
+                width,
+                height,
+                ..HostWindowGeom::default()
+            };
+            let mut emu_muted = false;
+            let mut emu_installing = false;
+            let mut install_rx: Option<mpsc::Receiver<Result<String, String>>> = None;
 
             while !stop_worker.load(Ordering::Acquire) {
+                // Check if background portable emulator installer finished.
+                if let Some(rx) = &install_rx {
+                    if let Ok(res) = rx.try_recv() {
+                        emu_installing = false;
+                        install_rx = None;
+                        let banner = match res {
+                            Ok(msg) => {
+                                let first_line = msg.lines().last().unwrap_or("Installed").to_string();
+                                ui_vm.modify_status(|s| s.last_message = first_line.clone());
+                                first_line
+                            }
+                            Err(err) => {
+                                ui_vm.modify_status(|s| s.last_message = format!("Install err: {err}"));
+                                format!("Install failed: {err}")
+                            }
+                        };
+                        ui_vm.update_emulator_menu(build_emulator_menu_data(
+                            &emu_paths,
+                            active_emu.as_ref(),
+                            emu_installing,
+                            emu_muted,
+                            banner,
+                        ));
+                    }
+                }
+
                 let mut should_quit = false;
                 for action in ui_vm.drain_controls() {
                     match action {
                         ControlAction::SaveSnapshot => {
-                            let msg = if let Err(e) = std::fs::create_dir_all(&snapshot_dir) {
-                                format!("Snapshot dir error: {e}")
+                            if let Some(emu) = active_emu.as_mut() {
+                                let state_path = emu.state_file_path(&emu_paths);
+                                let msg = match emu {
+                                    ActiveEmulator::Libretro { session, .. } => {
+                                        match session.save_state(&state_path) {
+                                            Ok(()) => "Emu state saved".to_string(),
+                                            Err(e) => format!("Emu save err: {e}"),
+                                        }
+                                    }
+                                    ActiveEmulator::Embedded { .. } => {
+                                        "Use emulator hotkey for 3D save state".to_string()
+                                    }
+                                };
+                                ui_vm.modify_status(|s| s.last_message = msg);
                             } else {
-                                match backend.save_snapshot(&live_snap_path) {
-                                    Ok(()) => "Snapshot saved".to_string(),
-                                    Err(e) => format!("Save failed: {e}"),
-                                }
-                            };
-                            ui_vm.modify_status(|s| s.last_message = msg);
+                                let msg = if let Err(e) = std::fs::create_dir_all(&snapshot_dir) {
+                                    format!("Snapshot dir error: {e}")
+                                } else {
+                                    match backend.save_snapshot(&live_snap_path) {
+                                        Ok(()) => "Snapshot saved".to_string(),
+                                        Err(e) => format!("Save failed: {e}"),
+                                    }
+                                };
+                                ui_vm.modify_status(|s| s.last_message = msg);
+                            }
                         }
                         ControlAction::LoadSnapshot => {
-                            let msg = match backend.load_snapshot(&live_snap_path) {
-                                Ok(()) => {
-                                    last_insns = backend.total_instructions();
-                                    last_mips_instant = Instant::now();
-                                    "Snapshot restored".to_string()
-                                }
-                                Err(e) => format!("Restore failed: {e}"),
-                            };
-                            let ram_mb = backend.ram_bytes() / (1024 * 1024);
-                            ui_vm.modify_status(|s| {
-                                s.ram_mb = ram_mb;
-                                s.last_message = msg;
-                            });
+                            if let Some(emu) = active_emu.as_mut() {
+                                let state_path = emu.state_file_path(&emu_paths);
+                                let msg = match emu {
+                                    ActiveEmulator::Libretro { session, .. } => {
+                                        match session.load_state(&state_path) {
+                                            Ok(()) => "Emu state loaded".to_string(),
+                                            Err(e) => format!("Emu load err: {e}"),
+                                        }
+                                    }
+                                    ActiveEmulator::Embedded { .. } => {
+                                        "Use emulator hotkey for 3D load state".to_string()
+                                    }
+                                };
+                                ui_vm.modify_status(|s| s.last_message = msg);
+                            } else {
+                                let msg = match backend.load_snapshot(&live_snap_path) {
+                                    Ok(()) => {
+                                        last_insns = backend.total_instructions();
+                                        last_mips_instant = Instant::now();
+                                        "Snapshot restored".to_string()
+                                    }
+                                    Err(e) => format!("Restore failed: {e}"),
+                                };
+                                let ram_mb = backend.ram_bytes() / (1024 * 1024);
+                                ui_vm.modify_status(|s| {
+                                    s.ram_mb = ram_mb;
+                                    s.last_message = msg;
+                                });
+                            }
                         }
                         ControlAction::ToggleNetwork => {
                             let next = !backend.is_network_enabled();
@@ -1062,15 +1383,94 @@ fn run_gui(
                             });
                         }
                         ControlAction::Reset => {
-                            let msg = match backend.reset() {
-                                Ok(()) => {
-                                    last_insns = 0;
-                                    last_mips_instant = Instant::now();
-                                    "VM reset".to_string()
-                                }
-                                Err(e) => format!("Reset failed: {e}"),
+                            if let Some(emu) = active_emu.as_mut() {
+                                let msg = match emu {
+                                    ActiveEmulator::Libretro { session, .. } => {
+                                        session.reset();
+                                        "Emulator reset".to_string()
+                                    }
+                                    ActiveEmulator::Embedded { .. } => {
+                                        "3D emulator running (Stop & relaunch to reset)".to_string()
+                                    }
+                                };
+                                ui_vm.modify_status(|s| s.last_message = msg);
+                            } else {
+                                let msg = match backend.reset() {
+                                    Ok(()) => {
+                                        last_insns = 0;
+                                        last_mips_instant = Instant::now();
+                                        "VM reset".to_string()
+                                    }
+                                    Err(e) => format!("Reset failed: {e}"),
+                                };
+                                ui_vm.modify_status(|s| s.last_message = msg);
+                            }
+                        }
+                        ControlAction::RefreshEmulators => {
+                            ui_vm.update_emulator_menu(build_emulator_menu_data(
+                                &emu_paths,
+                                active_emu.as_ref(),
+                                emu_installing,
+                                emu_muted,
+                                "Refreshed".to_string(),
+                            ));
+                        }
+                        ControlAction::StopEmulator => {
+                            if active_emu.take().is_some() {
+                                ui_vm.modify_status(|s| {
+                                    s.last_message = "Emulator stopped — VM resumed".to_string();
+                                });
+                                ui_vm.update_emulator_menu(build_emulator_menu_data(
+                                    &emu_paths,
+                                    None,
+                                    emu_installing,
+                                    emu_muted,
+                                    "Returned to VM".to_string(),
+                                ));
+                            }
+                        }
+                        ControlAction::ToggleMute => {
+                            emu_muted = !emu_muted;
+                            if let Some(ActiveEmulator::Libretro { session, .. }) =
+                                active_emu.as_mut()
+                            {
+                                session.set_muted(emu_muted);
+                            }
+                            ui_vm.modify_emulator_menu(|m| m.muted = emu_muted);
+                            ui_vm.modify_status(|s| {
+                                s.last_message = if emu_muted {
+                                    "Audio Muted".to_string()
+                                } else {
+                                    "Audio Unmuted".to_string()
+                                };
+                            });
+                        }
+                        ControlAction::WindowGeometry {
+                            parent_x11_window,
+                            parent_win32_hwnd,
+                            x,
+                            y,
+                            width: gw,
+                            height: gh,
+                        } => {
+                            let parent = if let Some(xid) = parent_x11_window {
+                                ParentWindowHandle::X11(xid)
+                            } else if let Some(hwnd) = parent_win32_hwnd {
+                                ParentWindowHandle::Win32(hwnd)
+                            } else {
+                                win_geom.parent
                             };
-                            ui_vm.modify_status(|s| s.last_message = msg);
+                            win_geom = HostWindowGeom {
+                                parent,
+                                x: x as i32,
+                                y: y as i32,
+                                width: gw,
+                                height: gh,
+                                received: true,
+                            };
+                            if let Some(ActiveEmulator::Embedded { process, .. }) = &active_emu {
+                                process.resize(x as i32, y as i32, gw, gh);
+                            }
                         }
                         ControlAction::Quit => {
                             should_quit = true;
@@ -1080,6 +1480,150 @@ fn run_gui(
                 }
                 if should_quit {
                     break;
+                }
+
+                for emu_act in ui_vm.drain_emulator_actions() {
+                    match emu_act {
+                        EmulatorAction::LaunchEmulator {
+                            console_id,
+                            rom_path,
+                        } => {
+                            active_emu = None;
+                            match ConsoleId::parse(&console_id) {
+                                Some(cid) => {
+                                    match launch_emulator_session(
+                                        &emu_paths,
+                                        cid,
+                                        Path::new(&rom_path),
+                                        win_geom,
+                                        emu_muted,
+                                    ) {
+                                        Ok(started) => {
+                                            let label = format!(
+                                                "{}: {}",
+                                                cid.display_name(),
+                                                started.rom_name()
+                                            );
+                                            active_emu = Some(started);
+                                            ui_vm.modify_status(|s| {
+                                                s.last_message = label.clone();
+                                            });
+                                            ui_vm.update_emulator_menu(build_emulator_menu_data(
+                                                &emu_paths,
+                                                active_emu.as_ref(),
+                                                emu_installing,
+                                                emu_muted,
+                                                format!("Playing {label}"),
+                                            ));
+                                        }
+                                        Err(err) => {
+                                            ui_vm.modify_status(|s| s.last_message = err.clone());
+                                            ui_vm.modify_emulator_menu(|m| {
+                                                m.status_banner = err;
+                                            });
+                                        }
+                                    }
+                                }
+                                None => {
+                                    ui_vm.modify_status(|s| {
+                                        s.last_message = format!("Unknown console '{console_id}'")
+                                    });
+                                }
+                            }
+                        }
+                        EmulatorAction::InstallEmulators { target } => {
+                            if !emu_installing {
+                                emu_installing = true;
+                                ui_vm.modify_emulator_menu(|m| {
+                                    m.installing = true;
+                                    m.status_banner = format!("Installing {target}...");
+                                });
+                                let (tx, rx) = mpsc::channel();
+                                install_rx = Some(rx);
+                                let tgt = target.clone();
+                                let _ = thread::Builder::new()
+                                    .name("isovm-emu-install".to_string())
+                                    .spawn(move || {
+                                        let res = run_setup_installer(&tgt)
+                                            .map_err(|e| e.to_string());
+                                        let _ = tx.send(res);
+                                    });
+                            }
+                        }
+                    }
+                }
+
+                // If a portable emulator is active, pause RV64 VM stepping and drive the emulator!
+                if let Some(emu) = active_emu.as_mut() {
+                    let inputs = ui_vm.drain_inputs();
+                    match emu {
+                        ActiveEmulator::Libretro {
+                            session,
+                            kb_pad,
+                            gamepad,
+                            next_frame_at,
+                            ..
+                        } => {
+                            for ev in inputs {
+                                if let InputEvent::Key {
+                                    linux_code,
+                                    pressed,
+                                } = ev
+                                {
+                                    kb_pad.apply_linux_key(linux_code, pressed);
+                                }
+                            }
+                            let now = Instant::now();
+                            if now >= *next_frame_at {
+                                let hw_pad = gamepad.poll();
+                                let merged = kb_pad.merge(&hw_pad);
+                                if let Some((fw, fh, pixels)) = session.step_frame(&merged) {
+                                    ui_vm.publish_framebuffer(Framebuffer {
+                                        width: fw,
+                                        height: fh,
+                                        pixels,
+                                    });
+                                }
+                                let fps = session.target_fps().clamp(15.0, 120.0);
+                                let frame_dur = Duration::from_secs_f64(1.0 / fps);
+                                *next_frame_at = (*next_frame_at + frame_dur).max(now);
+                                if session.shutdown_requested() {
+                                    active_emu = None;
+                                    ui_vm.modify_status(|s| {
+                                        s.last_message = "Emulator exited — VM resumed".to_string()
+                                    });
+                                    ui_vm.update_emulator_menu(build_emulator_menu_data(
+                                        &emu_paths,
+                                        None,
+                                        emu_installing,
+                                        emu_muted,
+                                        "Ready".to_string(),
+                                    ));
+                                }
+                            } else {
+                                let wait = (*next_frame_at - now).min(Duration::from_millis(4));
+                                thread::sleep(wait);
+                            }
+                        }
+                        ActiveEmulator::Embedded { process, .. } => {
+                            if !process.is_running() {
+                                active_emu = None;
+                                ui_vm.modify_status(|s| {
+                                    s.last_message = "3D emulator closed — VM resumed".to_string()
+                                });
+                                ui_vm.update_emulator_menu(build_emulator_menu_data(
+                                    &emu_paths,
+                                    None,
+                                    emu_installing,
+                                    emu_muted,
+                                    "Ready".to_string(),
+                                ));
+                            } else {
+                                thread::sleep(Duration::from_millis(16));
+                            }
+                        }
+                    }
+                    continue;
                 }
 
                 for ev in ui_vm.drain_inputs() {
@@ -1156,6 +1700,7 @@ fn run_gui(
                 }
             }
 
+            drop(active_emu);
             ui_vm.notify_shutdown();
         })
         .map_err(|e| format!("failed to spawn VM execution thread: {e}"))?;
@@ -1174,6 +1719,426 @@ fn run_gui(
     let _ = vm_thread.join();
 
     ui_result.map_err(|e| format!("GUI window error: {e}"))
+}
+
+fn run_emulator_gui(
+    initial_console: ConsoleId,
+    initial_rom: PathBuf,
+    fullscreen: bool,
+    scale_mode: ScaleMode,
+    show_hud: bool,
+) -> Result<(), String> {
+    if !initial_rom.is_file() {
+        return Err(format!("ROM file not found: {}", initial_rom.display()));
+    }
+    let paths = EmulatorPaths::detect();
+    if paths.find_engine(initial_console).is_none() {
+        return Err(format!(
+            "{} emulator engine is not installed. Run `isovm emulators setup --target {}` first.",
+            initial_console.display_name(),
+            initial_console.setup_target()
+        ));
+    }
+
+    let (ui_host, ui_vm) = vm_ui::create_ui_channels();
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_worker = Arc::clone(&stop_flag);
+
+    let rom_title = initial_rom
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("ROM")
+        .to_string();
+
+    ui_vm.update_status(UiStatus {
+        vm_name: format!("{} Emulator", initial_console.display_name()),
+        ram_mb: 0,
+        cpu_mode: initial_console.engine_label().to_string(),
+        net_enabled: false,
+        mips: 0.0,
+        last_message: format!("Starting {}...", rom_title),
+    });
+    ui_vm.update_emulator_menu(build_emulator_menu_data(
+        &paths,
+        None,
+        false,
+        false,
+        format!("Loading {rom_title}..."),
+    ));
+
+    let emu_thread = thread::Builder::new()
+        .name("isovm-emulator".to_string())
+        .spawn(move || {
+            let mut active_emu: Option<ActiveEmulator> = None;
+            let mut win_geom = HostWindowGeom::default();
+            let mut emu_muted = false;
+            let mut emu_installing = false;
+            let mut install_rx: Option<mpsc::Receiver<Result<String, String>>> = None;
+            let mut pending_initial: Option<(ConsoleId, PathBuf)> =
+                Some((initial_console, initial_rom));
+            let launch_deadline = Instant::now() + Duration::from_millis(800);
+
+            while !stop_worker.load(Ordering::Acquire) {
+                // Check background installer completion.
+                if let Some(rx) = &install_rx {
+                    if let Ok(res) = rx.try_recv() {
+                        emu_installing = false;
+                        install_rx = None;
+                        let banner = match res {
+                            Ok(msg) => msg.lines().last().unwrap_or("Installed").to_string(),
+                            Err(err) => format!("Install failed: {err}"),
+                        };
+                        ui_vm.modify_status(|s| s.last_message = banner.clone());
+                        ui_vm.update_emulator_menu(build_emulator_menu_data(
+                            &paths,
+                            active_emu.as_ref(),
+                            emu_installing,
+                            emu_muted,
+                            banner,
+                        ));
+                    }
+                }
+
+                let mut should_quit = false;
+                for action in ui_vm.drain_controls() {
+                    match action {
+                        ControlAction::SaveSnapshot => {
+                            if let Some(emu) = active_emu.as_mut() {
+                                let state_path = emu.state_file_path(&paths);
+                                if let ActiveEmulator::Libretro { session, .. } = emu {
+                                    let msg = match session.save_state(&state_path) {
+                                        Ok(()) => "State saved".to_string(),
+                                        Err(e) => format!("Save err: {e}"),
+                                    };
+                                    ui_vm.modify_status(|s| s.last_message = msg);
+                                }
+                            }
+                        }
+                        ControlAction::LoadSnapshot => {
+                            if let Some(emu) = active_emu.as_mut() {
+                                let state_path = emu.state_file_path(&paths);
+                                if let ActiveEmulator::Libretro { session, .. } = emu {
+                                    let msg = match session.load_state(&state_path) {
+                                        Ok(()) => "State loaded".to_string(),
+                                        Err(e) => format!("Load err: {e}"),
+                                    };
+                                    ui_vm.modify_status(|s| s.last_message = msg);
+                                }
+                            }
+                        }
+                        ControlAction::Reset => {
+                            if let Some(ActiveEmulator::Libretro { session, .. }) =
+                                active_emu.as_mut()
+                            {
+                                session.reset();
+                                ui_vm.modify_status(|s| s.last_message = "Reset".to_string());
+                            }
+                        }
+                        ControlAction::RefreshEmulators => {
+                            ui_vm.update_emulator_menu(build_emulator_menu_data(
+                                &paths,
+                                active_emu.as_ref(),
+                                emu_installing,
+                                emu_muted,
+                                "Refreshed".to_string(),
+                            ));
+                        }
+                        ControlAction::StopEmulator => {
+                            active_emu = None;
+                            ui_vm.modify_status(|s| s.last_message = "Stopped".to_string());
+                            ui_vm.update_emulator_menu(build_emulator_menu_data(
+                                &paths,
+                                None,
+                                emu_installing,
+                                emu_muted,
+                                "Stopped".to_string(),
+                            ));
+                        }
+                        ControlAction::ToggleMute => {
+                            emu_muted = !emu_muted;
+                            if let Some(ActiveEmulator::Libretro { session, .. }) =
+                                active_emu.as_mut()
+                            {
+                                session.set_muted(emu_muted);
+                            }
+                            ui_vm.modify_emulator_menu(|m| m.muted = emu_muted);
+                        }
+                        ControlAction::WindowGeometry {
+                            parent_x11_window,
+                            parent_win32_hwnd,
+                            x,
+                            y,
+                            width: gw,
+                            height: gh,
+                        } => {
+                            let parent = if let Some(xid) = parent_x11_window {
+                                ParentWindowHandle::X11(xid)
+                            } else if let Some(hwnd) = parent_win32_hwnd {
+                                ParentWindowHandle::Win32(hwnd)
+                            } else {
+                                win_geom.parent
+                            };
+                            win_geom = HostWindowGeom {
+                                parent,
+                                x: x as i32,
+                                y: y as i32,
+                                width: gw,
+                                height: gh,
+                                received: true,
+                            };
+                            if let Some(ActiveEmulator::Embedded { process, .. }) = &active_emu {
+                                process.resize(x as i32, y as i32, gw, gh);
+                            }
+                        }
+                        ControlAction::Quit => {
+                            should_quit = true;
+                            break;
+                        }
+                        ControlAction::ToggleNetwork => {}
+                    }
+                }
+                if should_quit {
+                    break;
+                }
+
+                // Launch initial ROM once window geometry arrives (or immediately for Libretro).
+                if let Some((cid, rom)) = pending_initial.clone() {
+                    if cid.is_libretro() || win_geom.received || Instant::now() >= launch_deadline {
+                        pending_initial = None;
+                        match launch_emulator_session(&paths, cid, &rom, win_geom, emu_muted) {
+                            Ok(started) => {
+                                let label = format!("{}: {}", cid.display_name(), started.rom_name());
+                                active_emu = Some(started);
+                                ui_vm.modify_status(|s| s.last_message = label.clone());
+                                ui_vm.update_emulator_menu(build_emulator_menu_data(
+                                    &paths,
+                                    active_emu.as_ref(),
+                                    emu_installing,
+                                    emu_muted,
+                                    format!("Playing {label}"),
+                                ));
+                            }
+                            Err(err) => {
+                                ui_vm.modify_status(|s| s.last_message = err.clone());
+                                ui_vm.modify_emulator_menu(|m| m.status_banner = err);
+                            }
+                        }
+                    }
+                }
+
+                for emu_act in ui_vm.drain_emulator_actions() {
+                    match emu_act {
+                        EmulatorAction::LaunchEmulator {
+                            console_id,
+                            rom_path,
+                        } => {
+                            active_emu = None;
+                            if let Some(cid) = ConsoleId::parse(&console_id) {
+                                match launch_emulator_session(
+                                    &paths,
+                                    cid,
+                                    Path::new(&rom_path),
+                                    win_geom,
+                                    emu_muted,
+                                ) {
+                                    Ok(started) => {
+                                        let label = format!(
+                                            "{}: {}",
+                                            cid.display_name(),
+                                            started.rom_name()
+                                        );
+                                        active_emu = Some(started);
+                                        ui_vm.modify_status(|s| s.last_message = label.clone());
+                                        ui_vm.update_emulator_menu(build_emulator_menu_data(
+                                            &paths,
+                                            active_emu.as_ref(),
+                                            emu_installing,
+                                            emu_muted,
+                                            format!("Playing {label}"),
+                                        ));
+                                    }
+                                    Err(err) => {
+                                        ui_vm.modify_status(|s| s.last_message = err.clone());
+                                        ui_vm.modify_emulator_menu(|m| m.status_banner = err);
+                                    }
+                                }
+                            }
+                        }
+                        EmulatorAction::InstallEmulators { target } => {
+                            if !emu_installing {
+                                emu_installing = true;
+                                ui_vm.modify_emulator_menu(|m| {
+                                    m.installing = true;
+                                    m.status_banner = format!("Installing {target}...");
+                                });
+                                let (tx, rx) = mpsc::channel();
+                                install_rx = Some(rx);
+                                let tgt = target.clone();
+                                let _ = thread::Builder::new()
+                                    .name("isovm-emu-install".to_string())
+                                    .spawn(move || {
+                                        let res = run_setup_installer(&tgt)
+                                            .map_err(|e| e.to_string());
+                                        let _ = tx.send(res);
+                                    });
+                            }
+                        }
+                    }
+                }
+
+                if let Some(emu) = active_emu.as_mut() {
+                    let inputs = ui_vm.drain_inputs();
+                    match emu {
+                        ActiveEmulator::Libretro {
+                            session,
+                            kb_pad,
+                            gamepad,
+                            next_frame_at,
+                            ..
+                        } => {
+                            for ev in inputs {
+                                if let InputEvent::Key {
+                                    linux_code,
+                                    pressed,
+                                } = ev
+                                {
+                                    kb_pad.apply_linux_key(linux_code, pressed);
+                                }
+                            }
+                            let now = Instant::now();
+                            if now >= *next_frame_at {
+                                let hw_pad = gamepad.poll();
+                                let merged = kb_pad.merge(&hw_pad);
+                                if let Some((fw, fh, pixels)) = session.step_frame(&merged) {
+                                    ui_vm.publish_framebuffer(Framebuffer {
+                                        width: fw,
+                                        height: fh,
+                                        pixels,
+                                    });
+                                }
+                                let fps = session.target_fps().clamp(15.0, 120.0);
+                                let frame_dur = Duration::from_secs_f64(1.0 / fps);
+                                *next_frame_at = (*next_frame_at + frame_dur).max(now);
+                                if session.shutdown_requested() {
+                                    break;
+                                }
+                            } else {
+                                let wait = (*next_frame_at - now).min(Duration::from_millis(4));
+                                thread::sleep(wait);
+                            }
+                        }
+                        ActiveEmulator::Embedded { process, .. } => {
+                            if !process.is_running() {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(16));
+                        }
+                    }
+                } else {
+                    let _ = ui_vm.drain_inputs();
+                    thread::sleep(Duration::from_millis(16));
+                }
+            }
+
+            drop(active_emu);
+            ui_vm.notify_shutdown();
+        })
+        .map_err(|e| format!("failed to spawn emulator thread: {e}"))?;
+
+    let win_cfg = WindowConfig {
+        title: format!(
+            "Hypermachine Emulator — {} ({})",
+            initial_console.display_name(),
+            rom_title
+        ),
+        width: 1024,
+        height: 768,
+        fullscreen,
+        scale_mode,
+        show_hud,
+    };
+    let ui_result = vm_ui::run_window(win_cfg, ui_host);
+
+    stop_flag.store(true, Ordering::Release);
+    let _ = emu_thread.join();
+
+    ui_result.map_err(|e| format!("GUI window error: {e}"))
+}
+
+fn handle_emulators_command(action: EmulatorsCommands) -> Result<(), String> {
+    match action {
+        EmulatorsCommands::List => {
+            let paths = EmulatorPaths::detect();
+            let statuses = probe_all_consoles(&paths);
+            println!("Hypermachine Portable Emulators");
+            println!("  Root: {}", paths.primary_root.display());
+            println!();
+            println!(
+                "  {:<10} {:<10} {:<20} {:<9} {:<5} {:<10} {}",
+                "CONSOLE", "ID", "ENGINE", "STATUS", "ROMS", "BIOS", "ENGINE PATH"
+            );
+            println!("  {}", "-".repeat(92));
+            for st in statuses {
+                let status_str = if st.installed { "READY" } else { "MISSING" };
+                let bios_str = if st.bios_required {
+                    if st.bios_files.is_empty() {
+                        "REQUIRED"
+                    } else {
+                        "OK"
+                    }
+                } else if st.bios_files.is_empty() {
+                    "-"
+                } else {
+                    "OPTIONAL"
+                };
+                let engine_path_str = st
+                    .engine_path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "(not installed)".to_string());
+                println!(
+                    "  {:<10} {:<10} {:<20} {:<9} {:<5} {:<10} {}",
+                    st.name,
+                    st.id.as_str(),
+                    st.id.engine_label(),
+                    status_str,
+                    st.roms.len(),
+                    bios_str,
+                    engine_path_str
+                );
+            }
+            println!();
+            println!("Install missing engines: isovm emulators setup --target all");
+            println!("Launch a game directly:  isovm emulators run <console> <rom> [--fullscreen]");
+            Ok(())
+        }
+        EmulatorsCommands::Setup { target } => {
+            println!("Installing portable emulators (target: {target})...");
+            let output = run_setup_installer(&target).map_err(|e| e.to_string())?;
+            println!("{output}");
+            Ok(())
+        }
+        EmulatorsCommands::Run {
+            console,
+            rom,
+            fullscreen,
+            scale,
+            hud,
+        } => {
+            let cid = ConsoleId::parse(&console).ok_or_else(|| {
+                format!(
+                    "unsupported console '{console}' (expected one of: nes, snes, gb, gba, n64, ps1, gamecube, ps2, ps3)"
+                )
+            })?;
+            let scale_mode = match scale.as_deref() {
+                Some(s) => ScaleMode::parse(s).ok_or_else(|| {
+                    format!("invalid scale mode '{s}' (expected 'fit', 'fill', or 'native')")
+                })?,
+                None => ScaleMode::Fit,
+            };
+            run_emulator_gui(cid, rom, fullscreen, scale_mode, hud)
+        }
+    }
 }
 
 fn handle_disk_command(action: DiskCommands) -> Result<(), String> {
@@ -1298,6 +2263,76 @@ fn handle_snapshot_command(action: SnapshotCommands) -> Result<(), String> {
     }
 }
 
+fn resolve_windows_init_tpm(
+    default_tpm: bool,
+    explicit_tpm: bool,
+    explicit_no_tpm: bool,
+    is_windows_host: bool,
+) -> Result<(bool, bool), String> {
+    if explicit_tpm && explicit_no_tpm {
+        return Err("cannot specify both --tpm and --no-tpm".to_string());
+    }
+    if explicit_no_tpm {
+        Ok((false, false))
+    } else if explicit_tpm {
+        Ok((true, false))
+    } else if default_tpm && is_windows_host {
+        Ok((false, true))
+    } else {
+        Ok((default_tpm, false))
+    }
+}
+
+fn handle_init_command(
+    cfg: &VmConfigFile,
+    dir: &Path,
+    disk_size_gb: u64,
+    force: bool,
+) -> Result<(), String> {
+    let toml_path = dir.join("vm.toml");
+    let disk_path = dir.join("disk.isodisk");
+
+    if !force {
+        if toml_path.exists() {
+            return Err(format!(
+                "refusing to overwrite existing {} (pass --force to overwrite)",
+                toml_path.display()
+            ));
+        }
+        if disk_size_gb > 0 && disk_path.exists() {
+            return Err(format!(
+                "refusing to overwrite existing {} (pass --force to overwrite)",
+                disk_path.display()
+            ));
+        }
+    }
+
+    std::fs::create_dir_all(dir.join("snapshots"))
+        .map_err(|e| format!("error creating directory {}: {e}", dir.display()))?;
+
+    let mut init_cfg = cfg.clone();
+    if disk_size_gb > 0 {
+        let size_bytes = disk_size_gb
+            .checked_mul(1024 * 1024 * 1024)
+            .ok_or_else(|| "disk size overflow".to_string())?;
+        CowDisk::create(&disk_path, size_bytes)
+            .map_err(|e| format!("error creating disk {}: {e}", disk_path.display()))?;
+        init_cfg.vm.disk = Some("disk.isodisk".to_string());
+        println!(
+            "Created sparse CoW disk {} ({} GiB virtual)",
+            disk_path.display(),
+            disk_size_gb
+        );
+    }
+
+    let content = toml::to_string_pretty(&init_cfg)
+        .map_err(|e| format!("failed to serialize vm.toml: {e}"))?;
+    std::fs::write(&toml_path, content)
+        .map_err(|e| format!("error writing {}: {e}", toml_path.display()))?;
+    println!("Initialized IsoVM profile at {}", toml_path.display());
+    Ok(())
+}
+
 fn handle_windows_command(
     action: WindowsCommands,
     ram_override: Option<&str>,
@@ -1374,8 +2409,13 @@ fn handle_windows_command(
             nic,
             net,
             vnc,
+            tpm,
             no_tpm,
         } => {
+            if let Some(ref vnc_addr) = vnc {
+                validate_vnc_addr(vnc_addr, false).map_err(|e| e.to_string())?;
+            }
+
             let win_profile = WindowsProfile::parse(&profile).ok_or_else(|| {
                 format!(
                     "invalid Windows profile '{profile}' (expected 'win11', 'win10', or 'legacy')"
@@ -1396,8 +2436,10 @@ fn handle_windows_command(
                 None => default_host_half_ram_mb(),
             };
             let cpus = cpus.unwrap_or(default_cpus);
-            if cpus == 0 {
-                return Err("--cpus must be at least 1".to_string());
+            if !(MIN_CPUS..=MAX_CPUS).contains(&cpus) {
+                return Err(format!(
+                    "--cpus {cpus} out of allowed range ({MIN_CPUS}..={MAX_CPUS})"
+                ));
             }
             let disk_gb = disk_gb.unwrap_or(default_disk_gb);
             let disk_bus = match disk_bus {
@@ -1412,7 +2454,8 @@ fn handle_windows_command(
                 })?,
                 None => default_nic,
             };
-            let tpm_enabled = if no_tpm { false } else { default_tpm };
+            let (tpm_enabled, tpm_disabled_for_windows_host) =
+                resolve_windows_init_tpm(default_tpm, tpm, no_tpm, cfg!(windows))?;
 
             let caps = probe_x86_host();
 
@@ -1528,7 +2571,11 @@ fn handle_windows_command(
                 nic_model.as_str(),
                 if tpm_enabled { "on" } else { "off" }
             );
-            if tpm_enabled && caps.swtpm.is_none() {
+            if tpm_disabled_for_windows_host {
+                println!(
+                    "  Note: swtpm (software TPM 2.0) is currently Unix-only; defaulting TPM 2.0 to off on Windows hosts (Windows hosts use --no-tpm)"
+                );
+            } else if tpm_enabled && caps.swtpm.is_none() {
                 println!(
                     "  Warning: swtpm not found on host; install swtpm or launch with --no-tpm"
                 );
@@ -1553,17 +2600,25 @@ fn handle_windows_command(
     }
 }
 
+fn qemu_machine_log_label(qemu_cfg: &QemuConfig) -> &'static str {
+    if qemu_cfg.arch.eq_ignore_ascii_case("x86_64") {
+        if is_legacy_pc_machine(qemu_cfg) {
+            "pc (x86_64)"
+        } else {
+            "q35 (x86_64)"
+        }
+    } else {
+        "virt (riscv64)"
+    }
+}
+
 fn run_vm(run: ResolvedRun) -> Result<(), String> {
     // When running QEMU in native display or VNC mode, spawn QEMU directly without opening
     // IsoVM's winit window on top of QEMU's own display.
     if is_qemu_backend(&run.backend) && (!run.headless || run.vnc.is_some()) {
         apply_sandbox_if_enabled(&run)?;
         let qemu_cfg = build_qemu_config(&run);
-        let machine = if qemu_cfg.arch.eq_ignore_ascii_case("x86_64") {
-            "q35 (x86_64)"
-        } else {
-            "virt (riscv64)"
-        };
+        let machine = qemu_machine_log_label(&qemu_cfg);
         let resolved_accel = resolve_accel(qemu_cfg.accel, &qemu_cfg.arch);
         let fw_desc = match qemu_cfg.firmware_mode {
             FirmwareMode::Bios => "SeaBIOS (BIOS)",
@@ -1616,15 +2671,26 @@ fn run_vm(run: ResolvedRun) -> Result<(), String> {
                 .map_err(|e| format!("failed to restore snapshot {}: {e}", snap_path.display()))?;
         }
 
+        install_shutdown_signal_handlers();
+
         if let Some(addr) = vnc_addr {
             eprintln!("[isovm] VNC listening on {addr} — press Ctrl+C to stop");
         } else {
             eprintln!("[isovm] Native QEMU window opened — close window or press Ctrl+C to stop");
         }
 
-        let exit_code = be
-            .wait()
-            .map_err(|e| format!("QEMU execution error: {e}"))?;
+        let exit_code = loop {
+            if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+                eprintln!("\n[isovm] Interrupt received — shutting down QEMU cleanly...");
+                be.terminate_process();
+                return Ok(());
+            }
+            match be.try_wait() {
+                Ok(Some(code)) => break code,
+                Ok(None) => thread::sleep(Duration::from_millis(50)),
+                Err(e) => return Err(format!("QEMU execution error: {e}")),
+            }
+        };
         if exit_code != 0 {
             return Err(format!("QEMU exited with status code {exit_code}"));
         }
@@ -1685,6 +2751,14 @@ fn run_vm(run: ResolvedRun) -> Result<(), String> {
 
 fn run_worker(args: WorkerArgs) -> Result<(), String> {
     let cpu_mode = parse_cpu_mode(&args.cpu_mode)?;
+    if !(MIN_DISPLAY_DIM..=MAX_DISPLAY_DIM).contains(&args.width)
+        || !(MIN_DISPLAY_DIM..=MAX_DISPLAY_DIM).contains(&args.height)
+    {
+        return Err(format!(
+            "worker display dimensions {}x{} out of allowed range ({MIN_DISPLAY_DIM}..={MAX_DISPLAY_DIM})",
+            args.width, args.height
+        ));
+    }
     let ram_bytes = args
         .ram_mb
         .checked_mul(1024 * 1024)
@@ -1915,46 +2989,15 @@ fn main() {
             }
             Ok(())
         }
-        Commands::Init { dir, disk_size_gb } => {
-            if let Err(e) = std::fs::create_dir_all(dir.join("snapshots")) {
-                Err(format!("error creating directory {}: {e}", dir.display()))
-            } else {
-                let mut init_cfg = cfg.clone();
-                if disk_size_gb > 0 {
-                    let disk_path = dir.join("disk.isodisk");
-                    match disk_size_gb.checked_mul(1024 * 1024 * 1024) {
-                        Some(size_bytes) => {
-                            if let Err(e) = CowDisk::create(&disk_path, size_bytes) {
-                                eprintln!("error creating disk {}: {e}", disk_path.display());
-                                std::process::exit(1);
-                            }
-                            init_cfg.vm.disk = Some("disk.isodisk".to_string());
-                            println!(
-                                "Created sparse CoW disk {} ({} GiB virtual)",
-                                disk_path.display(),
-                                disk_size_gb
-                            );
-                        }
-                        None => {
-                            eprintln!("error: disk size overflow");
-                            std::process::exit(1);
-                        }
-                    }
-                }
-                let toml_path = dir.join("vm.toml");
-                let content =
-                    toml::to_string_pretty(&init_cfg).expect("serialize default config");
-                if let Err(e) = std::fs::write(&toml_path, content) {
-                    Err(format!("error writing {}: {e}", toml_path.display()))
-                } else {
-                    println!("Initialized IsoVM profile at {}", toml_path.display());
-                    Ok(())
-                }
-            }
-        }
+        Commands::Init {
+            dir,
+            disk_size_gb,
+            force,
+        } => handle_init_command(&cfg, &dir, disk_size_gb, force),
         Commands::Windows { action } => handle_windows_command(action, cli.ram.as_deref()),
         Commands::Disk { action } => handle_disk_command(action),
         Commands::Snapshot { action } => handle_snapshot_command(action),
+        Commands::Emulators { action } => handle_emulators_command(action),
         Commands::Run(args) => match resolve_run(&cfg, cli.config.as_deref(), &args) {
             Ok(run) => run_vm(run),
             Err(e) => Err(e),
@@ -1971,6 +3014,57 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_cli_parse_emulators_commands() {
+        let cli = Cli::try_parse_from(["isovm", "emulators", "list"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Emulators {
+                action: EmulatorsCommands::List
+            }
+        ));
+
+        let cli = Cli::try_parse_from(["isovm", "emulators", "setup", "--target", "nes"]).unwrap();
+        match cli.command {
+            Commands::Emulators {
+                action: EmulatorsCommands::Setup { target },
+            } => assert_eq!(target, "nes"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "isovm",
+            "emulators",
+            "run",
+            "snes",
+            "/roms/zelda.sfc",
+            "--fullscreen",
+            "--scale",
+            "native",
+            "--hud",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Emulators {
+                action:
+                    EmulatorsCommands::Run {
+                        console,
+                        rom,
+                        fullscreen,
+                        scale,
+                        hud,
+                    },
+            } => {
+                assert_eq!(console, "snes");
+                assert_eq!(rom, PathBuf::from("/roms/zelda.sfc"));
+                assert!(fullscreen);
+                assert_eq!(scale.as_deref(), Some("native"));
+                assert!(hud);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
 
     #[test]
     fn test_cli_parse_windows_check_and_init() {
@@ -2024,6 +3118,7 @@ mod tests {
                         nic,
                         net,
                         vnc,
+                        tpm,
                         no_tpm,
                     },
             } => {
@@ -2037,6 +3132,7 @@ mod tests {
                 assert_eq!(nic.as_deref(), Some("virtio"));
                 assert!(net);
                 assert_eq!(vnc.as_deref(), Some("127.0.0.1:0"));
+                assert!(!tpm);
                 assert!(no_tpm);
             }
             other => panic!("unexpected command: {other:?}"),
@@ -2205,12 +3301,17 @@ headless = false
             nic: None,
             net: true,
             vnc: Some("127.0.0.1:0".to_string()),
+            tpm: false,
             no_tpm: false,
         };
         handle_windows_command(action, Some("8G")).unwrap();
 
         assert!(dir.join("snapshots").is_dir());
-        assert!(dir.join("tpm").is_dir());
+        if cfg!(windows) {
+            assert!(!dir.join("tpm").exists());
+        } else {
+            assert!(dir.join("tpm").is_dir());
+        }
         let toml_path = dir.join("vm.toml");
         let loaded = VmConfigFile::load_or_default(Some(&toml_path)).unwrap();
         assert_eq!(loaded.vm.ram_mb, 8192);
@@ -2221,11 +3322,254 @@ headless = false
         assert_eq!(loaded.vm.firmware_mode, "uefi");
         assert_eq!(loaded.vm.disk_bus.as_deref(), Some("sata"));
         assert_eq!(loaded.vm.nic_model.as_deref(), Some("e1000e"));
-        assert!(loaded.vm.tpm);
+        assert_eq!(loaded.vm.tpm, !cfg!(windows));
         assert_eq!(loaded.vm.iso.as_deref(), Some("/isos/Win11.iso"));
         assert!(loaded.network.enabled);
         assert_eq!(loaded.display.vnc.as_deref(), Some("127.0.0.1:0"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_resolved_run_sandbox_config_restrict_ui_and_low_integrity() {
+        let cfg = VmConfigFile::default();
+
+        // GUI mode: restrict_ui MUST be false (so Windows GUI windows are not broken),
+        // and low_integrity MUST be false (so VM disk/snapshot RW works).
+        let cli_gui = Cli::try_parse_from(["isovm", "run"]).unwrap();
+        let Commands::Run(gui_args) = cli_gui.command else {
+            unreachable!();
+        };
+        let run_gui = resolve_run(&cfg, None, &gui_args).unwrap();
+        let sb_gui = run_gui.sandbox_config();
+        assert!(!sb_gui.restrict_ui);
+        assert!(!sb_gui.low_integrity);
+
+        // Headless mode: restrict_ui MUST be true, low_integrity MUST be false.
+        let cli_headless = Cli::try_parse_from(["isovm", "run", "--headless"]).unwrap();
+        let Commands::Run(headless_args) = cli_headless.command else {
+            unreachable!();
+        };
+        let run_headless = resolve_run(&cfg, None, &headless_args).unwrap();
+        let sb_headless = run_headless.sandbox_config();
+        assert!(sb_headless.restrict_ui);
+        assert!(!sb_headless.low_integrity);
+    }
+
+    #[test]
+    fn test_resolve_run_and_worker_enforce_display_and_cpu_bounds() {
+        let cfg = VmConfigFile::default();
+
+        for bad_args in [
+            vec!["isovm", "run", "--width", "0"],
+            vec!["isovm", "run", "--height", "0"],
+            vec!["isovm", "run", "--width", "8193"],
+            vec!["isovm", "run", "--height", "100000"],
+            vec!["isovm", "run", "--cpus", "0"],
+            vec!["isovm", "run", "--cpus", "65"],
+        ] {
+            let cli = Cli::try_parse_from(bad_args.clone()).unwrap();
+            let Commands::Run(args) = cli.command else {
+                unreachable!();
+            };
+            assert!(
+                resolve_run(&cfg, None, &args).is_err(),
+                "expected resolve_run to reject {bad_args:?}"
+            );
+        }
+
+        // Exact upper bounds (8192x8192, 64 cpus) are accepted.
+        let cli_ok = Cli::try_parse_from([
+            "isovm", "run", "--width", "8192", "--height", "8192", "--cpus", "64",
+        ])
+        .unwrap();
+        let Commands::Run(ok_args) = cli_ok.command else {
+            unreachable!();
+        };
+        let run_ok = resolve_run(&cfg, None, &ok_args).unwrap();
+        assert_eq!(run_ok.width, 8192);
+        assert_eq!(run_ok.height, 8192);
+        assert_eq!(run_ok.cpus, 64);
+
+        // Worker rejects out-of-range display dimensions before booting.
+        let bad_worker = WorkerArgs {
+            name: "w".to_string(),
+            ram_mb: 64,
+            firmware: None,
+            kernel: None,
+            initrd: None,
+            disk: None,
+            bootargs: None,
+            net: false,
+            block_lan: true,
+            cpu_mode: "interpreter".to_string(),
+            backend: "rv64".to_string(),
+            qemu_binary: None,
+            qemu_arch: None,
+            snapshot: None,
+            snapshot_dir: PathBuf::from("snapshots"),
+            width: MAX_DISPLAY_DIM + 1,
+            height: 768,
+            no_sandbox: true,
+        };
+        let err = run_worker(bad_worker).unwrap_err();
+        assert!(err.contains("display dimensions"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn test_init_no_clobber_without_force_and_overwrites_with_force() {
+        let dir = std::env::temp_dir().join(format!(
+            "isovm-init-noclobber-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Verify `--force` flag parses on `isovm init`.
+        let cli = Cli::try_parse_from(["isovm", "init", "vms/a", "--force"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Init { force: true, .. }
+        ));
+
+        let cfg = VmConfigFile::default();
+        handle_init_command(&cfg, &dir, 1, false).unwrap();
+
+        let toml_path = dir.join("vm.toml");
+        let disk_path = dir.join("disk.isodisk");
+        std::fs::write(&toml_path, "# sentinel vm.toml\n").unwrap();
+        std::fs::write(&disk_path, b"SENTINEL_DISK").unwrap();
+
+        // Without --force: refuses to overwrite and preserves both vm.toml and disk.isodisk.
+        let err = handle_init_command(&cfg, &dir, 1, false).unwrap_err();
+        assert!(err.contains("--force"), "unexpected error: {err}");
+        assert_eq!(std::fs::read_to_string(&toml_path).unwrap(), "# sentinel vm.toml\n");
+        assert_eq!(std::fs::read(&disk_path).unwrap(), b"SENTINEL_DISK");
+
+        // Even when only disk.isodisk exists, refuses to clobber it without --force.
+        std::fs::remove_file(&toml_path).unwrap();
+        let err2 = handle_init_command(&cfg, &dir, 1, false).unwrap_err();
+        assert!(err2.contains("--force"), "unexpected error: {err2}");
+        assert!(!toml_path.exists());
+        assert_eq!(std::fs::read(&disk_path).unwrap(), b"SENTINEL_DISK");
+
+        // With --force: overwrites cleanly.
+        handle_init_command(&cfg, &dir, 1, true).unwrap();
+        assert!(toml_path.is_file());
+        assert_ne!(std::fs::read(&disk_path).unwrap(), b"SENTINEL_DISK");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_windows_init_validates_vnc_and_handles_host_tpm_defaults() {
+        let dir = std::env::temp_dir().join(format!(
+            "isovm-win-vnc-reject-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Non-loopback VNC must be rejected before creating any files/directories.
+        let action = WindowsCommands::Init {
+            dir: dir.clone(),
+            profile: "win11".to_string(),
+            iso: None,
+            drivers_iso: None,
+            cpus: None,
+            disk_gb: Some(0),
+            disk_bus: None,
+            nic: None,
+            net: false,
+            vnc: Some("0.0.0.0:0".to_string()),
+            tpm: false,
+            no_tpm: false,
+        };
+        let err = handle_windows_command(action, Some("4G")).unwrap_err();
+        assert!(err.contains("non-loopback VNC"), "unexpected error: {err}");
+        assert!(
+            !dir.exists(),
+            "directory should not be created when --vnc validation fails"
+        );
+
+        // TPM default resolution: on Windows hosts, win11 defaults to false + note unless --tpm is passed.
+        assert_eq!(
+            resolve_windows_init_tpm(true, false, false, true).unwrap(),
+            (false, true)
+        );
+        assert_eq!(
+            resolve_windows_init_tpm(true, true, false, true).unwrap(),
+            (true, false)
+        );
+        assert_eq!(
+            resolve_windows_init_tpm(true, false, true, true).unwrap(),
+            (false, false)
+        );
+        assert_eq!(
+            resolve_windows_init_tpm(true, false, false, false).unwrap(),
+            (true, false)
+        );
+        assert!(resolve_windows_init_tpm(true, true, true, false).is_err());
+    }
+
+    #[test]
+    fn test_qemu_machine_log_label_matches_legacy_pc_vs_q35() {
+        let legacy = QemuConfig::for_windows_profile(WindowsProfile::Legacy);
+        assert_eq!(qemu_machine_log_label(&legacy), "pc (x86_64)");
+
+        let win11 = QemuConfig::for_windows_profile(WindowsProfile::Win11);
+        assert_eq!(qemu_machine_log_label(&win11), "q35 (x86_64)");
+
+        let rv64 = QemuConfig::default();
+        assert_eq!(qemu_machine_log_label(&rv64), "virt (riscv64)");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_signal_shutdown_terminates_qemu_and_cleans_qmp() {
+        let Some(sleep_bin) = ["/bin/sleep", "/usr/bin/sleep"]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|p| p.is_file())
+        else {
+            return;
+        };
+
+        let cfg = QemuConfig {
+            qemu_binary: Some(sleep_bin),
+            arch: "riscv64".to_string(),
+            ram_bytes: 64 * 1024 * 1024,
+            headless: true,
+            qemu_sandbox: false,
+            ..QemuConfig::default()
+        };
+        // Passing a script that sleeps so extra QEMU args are ignored.
+        let script = std::env::temp_dir().join(format!(
+            "isovm-test-sig-sleep-{}.sh",
+            std::process::id()
+        ));
+        std::fs::write(&script, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut cfg = cfg;
+        cfg.qemu_binary = Some(script.clone());
+
+        let mut be = QemuTcgBackend::spawn(cfg).expect("spawn sleeping mock QEMU");
+        let qmp_sock = be.qmp_socket_path().expect("qmp socket path").to_path_buf();
+        let qmp_dir = qmp_sock.parent().unwrap().to_path_buf();
+        assert!(qmp_dir.is_dir());
+        assert!(be.try_wait().unwrap().is_none());
+
+        // Simulate SIGTERM/SIGINT handler setting SHUTDOWN_REQUESTED and running cleanup.
+        handle_shutdown_signal(libc::SIGTERM);
+        assert!(SHUTDOWN_REQUESTED.load(Ordering::Acquire));
+        be.terminate_process();
+        SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+
+        assert!(!be.is_running());
+        assert!(!qmp_sock.exists(), "QMP socket must be cleaned up on signal");
+        assert!(!qmp_dir.exists(), "QMP temp dir must be cleaned up on signal");
+
+        let _ = std::fs::remove_file(&script);
     }
 }

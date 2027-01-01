@@ -506,7 +506,9 @@ impl Cpu {
             }
             let mut val = 0u64;
             for i in 0..size {
-                let b = bus.read8(paddr + i as u64)?;
+                let b = bus
+                    .read8(paddr + i as u64)
+                    .map_err(|_| Trap::LoadAccessFault(vaddr.wrapping_add(i as u64)))?;
                 val |= (b & 0xFF) << (i * 8);
             }
             return Ok(val);
@@ -587,7 +589,8 @@ impl Cpu {
                 return Ok(());
             }
             for i in 0..size {
-                bus.write8(paddr + i as u64, (val >> (i * 8)) & 0xFF)?;
+                bus.write8(paddr + i as u64, (val >> (i * 8)) & 0xFF)
+                    .map_err(|_| Trap::StoreAmoAccessFault(vaddr.wrapping_add(i as u64)))?;
             }
             return Ok(());
         }
@@ -605,7 +608,8 @@ impl Cpu {
             )?;
         }
         for (i, &pa) in paddrs.iter().enumerate().take(size) {
-            bus.write8(pa, (val >> (i * 8)) & 0xFF)?;
+            bus.write8(pa, (val >> (i * 8)) & 0xFF)
+                .map_err(|_| Trap::StoreAmoAccessFault(vaddr.wrapping_add(i as u64)))?;
         }
         Ok(())
     }
@@ -1770,9 +1774,6 @@ impl Cpu {
                     self.mmu.flush_tlb();
                 } else {
                     self.mmu.flush_tlb_vaddr(self.x[rs1 as usize]);
-                }
-                if let Some(jit) = &mut self.jit {
-                    jit.invalidate_all();
                 }
             }
 

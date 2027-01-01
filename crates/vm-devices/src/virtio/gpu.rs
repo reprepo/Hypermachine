@@ -5,7 +5,9 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
-use super::{GuestMemory, VirtQueue, VirtioDevice, VIRTIO_F_VERSION_1, VIRTIO_ID_GPU};
+use super::{
+    GuestMemory, ReadCappedError, VirtQueue, VirtioDevice, VIRTIO_F_VERSION_1, VIRTIO_ID_GPU,
+};
 
 // Control command types (VirtIO 1.2 Section 5.7.6.7)
 pub const VIRTIO_GPU_CMD_GET_DISPLAY_INFO: u32 = 0x0100;
@@ -44,6 +46,12 @@ const CTRL_HDR_SIZE: usize = 24;
 const MAX_SCANOUTS: usize = 16;
 const MAX_RESOURCE_DIM: u32 = 8192;
 const MAX_BACKING_ENTRIES: usize = 16384;
+/// Maximum readable command length on VirtIO-GPU controlq / cursorq (4 MiB).
+pub const MAX_GPU_CMD_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum number of concurrently allocated 2D GPU resources.
+pub const MAX_GPU_RESOURCES: usize = 256;
+/// Maximum total pixel buffer memory across all 2D GPU resources (256 MiB).
+pub const MAX_GPU_TOTAL_BYTES: usize = 256 * 1024 * 1024;
 
 const CONTROLQ: usize = 0;
 const CURSORQ: usize = 1;
@@ -121,6 +129,7 @@ pub struct VirtioGpu {
     scanout_resource_id: Option<u32>,
     scanout_rect: GpuRect,
     resources: BTreeMap<u32, GpuResource>,
+    total_resource_bytes: usize,
     framebuffer: Arc<Mutex<GpuFramebufferState>>,
 }
 
@@ -149,6 +158,7 @@ impl VirtioGpu {
                 height,
             },
             resources: BTreeMap::new(),
+            total_resource_bytes: 0,
             framebuffer,
         }
     }
@@ -190,7 +200,9 @@ impl VirtioGpu {
         self.scanout_resource_id = snap.scanout_resource_id;
         self.scanout_rect = snap.scanout_rect;
         self.resources.clear();
+        self.total_resource_bytes = 0;
         for r in &snap.resources {
+            self.total_resource_bytes = self.total_resource_bytes.saturating_add(r.pixels.len());
             self.resources.insert(
                 r.resource_id,
                 GpuResource {
@@ -309,6 +321,19 @@ impl VirtioGpu {
                     );
                 };
 
+                if self.resources.len() >= MAX_GPU_RESOURCES
+                    || self
+                        .total_resource_bytes
+                        .checked_add(byte_len)
+                        .map_or(true, |new_total| new_total > MAX_GPU_TOTAL_BYTES)
+                {
+                    return build_resp_hdr(
+                        VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY,
+                        resp_flags,
+                        fence_id,
+                    );
+                }
+
                 self.resources.insert(
                     resource_id,
                     GpuResource {
@@ -319,6 +344,7 @@ impl VirtioGpu {
                         pixels: vec![0u8; byte_len],
                     },
                 );
+                self.total_resource_bytes += byte_len;
                 build_resp_hdr(VIRTIO_GPU_RESP_OK_NODATA, resp_flags, fence_id)
             }
             VIRTIO_GPU_CMD_RESOURCE_UNREF => {
@@ -326,13 +352,16 @@ impl VirtioGpu {
                     return build_resp_hdr(VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER, resp_flags, fence_id);
                 }
                 let resource_id = read_le_u32(req, 24);
-                if self.resources.remove(&resource_id).is_none() {
+                let Some(removed) = self.resources.remove(&resource_id) else {
                     return build_resp_hdr(
                         VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID,
                         resp_flags,
                         fence_id,
                     );
-                }
+                };
+                self.total_resource_bytes = self
+                    .total_resource_bytes
+                    .saturating_sub(removed.pixels.len());
                 if self.scanout_resource_id == Some(resource_id) {
                     self.scanout_resource_id = None;
                 }
@@ -531,6 +560,7 @@ impl VirtioDevice for VirtioGpu {
         self.events_read = 0;
         self.scanout_resource_id = None;
         self.resources.clear();
+        self.total_resource_bytes = 0;
     }
 
     fn process_queues(
@@ -543,9 +573,14 @@ impl VirtioDevice for VirtioGpu {
         // Queue 0: controlq
         if let Some(ctrl_q) = queues.get_mut(CONTROLQ) {
             while let Some(chain) = ctrl_q.pop_chain(mem) {
-                let resp = match chain.read_all(mem) {
-                    Some(req) => self.handle_control_cmd(&req, mem),
-                    None => build_resp_hdr(VIRTIO_GPU_RESP_ERR_UNSPEC, 0, 0),
+                let resp = match chain.read_all_capped(mem, MAX_GPU_CMD_BYTES) {
+                    Ok(req) => self.handle_control_cmd(&req, mem),
+                    Err(ReadCappedError::TooLarge) => {
+                        build_resp_hdr(VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY, 0, 0)
+                    }
+                    Err(ReadCappedError::MemoryFault) => {
+                        build_resp_hdr(VIRTIO_GPU_RESP_ERR_UNSPEC, 0, 0)
+                    }
                 };
                 let written = chain.write_all(mem, &resp).unwrap_or(0);
                 ctrl_q.push_used(mem, chain.head_index, written as u32);
@@ -556,11 +591,14 @@ impl VirtioDevice for VirtioGpu {
         // Queue 1: cursorq (acknowledge any cursor updates cleanly)
         if let Some(cursor_q) = queues.get_mut(CURSORQ) {
             while let Some(chain) = cursor_q.pop_chain(mem) {
-                let resp = match chain.read_all(mem) {
-                    Some(req) if req.len() >= CTRL_HDR_SIZE => {
+                let resp = match chain.read_all_capped(mem, MAX_GPU_CMD_BYTES) {
+                    Ok(req) if req.len() >= CTRL_HDR_SIZE => {
                         let flags = read_le_u32(&req, 4) & VIRTIO_GPU_FLAG_FENCE;
                         let fence_id = read_le_u64(&req, 8);
                         build_resp_hdr(VIRTIO_GPU_RESP_OK_NODATA, flags, fence_id)
+                    }
+                    Err(ReadCappedError::TooLarge) => {
+                        build_resp_hdr(VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY, 0, 0)
                     }
                     _ => build_resp_hdr(VIRTIO_GPU_RESP_OK_NODATA, 0, 0),
                 };
@@ -812,5 +850,97 @@ mod tests {
         let restored_fb = restored_gpu.framebuffer();
         assert_eq!(restored_fb.lock().unwrap().pixels[0], 0x00FF_0000);
         assert_eq!(restored_fb.lock().unwrap().pixels[7], 0x0000_00FF);
+    }
+
+    #[test]
+    fn virtio_gpu_enforces_cmd_size_and_resource_limits() {
+        let mut mmio = VirtioMmio::new(VirtioGpu::new(64, 64));
+        let mut dram = vec![0u8; 128 * 1024];
+
+        init_device(&mut mmio);
+        let mut q = TestQueue::setup(&mut mmio, 0, 16, TEST_DRAM_BASE + 0x1000);
+        set_driver_ok(&mut mmio);
+
+        // 1. Oversized controlq command (> 4 MiB) -> ERR_OUT_OF_MEMORY without OOM.
+        let resp_gpa = TEST_DRAM_BASE + 0x5000;
+        q.write_desc(
+            &mut dram,
+            0,
+            TEST_DRAM_BASE + 0x4000,
+            0x8000_0000,
+            VRING_DESC_F_NEXT,
+            1,
+        );
+        q.write_desc(&mut dram, 1, resp_gpa, 64, VRING_DESC_F_WRITE, 0);
+        q.push_avail(&mut dram, 0);
+        assert!(mmio.poll(&mut dram, TEST_DRAM_BASE));
+        let (_, written) = q.pop_used(&mut dram).unwrap();
+        assert_eq!(written as usize, CTRL_HDR_SIZE);
+        let off = (resp_gpa - TEST_DRAM_BASE) as usize;
+        assert_eq!(
+            read_le_u32(&dram[off..off + CTRL_HDR_SIZE], 0),
+            VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY
+        );
+
+        let make_create = |id: u32, w: u32, h: u32| -> Vec<u8> {
+            let mut cmd = ctrl_hdr(VIRTIO_GPU_CMD_RESOURCE_CREATE_2D, id as u64);
+            cmd.extend_from_slice(&id.to_le_bytes());
+            cmd.extend_from_slice(&VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM.to_le_bytes());
+            cmd.extend_from_slice(&w.to_le_bytes());
+            cmd.extend_from_slice(&h.to_le_bytes());
+            cmd
+        };
+        let make_unref = |id: u32| -> Vec<u8> {
+            let mut cmd = ctrl_hdr(VIRTIO_GPU_CMD_RESOURCE_UNREF, id as u64);
+            cmd.extend_from_slice(&id.to_le_bytes());
+            cmd.extend_from_slice(&0u32.to_le_bytes());
+            cmd
+        };
+
+        // 2. Enforce MAX_GPU_TOTAL_BYTES (256 MiB): four 4096x4096 (64 MiB each) succeed,
+        //    5th fails with ERR_OUT_OF_MEMORY, and unreffing one frees budget for a new one.
+        for id in 1..=4 {
+            let resp = send_gpu_cmd(&mut mmio, &mut q, &mut dram, &make_create(id, 4096, 4096), 64);
+            assert_eq!(read_le_u32(&resp, 0), VIRTIO_GPU_RESP_OK_NODATA);
+        }
+        let resp = send_gpu_cmd(&mut mmio, &mut q, &mut dram, &make_create(5, 4096, 4096), 64);
+        assert_eq!(read_le_u32(&resp, 0), VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY);
+
+        let resp = send_gpu_cmd(&mut mmio, &mut q, &mut dram, &make_unref(4), 64);
+        assert_eq!(read_le_u32(&resp, 0), VIRTIO_GPU_RESP_OK_NODATA);
+        let resp = send_gpu_cmd(&mut mmio, &mut q, &mut dram, &make_create(5, 4096, 4096), 64);
+        assert_eq!(read_le_u32(&resp, 0), VIRTIO_GPU_RESP_OK_NODATA);
+
+        // Clean up large resources before testing count cap.
+        for id in [1, 2, 3, 5] {
+            let resp = send_gpu_cmd(&mut mmio, &mut q, &mut dram, &make_unref(id), 64);
+            assert_eq!(read_le_u32(&resp, 0), VIRTIO_GPU_RESP_OK_NODATA);
+        }
+
+        // 3. Enforce MAX_GPU_RESOURCES (256): 256 tiny resources succeed, 257th fails.
+        for id in 1..=(MAX_GPU_RESOURCES as u32) {
+            let resp = send_gpu_cmd(&mut mmio, &mut q, &mut dram, &make_create(id, 1, 1), 64);
+            assert_eq!(read_le_u32(&resp, 0), VIRTIO_GPU_RESP_OK_NODATA);
+        }
+        let resp = send_gpu_cmd(
+            &mut mmio,
+            &mut q,
+            &mut dram,
+            &make_create(MAX_GPU_RESOURCES as u32 + 1, 1, 1),
+            64,
+        );
+        assert_eq!(read_le_u32(&resp, 0), VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY);
+
+        // Unreffing one allows creating another.
+        let resp = send_gpu_cmd(&mut mmio, &mut q, &mut dram, &make_unref(1), 64);
+        assert_eq!(read_le_u32(&resp, 0), VIRTIO_GPU_RESP_OK_NODATA);
+        let resp = send_gpu_cmd(
+            &mut mmio,
+            &mut q,
+            &mut dram,
+            &make_create(MAX_GPU_RESOURCES as u32 + 1, 1, 1),
+            64,
+        );
+        assert_eq!(read_le_u32(&resp, 0), VIRTIO_GPU_RESP_OK_NODATA);
     }
 }

@@ -15,6 +15,8 @@ pub const VIRTIO_NET_S_LINK_UP: u16 = 1;
 
 /// Size of `struct virtio_net_hdr_v1` in modern VirtIO 1.0+ mode (12 bytes).
 pub const VIRTIO_NET_HDR_LEN: usize = 12;
+/// Maximum TX descriptor chain length accepted from the guest (64 KiB + 64 B header slack).
+pub const MAX_NET_TX_BYTES: usize = 65536 + 64;
 
 const RX_QUEUE: usize = 0;
 const TX_QUEUE: usize = 1;
@@ -111,7 +113,7 @@ impl VirtioDevice for VirtioNet {
 
         // 1. Drain TX queue (Queue 1): strip 12-byte virtio_net_hdr_v1 and send L2 frame.
         while let Some(chain) = queues[TX_QUEUE].pop_chain(mem) {
-            if let Some(raw) = chain.read_all(mem) {
+            if let Ok(raw) = chain.read_all_capped(mem, MAX_NET_TX_BYTES) {
                 if raw.len() > VIRTIO_NET_HDR_LEN {
                     net.send_frame(&raw[VIRTIO_NET_HDR_LEN..]);
                 }
@@ -254,5 +256,31 @@ mod tests {
             mmio.read(REG_INTERRUPT_STATUS, 4) & (VIRTIO_MMIO_INT_CONFIG as u64),
             0
         );
+    }
+
+    #[test]
+    fn virtio_net_drops_oversized_tx_chain_without_allocating() {
+        let user_net = Arc::new(Mutex::new(UserNet::new(NetConfig {
+            enabled: true,
+            block_lan: true,
+            upstream_dns: None,
+        })));
+        let mut mmio = VirtioMmio::new(VirtioNet::new(Arc::clone(&user_net)));
+        let mut dram = vec![0u8; 128 * 1024];
+
+        init_device(&mut mmio);
+        let _rxq = TestQueue::setup(&mut mmio, 0, 16, TEST_DRAM_BASE + 0x1000);
+        let mut txq = TestQueue::setup(&mut mmio, 1, 16, TEST_DRAM_BASE + 0x2000);
+        set_driver_ok(&mut mmio);
+
+        // Submit an adversarial 2 GiB TX descriptor -> dropped cleanly, no OOM.
+        txq.write_desc(&mut dram, 0, TEST_DRAM_BASE + 0x5000, 0x8000_0000, 0, 0);
+        txq.push_avail(&mut dram, 0);
+        assert!(mmio.poll(&mut dram, TEST_DRAM_BASE));
+
+        let (tx_id, tx_len) = txq.pop_used(&mut dram).expect("expected TX used entry");
+        assert_eq!(tx_id, 0);
+        assert_eq!(tx_len, 0);
+        assert_eq!(user_net.lock().unwrap().stats().tx_frames, 0);
     }
 }

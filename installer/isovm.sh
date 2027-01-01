@@ -171,12 +171,12 @@ set_vm_ram_mb() {
   upper="${upper// /}"
   if [ "${upper}" = "AUTO" ]; then
     is_auto=1
-  elif [[ "${upper}" =~ ^([0-9]+)(GB|G)$ ]]; then
+  elif [[ "${upper}" =~ ^([0-9]+)(GIB|GB|G)$ ]]; then
     mb=$(( ${BASH_REMATCH[1]} * 1024 ))
-  elif [[ "${upper}" =~ ^([0-9]+)(MB|M)?$ ]]; then
+  elif [[ "${upper}" =~ ^([0-9]+)(MIB|MB|M)?$ ]]; then
     mb="${BASH_REMATCH[1]}"
   else
-    echo "Virheellinen RAM-arvo: '${raw}'. Anna esim. auto, 512, 1024, 2G tai 4096." >&2
+    echo "Virheellinen RAM-arvo: '${raw}'. Anna esim. auto, 512, 1024MiB, 2GiB tai 4096." >&2
     return 1
   fi
   if [ "${is_auto}" -eq 0 ] && { [ "${mb}" -lt 64 ] || [ "${mb}" -gt 32768 ]; }; then
@@ -576,7 +576,38 @@ case "$1" in
       exit 1
     fi
     ;;
-  run|info|init|disk|snapshot|windows)
+  info)
+    shift
+    has_config=0
+    has_data_dir=0
+    has_html=0
+    for arg in "$@"; do
+      case "${arg}" in
+        --config|--config=*|-c|-c*) has_config=1 ;;
+        --data-dir|--data-dir=*)    has_data_dir=1 ;;
+        --html|--html=*)            has_html=1 ;;
+      esac
+    done
+    if [ -n "${NATIVE_BIN}" ]; then
+      if [ "${has_config}" -eq 0 ] && [ -f "${VM_CONFIG}" ]; then
+        exec "${NATIVE_BIN}" --config "${VM_CONFIG}" info "$@"
+      fi
+      exec "${NATIVE_BIN}" info "$@"
+    elif [ -n "${PYTHON_BIN}" ] && [ -f "${PY_FILE}" ]; then
+      extra_args=()
+      if [ "${has_data_dir}" -eq 0 ]; then
+        extra_args+=(--data-dir "${VM_DIR}")
+      fi
+      if [ "${has_html}" -eq 0 ] && [ -f "${HTML_FILE}" ]; then
+        extra_args+=(--html "${HTML_FILE}")
+      fi
+      exec "${PYTHON_BIN}" "${PY_FILE}" info "${extra_args[@]}" "$@"
+    else
+      echo "Virhe: bin/isovm puuttuu eika Python 3 / ${PY_FILE} ole saatavilla." >&2
+      exit 1
+    fi
+    ;;
+  run|init|disk|snapshot|windows)
     if [ -n "${NATIVE_BIN}" ]; then
       exec "${NATIVE_BIN}" "$@"
     fi
@@ -586,7 +617,7 @@ case "$1" in
         echo "Asenna natiivimoottori ilman --no-native-lippua tai kayta selain-/Python-tilaa (isovm --web)." >&2
         exit 1
         ;;
-      info|init|disk|run)
+      init|disk|run)
         if [ -n "${PYTHON_BIN}" ] && [ -f "${PY_FILE}" ]; then
           exec "${PYTHON_BIN}" "${PY_FILE}" "$@"
         else

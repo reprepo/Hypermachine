@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import collections
 import ctypes
 import gzip
 import hashlib
@@ -38,11 +39,15 @@ import socket
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
+import urllib.request
 import webbrowser
+import zipfile
 import zlib
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -401,9 +406,86 @@ def create_sparse_isodisk(path: Path, size_gb: int = 16, force: bool = False) ->
     return True
 
 
-def atomic_write_stream(path: Path, rfile, content_length: int) -> int:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".isovm-tmp-", dir=str(path.parent))
+def inspect_isodisk(path: Path) -> Dict[str, object]:
+    """Read and validate an .isodisk (or raw disk) file header."""
+    target = Path(path).expanduser()
+    if not target.is_file():
+        raise FileNotFoundError(f"Disk image not found: {target}")
+    physical_bytes = target.stat().st_size
+    with target.open("rb") as fh:
+        header = fh.read(ISODISK_HEADER_SIZE)
+    if len(header) >= 8 and header[:8] == ISODISK_MAGIC:
+        if len(header) < ISODISK_HEADER_SIZE:
+            raise ValueError(f"Truncated .isodisk header ({len(header)} bytes)")
+        (
+            _magic,
+            version,
+            block_size,
+            virtual_size,
+            l1_offset,
+            l1_entries,
+            flags,
+            backing_path_len,
+        ) = struct.unpack_from("<8sIIQQIII", header, 0)
+        stored_crc = struct.unpack_from("<I", header, ISODISK_HEADER_SIZE - 4)[0]
+        calc_crc = zlib.crc32(memoryview(header)[: ISODISK_HEADER_SIZE - 4]) & 0xFFFFFFFF
+        if stored_crc != calc_crc:
+            raise ValueError(
+                f"Corrupt .isodisk header CRC32 (stored=0x{stored_crc:08x}, expected=0x{calc_crc:08x})"
+            )
+        if version != ISODISK_VERSION:
+            raise ValueError(f"Unsupported .isodisk version: {version}")
+        if block_size == 0 or (block_size & (block_size - 1)) != 0:
+            raise ValueError(f"Invalid .isodisk block_size: {block_size}")
+        backing_path = None
+        if backing_path_len > 0:
+            bp_start = 48
+            bp_end = min(ISODISK_HEADER_SIZE - 4, bp_start + backing_path_len)
+            backing_path = header[bp_start:bp_end].decode("utf-8", errors="replace").rstrip("\x00")
+        allocated_blocks = 0
+        try:
+            l2_entries_per_table = block_size // 8
+            with target.open("rb") as fh:
+                fh.seek(l1_offset)
+                l1_raw = fh.read(l1_entries * 8)
+                for i in range(0, len(l1_raw) - 7, 8):
+                    l2_off = struct.unpack_from("<Q", l1_raw, i)[0]
+                    if l2_off == 0:
+                        continue
+                    fh.seek(l2_off)
+                    l2_raw = fh.read(l2_entries_per_table * 8)
+                    for j in range(0, len(l2_raw) - 7, 8):
+                        blk_off = struct.unpack_from("<Q", l2_raw, j)[0]
+                        if blk_off != 0:
+                            allocated_blocks += 1
+        except OSError:
+            pass
+        return {
+            "path": str(target),
+            "format": "isodisk",
+            "version": version,
+            "block_size": block_size,
+            "virtual_size": virtual_size,
+            "physical_size": physical_bytes,
+            "l1_entries": l1_entries,
+            "flags": flags,
+            "allocated_blocks": allocated_blocks,
+            "backing_path": backing_path,
+        }
+    return {
+        "path": str(target),
+        "format": "raw",
+        "virtual_size": physical_bytes,
+        "physical_size": physical_bytes,
+        "allocated_blocks": 0,
+        "backing_path": None,
+    }
+
+
+def _stream_to_temp_file(parent_dir: Path, rfile, content_length: int) -> Tuple[str, int]:
+    """Stream `content_length` bytes from `rfile` to a temp file in `parent_dir` (no lock held)."""
+    parent_dir.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".isovm-tmp-", dir=str(parent_dir))
     written = 0
     try:
         with os.fdopen(fd, "wb") as fh:
@@ -419,6 +501,18 @@ def atomic_write_stream(path: Path, rfile, content_length: int) -> int:
             os.fsync(fh.fileno())
         if written != content_length:
             raise IOError(f"incomplete upload: expected {content_length} bytes, got {written}")
+        return tmp_name, written
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def atomic_write_stream(path: Path, rfile, content_length: int) -> int:
+    tmp_name, written = _stream_to_temp_file(path.parent, rfile, content_length)
+    try:
         os.replace(tmp_name, str(path))
         return written
     except Exception:
@@ -440,19 +534,53 @@ def sanitize_snapshot_name(raw_name: str) -> Optional[str]:
     return name
 
 
-def sanitize_shared_filename(raw_name: str) -> Optional[str]:
-    """Sanitize a user-uploaded filename for the shared transfer folder."""
+def sanitize_shared_filename(raw_name: str, *, allow_path_basename: bool = True) -> Optional[str]:
+    """Sanitize a user-uploaded filename for the shared transfer folder (Unicode-safe)."""
+    if not isinstance(raw_name, str):
+        return None
+    if not allow_path_basename:
+        if "/" in raw_name or "\\" in raw_name or ".." in raw_name or "\x00" in raw_name:
+            return None
     name = urllib.parse.unquote(raw_name).strip()
-    name = name.replace("\\", "/").split("/")[-1].strip()
+    if "\x00" in name:
+        return None
+    if not allow_path_basename:
+        if "/" in name or "\\" in name or ".." in name:
+            return None
+    else:
+        name = name.replace("\\", "/").split("/")[-1].strip()
     if not name or name in (".", ".."):
         return None
     cleaned = "".join(
-        ch if (32 <= ord(ch) < 127 and ch not in '<>:"/\\|?*') else "_"
+        ch if (
+            ord(ch) >= 32
+            and ord(ch) != 127
+            and ch not in '<>:"/\\|?*'
+            and (ch.isalnum() or ch in " ._-()+[]")
+        ) else "_"
         for ch in name
     ).strip(". ")
-    if not cleaned:
+    if not cleaned or cleaned in (".", ".."):
         return None
     return cleaned[:180]
+
+
+def resolve_path_inside_dir(base_dir: Path, candidate: Path) -> Optional[Path]:
+    """Verify that `candidate` resolves strictly inside `base_dir`."""
+    try:
+        base_resolved = base_dir.expanduser().resolve()
+        cand_expanded = candidate.expanduser()
+        if not cand_expanded.is_absolute():
+            cand_resolved = (base_resolved / cand_expanded).resolve()
+        else:
+            cand_resolved = cand_expanded.resolve()
+        if os.path.commonpath([str(base_resolved), str(cand_resolved)]) != str(base_resolved):
+            return None
+        if cand_resolved == base_resolved:
+            return None
+        return cand_resolved
+    except (OSError, ValueError):
+        return None
 
 
 def detect_host_audio_driver() -> str:
@@ -932,6 +1060,45 @@ def find_ovmf_pair(qemu_bin: Optional[Path], data_dir: Path) -> Tuple[Optional[P
     return None, None
 
 
+def find_ovmf_secboot_pair(qemu_bin: Optional[Path], data_dir: Path) -> Tuple[Optional[Path], Optional[Path]]:
+    """Locate Secure Boot-enabled OVMF CODE + pre-enrolled Microsoft VARS pair (preferred for Windows 11)."""
+    candidates: List[Tuple[Path, Optional[Path]]] = []
+    if qemu_bin is not None:
+        qdir = qemu_bin.parent
+        candidates.extend([
+            (qdir / "share" / "edk2-x86_64-secure-code.fd", qdir / "share" / "edk2-i386-vars.fd"),
+            (qdir / "share" / "qemu" / "edk2-x86_64-secure-code.fd", qdir / "share" / "qemu" / "edk2-i386-vars.fd"),
+            (qdir / "OVMF_CODE_4M.secboot.fd", qdir / "OVMF_VARS_4M.ms.fd"),
+            (qdir / "OVMF_CODE.secboot.fd", qdir / "OVMF_VARS.ms.fd"),
+        ])
+    for d in _portable_qemu_dirs(data_dir):
+        candidates.extend([
+            (d / "ovmf" / "OVMF_CODE_4M.secboot.fd", d / "ovmf" / "OVMF_VARS_4M.ms.fd"),
+            (d / "ovmf" / "OVMF_CODE_4M.secboot.fd", d / "ovmf" / "OVMF_VARS_4M.snakeoil.fd"),
+            (d / "ovmf" / "OVMF_CODE.secboot.fd", d / "ovmf" / "OVMF_VARS.ms.fd"),
+            (d / "OVMF_CODE_4M.secboot.fd", d / "OVMF_VARS_4M.ms.fd"),
+            (d / "OVMF_CODE.secboot.fd", d / "OVMF_VARS.ms.fd"),
+        ])
+    if os.name != "nt":
+        candidates.extend([
+            (Path("/usr/share/OVMF/OVMF_CODE_4M.secboot.fd"), Path("/usr/share/OVMF/OVMF_VARS_4M.ms.fd")),
+            (Path("/usr/share/OVMF/OVMF_CODE_4M.secboot.fd"), Path("/usr/share/OVMF/OVMF_VARS_4M.snakeoil.fd")),
+            (Path("/usr/share/OVMF/OVMF_CODE_4M.secboot.fd"), Path("/usr/share/OVMF/OVMF_VARS_4M.fd")),
+            (Path("/usr/share/OVMF/OVMF_CODE.secboot.fd"), Path("/usr/share/OVMF/OVMF_VARS.ms.fd")),
+            (Path("/usr/share/edk2/ovmf/OVMF_CODE.secboot.fd"), Path("/usr/share/edk2/ovmf/OVMF_VARS.secboot.fd")),
+            (Path("/usr/share/edk2/ovmf/OVMF_CODE.secboot.fd"), Path("/usr/share/edk2/ovmf/OVMF_VARS.fd")),
+            (Path("/usr/share/edk2-ovmf/x64/OVMF_CODE.secboot.4m.fd"), Path("/usr/share/edk2-ovmf/x64/OVMF_VARS.4m.fd")),
+            (Path("/usr/share/edk2-ovmf/x64/OVMF_CODE.secboot.fd"), Path("/usr/share/edk2-ovmf/x64/OVMF_VARS.fd")),
+            (Path("/usr/share/qemu/edk2-x86_64-secure-code.fd"), Path("/usr/share/qemu/edk2-i386-vars.fd")),
+        ])
+    for code, vars_p in candidates:
+        if code.is_file():
+            valid_vars = _find_sibling_ovmf_vars(code, vars_p)
+            if valid_vars is not None:
+                return code, valid_vars
+    return None, None
+
+
 def is_kvm_available() -> bool:
     if sys.platform.startswith("linux"):
         try:
@@ -1160,9 +1327,11 @@ class QemuX86Manager:
     def __init__(self, data_dir: Path) -> None:
         self.data_dir = data_dir
         self.lock = threading.RLock()
+        self._hmp_lock = threading.Lock()
         self.proc: Optional[subprocess.Popen] = None
         self.swtpm_proc: Optional[subprocess.Popen] = None
         self.tpm_sock_path: Optional[Path] = None
+        self._tpm_temp_dir: Optional[Path] = None
         self.active_profile_id: Optional[str] = None
         self.active_profile: Optional[Dict[str, object]] = None
         self.vnc_port: Optional[int] = None
@@ -1289,38 +1458,83 @@ class QemuX86Manager:
             return None
         tpm_dir = profile_dir / "tpm"
         tpm_dir.mkdir(parents=True, exist_ok=True)
-        sock_path = tpm_dir / "swtpm-sock"
+        # Place UNIX control socket in a short, comma-free temp dir (avoids AF_UNIX 108-byte & swtpm comma bugs)
+        sock_dir = Path(tempfile.mkdtemp(prefix="isovm-tpm-"))
+        sock_path = sock_dir / "swtpm-sock"
+        state_dir_arg = tpm_dir
+        if "," in str(tpm_dir):
+            link_path = sock_dir / "state"
+            try:
+                os.symlink(str(tpm_dir), str(link_path))
+                state_dir_arg = link_path
+            except OSError:
+                state_dir_arg = tpm_dir
+
+        log_path = tpm_dir / "swtpm.log"
+        log_fh = None
         try:
-            sock_path.unlink()
-        except OSError:
-            pass
-        proc = subprocess.Popen(
-            [
-                str(swtpm_bin),
-                "socket",
-                "--tpmstate",
-                f"dir={tpm_dir}",
-                "--ctrl",
-                f"type=unixio,path={sock_path}",
-                "--tpm2",
-            ],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-        )
-        deadline = time.monotonic() + 2.0
+            log_fh = log_path.open("wb")
+            proc = subprocess.Popen(
+                [
+                    str(swtpm_bin),
+                    "socket",
+                    "--tpmstate",
+                    f"dir={state_dir_arg}",
+                    "--ctrl",
+                    f"type=unixio,path={sock_path},terminate",
+                    "--tpm2",
+                    "--terminate",
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=log_fh,
+            )
+        except OSError as exc:
+            if log_fh is not None:
+                try:
+                    log_fh.close()
+                except OSError:
+                    pass
+            shutil.rmtree(sock_dir, ignore_errors=True)
+            self.append_log_line(f"[IsoVM x86_64] swtpm käynnistys epäonnistui: {exc}")
+            return None
+        finally:
+            if log_fh is not None:
+                try:
+                    log_fh.close()
+                except OSError:
+                    pass
+
+        deadline = time.monotonic() + 2.5
         while not sock_path.exists():
             if proc.poll() is not None:
-                err = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
-                self.append_log_line(f"[IsoVM x86_64] swtpm käynnistys epäonnistui: {err.strip()}")
+                err = ""
+                try:
+                    err = log_path.read_text(encoding="utf-8", errors="replace").strip()
+                except OSError:
+                    pass
+                shutil.rmtree(sock_dir, ignore_errors=True)
+                self.append_log_line(f"[IsoVM x86_64] swtpm käynnistys epäonnistui: {err}")
                 return None
             if time.monotonic() >= deadline:
-                proc.terminate()
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    try:
+                        proc.wait(timeout=2.0)
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+                shutil.rmtree(sock_dir, ignore_errors=True)
                 self.append_log_line("[IsoVM x86_64] swtpm aikakatkaisu — jatketaan ilman TPM 2.0:aa.")
                 return None
             time.sleep(0.03)
         self.swtpm_proc = proc
         self.tpm_sock_path = sock_path
+        self._tpm_temp_dir = sock_dir
         return sock_path
 
     def _cleanup_helpers(self) -> None:
@@ -1338,6 +1552,7 @@ class QemuX86Manager:
             except Exception:
                 try:
                     self.swtpm_proc.kill()
+                    self.swtpm_proc.wait(timeout=2.0)
                 except Exception:
                     pass
             self.swtpm_proc = None
@@ -1347,6 +1562,9 @@ class QemuX86Manager:
             except OSError:
                 pass
             self.tpm_sock_path = None
+        if self._tpm_temp_dir is not None:
+            shutil.rmtree(self._tpm_temp_dir, ignore_errors=True)
+            self._tpm_temp_dir = None
         self.vnc_port = None
         self.monitor_port = None
         self.serial_port = None
@@ -1371,36 +1589,66 @@ class QemuX86Manager:
             self.active_profile_id = None
 
     def send_hmp(self, cmd: str, timeout: float = 4.0) -> Tuple[bool, str]:
-        with self.lock:
-            if not self.is_running() or self.monitor_port is None:
-                return False, "x86_64 VM ei ole käynnissä."
-            port = self.monitor_port
-        try:
-            with socket.create_connection(("127.0.0.1", port), timeout=timeout) as s:
-                s.settimeout(0.4)
-                # Drain initial QEMU monitor banner
-                try:
-                    s.recv(4096)
-                except socket.timeout:
-                    pass
-                s.sendall((cmd.strip() + "\n").encode("utf-8"))
-                chunks: List[bytes] = []
-                deadline = time.monotonic() + timeout
-                while time.monotonic() < deadline:
-                    try:
-                        data = s.recv(4096)
-                        if not data:
+        with self._hmp_lock:
+            with self.lock:
+                if not self.is_running() or self.monitor_port is None:
+                    return False, "x86_64 VM ei ole käynnissä."
+                port = self.monitor_port
+            cmd_clean = cmd.strip()
+            deadline = time.monotonic() + max(0.2, float(timeout))
+            try:
+                conn_timeout = max(0.2, min(2.0, deadline - time.monotonic()))
+                with socket.create_connection(("127.0.0.1", port), timeout=conn_timeout) as s:
+                    s.settimeout(0.25)
+                    # Drain initial QEMU monitor greeting until "(qemu) " prompt arrives
+                    banner_buf = bytearray()
+                    banner_deadline = min(deadline, time.monotonic() + min(1.5, max(0.4, timeout * 0.4)))
+                    while time.monotonic() < banner_deadline:
+                        if b"(qemu) " in banner_buf:
                             break
-                        chunks.append(data)
-                        if b"(qemu) " in data:
-                            break
-                    except socket.timeout:
-                        if chunks:
-                            break
-                out = b"".join(chunks).decode("utf-8", errors="replace")
-                return True, out.strip()
-        except OSError as exc:
-            return False, f"QEMU monitor -virhe: {exc}"
+                        try:
+                            chunk = s.recv(4096)
+                            if not chunk:
+                                break
+                            banner_buf.extend(chunk)
+                        except socket.timeout:
+                            continue
+
+                    s.sendall((cmd_clean + "\n").encode("utf-8"))
+
+                    resp_buf = bytearray()
+                    got_prompt = False
+                    while time.monotonic() < deadline:
+                        try:
+                            data = s.recv(4096)
+                            if not data:
+                                break
+                            resp_buf.extend(data)
+                            if b"(qemu) " in resp_buf:
+                                got_prompt = True
+                                break
+                        except socket.timeout:
+                            continue
+
+                    if not got_prompt and time.monotonic() >= deadline:
+                        return False, "QEMU monitor timeout"
+
+                    text = resp_buf.decode("utf-8", errors="replace")
+                    # Strip ANSI/VT100 escape sequences emitted by QEMU readline monitor
+                    text = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", text)
+                    text = text.replace("\r\n", "\n").replace("\r", "\n")
+                    # Remove trailing "(qemu)" prompt
+                    idx = text.rfind("(qemu)")
+                    if idx >= 0:
+                        text = text[:idx]
+                    lines = text.split("\n")
+                    while lines and not lines[0].strip():
+                        lines.pop(0)
+                    if lines and lines[0].strip() == cmd_clean:
+                        lines.pop(0)
+                    return True, "\n".join(lines).strip()
+            except OSError as exc:
+                return False, f"QEMU monitor -virhe: {exc}"
 
     def start(self, profile: Dict[str, object]) -> Dict[str, object]:
         with self.lock:
@@ -1500,48 +1748,59 @@ class QemuX86Manager:
                 vga_model = "std"
 
             # Prepare persistent OVMF_VARS once before launch attempts
+            # For Windows 11 (guest_os == "windows" + TPM + UEFI), prefer Secure Boot OVMF
             fw_pflash_args: List[str] = []
-            if firmware == "uefi" and ovmf_code is not None:
-                if ovmf_vars_tpl is not None:
-                    vars_qcow2 = profile_dir / "OVMF_VARS.qcow2"
-                    vars_raw = profile_dir / "OVMF_VARS.fd"
-                    vars_fmt = "raw"
-                    vars_path = vars_raw
-                    if vars_qcow2.is_file():
-                        vars_fmt = "qcow2"
-                        vars_path = vars_qcow2
-                    elif qemu_img is not None and not vars_raw.is_file():
-                        conv = subprocess.run(
-                            [str(qemu_img), "convert", "-f", "raw", "-O", "qcow2", str(ovmf_vars_tpl), str(vars_qcow2)],
-                            capture_output=True,
-                            text=True,
-                            check=False,
-                        )
-                        if conv.returncode == 0 and vars_qcow2.is_file():
+            use_secboot = False
+            if firmware == "uefi":
+                if is_windows and tpm_req:
+                    sb_code, sb_vars = find_ovmf_secboot_pair(qemu_bin, self.data_dir)
+                    if sb_code is not None and sb_vars is not None:
+                        ovmf_code = sb_code
+                        ovmf_vars_tpl = sb_vars
+                        use_secboot = True
+
+                if ovmf_code is not None:
+                    if ovmf_vars_tpl is not None:
+                        vars_stem = "OVMF_VARS_SECBOOT" if use_secboot else "OVMF_VARS"
+                        vars_qcow2 = profile_dir / f"{vars_stem}.qcow2"
+                        vars_raw = profile_dir / f"{vars_stem}.fd"
+                        vars_fmt = "raw"
+                        vars_path = vars_raw
+                        if vars_qcow2.is_file():
                             vars_fmt = "qcow2"
                             vars_path = vars_qcow2
-                    if vars_fmt == "raw" and not vars_raw.is_file():
-                        shutil.copyfile(ovmf_vars_tpl, vars_raw)
-                    fw_pflash_args = [
-                        "-drive",
-                        f"if=pflash,format=raw,readonly=on,file={_escape_qemu_opt(ovmf_code)}",
-                        "-drive",
-                        f"if=pflash,format={vars_fmt},file={_escape_qemu_opt(vars_path)}",
-                    ]
+                        elif qemu_img is not None and not vars_raw.is_file():
+                            conv = subprocess.run(
+                                [str(qemu_img), "convert", "-f", "raw", "-O", "qcow2", str(ovmf_vars_tpl), str(vars_qcow2)],
+                                capture_output=True,
+                                text=True,
+                                check=False,
+                            )
+                            if conv.returncode == 0 and vars_qcow2.is_file():
+                                vars_fmt = "qcow2"
+                                vars_path = vars_qcow2
+                        if vars_fmt == "raw" and not vars_raw.is_file():
+                            shutil.copyfile(ovmf_vars_tpl, vars_raw)
+                        fw_pflash_args = [
+                            "-drive",
+                            f"if=pflash,format=raw,readonly=on,file={_escape_qemu_opt(ovmf_code)}",
+                            "-drive",
+                            f"if=pflash,format={vars_fmt},file={_escape_qemu_opt(vars_path)}",
+                        ]
+                    else:
+                        # Modern split EDK2/OVMF code images (e.g. edk2-x86_64-code.fd, 3.6 MiB)
+                        # MUST be loaded via pflash, NOT `-bios` (which fails with "could not load PC BIOS").
+                        fw_pflash_args = [
+                            "-drive",
+                            f"if=pflash,format=raw,readonly=on,file={_escape_qemu_opt(ovmf_code)}",
+                        ]
+                        self.append_log_line(
+                            "[IsoVM x86_64] Huom: OVMF_VARS-pohjaa ei löytynyt — käynnistetään UEFI readonly-pflash-tilassa."
+                        )
                 else:
-                    # Modern split EDK2/OVMF code images (e.g. edk2-x86_64-code.fd, 3.6 MiB)
-                    # MUST be loaded via pflash, NOT `-bios` (which fails with "could not load PC BIOS").
-                    fw_pflash_args = [
-                        "-drive",
-                        f"if=pflash,format=raw,readonly=on,file={_escape_qemu_opt(ovmf_code)}",
-                    ]
                     self.append_log_line(
-                        "[IsoVM x86_64] Huom: OVMF_VARS-pohjaa ei löytynyt — käynnistetään UEFI readonly-pflash-tilassa."
+                        "[IsoVM x86_64] Varoitus: OVMF UEFI -firmwarea ei löytynyt, käytetään SeaBIOSia."
                     )
-            elif firmware == "uefi":
-                self.append_log_line(
-                    "[IsoVM x86_64] Varoitus: OVMF UEFI -firmwarea ei löytynyt, käytetään SeaBIOSia."
-                )
 
             # Boot priority indices
             if iso_path is not None:
@@ -1554,116 +1813,31 @@ class QemuX86Manager:
                 disk_boot_idx, cd_boot_idx = 1, 2
 
             def _build_args(attempt_ram_mb: int, vnc_disp: int, mon_port: int, ser_port: int, tpm_sock: Optional[Path]) -> List[str]:
-                cmd: List[str] = [str(qemu_bin)]
-
-                # 1. Accelerator with safe TCG fallback
-                if effective_accel == "kvm":
-                    cmd += ["-accel", "kvm", "-accel", "tcg"]
-                elif effective_accel == "whpx":
-                    cmd += ["-accel", "whpx,kernel-irqchip=off", "-accel", "tcg"]
-                elif effective_accel == "hvf":
-                    cmd += ["-accel", "hvf", "-accel", "tcg"]
-                else:
-                    cmd += ["-accel", "tcg"]
-
-                # 2. Machine, RAM, CPU, RTC
-                cmd += ["-machine", "q35", "-m", f"{attempt_ram_mb}M"]
-                if cpus > 1:
-                    cmd += ["-smp", f"{cpus},sockets=1,cores={cpus},threads=1"]
-
-                if is_windows:
-                    if effective_accel == "kvm":
-                        cmd += [
-                            "-cpu",
-                            "host,hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time,hv_vpindex,hv_synic,hv_stimer",
-                        ]
-                    else:
-                        cmd += ["-cpu", "max,hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time"]
-                    cmd += ["-rtc", "base=localtime,clock=host"]
-                else:
-                    cmd += ["-cpu", "host" if effective_accel == "kvm" else "max"]
-                    cmd += ["-rtc", "base=utc,clock=host"]
-
-                cmd += ["-boot", "menu=on"]
-
-                # 3. Firmware (UEFI OVMF via pflash or default SeaBIOS)
-                if fw_pflash_args:
-                    cmd += fw_pflash_args
-
-                # 5. Primary virtual disk
-                cmd += ["-drive", f"id=disk0,if=none,format={disk_fmt},file={_escape_qemu_opt(disk_path)}"]
-                if disk_bus == "virtio":
-                    cmd += ["-device", f"virtio-blk-pci,drive=disk0,bootindex={disk_boot_idx}"]
-                else:
-                    cmd += ["-device", f"ide-hd,drive=disk0,bus=ide.0,bootindex={disk_boot_idx}"]
-
-                # 6. Installation ISO & optional drivers ISO
-                if iso_path is not None:
-                    cmd += [
-                        "-drive",
-                        f"id=cd0,if=none,media=cdrom,readonly=on,file={_escape_qemu_opt(iso_path)}",
-                        "-device",
-                        f"ide-cd,drive=cd0,bus=ide.1,bootindex={cd_boot_idx}",
-                    ]
-                if drv_path is not None:
-                    cmd += [
-                        "-drive",
-                        f"id=cd1,if=none,media=cdrom,readonly=on,file={_escape_qemu_opt(drv_path)}",
-                        "-device",
-                        "ide-cd,drive=cd1,bus=ide.2",
-                    ]
-
-                # 7. Networking — SLIRP user-mode NAT for real internet (0 admin rights)
-                cmd += ["-netdev", "user,id=net0"]
-                if nic_model == "virtio":
-                    cmd += ["-device", "virtio-net-pci,netdev=net0,id=nic0"]
-                else:
-                    cmd += ["-device", "e1000e,netdev=net0,id=nic0"]
-
-                # 8. Graphics (VNC loopback) + Audio + USB input
-                if vga_model == "virtio":
-                    cmd += ["-device", "virtio-vga"]
-                elif vga_model == "qxl":
-                    cmd += ["-device", "qxl-vga"]
-                else:
-                    cmd += ["-vga", "std"]
-
-                cmd += [
-                    "-device", "qemu-xhci",
-                    "-device", "usb-tablet",
-                    "-device", "usb-kbd",
-                ]
-
-                vnc_target = f"127.0.0.1:{vnc_disp}"
-                if audio_mode == "browser":
-                    cmd += [
-                        "-audiodev", "none,id=snd0",
-                        "-device", "ich9-intel-hda",
-                        "-device", "hda-duplex,audiodev=snd0",
-                    ]
-                    vnc_target = f"127.0.0.1:{vnc_disp},audiodev=snd0"
-                elif audio_mode == "host":
-                    host_drv = detect_host_audio_driver()
-                    cmd += [
-                        "-audiodev", f"{host_drv},id=snd0",
-                        "-device", "ich9-intel-hda",
-                        "-device", "hda-duplex,audiodev=snd0",
-                    ]
-
-                cmd += [
-                    "-vnc", vnc_target,
-                    "-monitor", f"tcp:127.0.0.1:{mon_port},server=on,wait=off",
-                    "-serial", f"tcp:127.0.0.1:{ser_port},server=on,wait=off",
-                ]
-
-                # 9. Optional software TPM 2.0 (for Windows 11)
-                if tpm_sock is not None:
-                    cmd += [
-                        "-chardev", f"socket,id=chrtpm,path={_escape_qemu_opt(tpm_sock)}",
-                        "-tpmdev", "emulator,id=tpm0,chardev=chrtpm",
-                        "-device", "tpm-tis,tpmdev=tpm0",
-                    ]
-                return cmd
+                return self._compose_qemu_args(
+                    qemu_bin=qemu_bin,
+                    effective_accel=effective_accel,
+                    attempt_ram_mb=attempt_ram_mb,
+                    cpus=cpus,
+                    is_windows=is_windows,
+                    firmware=firmware,
+                    use_secboot=use_secboot,
+                    fw_pflash_args=fw_pflash_args,
+                    disk_path=disk_path,
+                    disk_fmt=disk_fmt,
+                    disk_bus=disk_bus,
+                    disk_boot_idx=disk_boot_idx,
+                    iso_path=iso_path,
+                    cd_boot_idx=cd_boot_idx,
+                    drv_path=drv_path,
+                    nic_model=nic_model,
+                    net_enabled=net_enabled,
+                    vga_model=vga_model,
+                    audio_mode=audio_mode,
+                    vnc_disp=vnc_disp,
+                    mon_port=mon_port,
+                    ser_port=ser_port,
+                    tpm_sock=tpm_sock,
+                )
 
             if effective_accel not in ("kvm", "whpx", "hvf"):
                 effective_accel = "tcg"
@@ -1848,13 +2022,174 @@ class QemuX86Manager:
             t_ser.start()
             self._reader_threads = [t_err, t_ser]
 
-            # If profile asked for air-gap initially, disable NIC link via HMP
+            # If profile asked for air-gap initially, QEMU was launched paused (-S):
+            # verify NIC link is disabled BEFORE resuming CPU so there is zero boot-time leak window.
             if not net_enabled:
-                self.send_hmp("set_link nic0 off", timeout=2.0)
+                ok_link, out_link = self.send_hmp("set_link nic0 off", timeout=3.0)
+                if not ok_link:
+                    self.stop()
+                    self.last_error = f"Air-gap link disable failed: {out_link}"
+                    raise RuntimeError(self.last_error)
+                ok_cont, out_cont = self.send_hmp("cont", timeout=3.0)
+                if not ok_cont:
+                    self.stop()
+                    self.last_error = f"Failed to resume guest after air-gap setup: {out_cont}"
+                    raise RuntimeError(self.last_error)
 
             if vnc_ready:
                 self.append_log_line(f"[IsoVM x86_64] VNC-näyttö valmis (127.0.0.1:{vnc_port}).")
             return self.status_dict()
+
+    @staticmethod
+    def _compose_qemu_args(
+        *,
+        qemu_bin: Path,
+        effective_accel: str,
+        attempt_ram_mb: int,
+        cpus: int,
+        is_windows: bool,
+        firmware: str,
+        use_secboot: bool,
+        fw_pflash_args: List[str],
+        disk_path: Path,
+        disk_fmt: str,
+        disk_bus: str,
+        disk_boot_idx: int,
+        iso_path: Optional[Path],
+        cd_boot_idx: int,
+        drv_path: Optional[Path],
+        nic_model: str,
+        net_enabled: bool,
+        vga_model: str,
+        audio_mode: str,
+        vnc_disp: int,
+        mon_port: int,
+        ser_port: int,
+        tpm_sock: Optional[Path],
+    ) -> List[str]:
+        cmd: List[str] = [str(qemu_bin)]
+
+        # 1. Accelerator with safe TCG fallback
+        if effective_accel == "kvm":
+            cmd += ["-accel", "kvm", "-accel", "tcg"]
+        elif effective_accel == "whpx":
+            cmd += ["-accel", "whpx,kernel-irqchip=off", "-accel", "tcg"]
+        elif effective_accel == "hvf":
+            cmd += ["-accel", "hvf", "-accel", "tcg"]
+        else:
+            cmd += ["-accel", "tcg"]
+
+        # 2. Machine, RAM, CPU, RTC
+        if use_secboot:
+            machine_spec = "q35,smm=on"
+        elif disk_bus == "ide" and firmware != "uefi":
+            machine_spec = "pc"
+        else:
+            machine_spec = "q35"
+        cmd += ["-machine", machine_spec, "-m", f"{attempt_ram_mb}M"]
+        if use_secboot:
+            cmd += ["-global", "driver=cfi.pflash01,property=secure,value=on"]
+        if cpus > 1:
+            cmd += ["-smp", f"{cpus},sockets=1,cores={cpus},threads=1"]
+
+        # Prevent OVMF UEFI #PF crash on hosts with wide physical address spaces (>39 bits) under KVM
+        kvm_phys_bits = ",host-phys-bits=on,host-phys-bits-limit=39" if (effective_accel == "kvm" and attempt_ram_mb <= 32768) else ""
+        if is_windows:
+            if effective_accel == "kvm":
+                cmd += [
+                    "-cpu",
+                    f"host{kvm_phys_bits},hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time,hv_vpindex,hv_synic,hv_stimer",
+                ]
+            else:
+                cmd += ["-cpu", "max,hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time"]
+            cmd += ["-rtc", "base=localtime,clock=host"]
+        else:
+            cmd += ["-cpu", f"host{kvm_phys_bits}" if effective_accel == "kvm" else "max"]
+            cmd += ["-rtc", "base=utc,clock=host"]
+
+        cmd += ["-boot", "menu=on"]
+        if not net_enabled:
+            # Start guest CPU stopped so we can verify `set_link nic0 off` before guest executes any instruction
+            cmd += ["-S"]
+
+        # 3. Firmware (UEFI OVMF via pflash or default SeaBIOS)
+        if fw_pflash_args:
+            cmd += fw_pflash_args
+
+        # 5. Primary virtual disk
+        cmd += ["-drive", f"id=disk0,if=none,format={disk_fmt},file={_escape_qemu_opt(disk_path)}"]
+        if disk_bus == "virtio":
+            cmd += ["-device", f"virtio-blk-pci,drive=disk0,bootindex={disk_boot_idx}"]
+        else:
+            cmd += ["-device", f"ide-hd,drive=disk0,bus=ide.0,bootindex={disk_boot_idx}"]
+
+        # 6. Installation ISO & optional drivers ISO
+        if iso_path is not None:
+            cmd += [
+                "-drive",
+                f"id=cd0,if=none,media=cdrom,readonly=on,file={_escape_qemu_opt(iso_path)}",
+                "-device",
+                f"ide-cd,drive=cd0,bus=ide.1,bootindex={cd_boot_idx}",
+            ]
+        if drv_path is not None:
+            cmd += [
+                "-drive",
+                f"id=cd1,if=none,media=cdrom,readonly=on,file={_escape_qemu_opt(drv_path)}",
+                "-device",
+                "ide-cd,drive=cd1,bus=ide.2",
+            ]
+
+        # 7. Networking — SLIRP user-mode NAT for real internet (0 admin rights)
+        cmd += ["-netdev", "user,id=net0"]
+        if nic_model == "virtio":
+            cmd += ["-device", "virtio-net-pci,netdev=net0,id=nic0"]
+        else:
+            cmd += ["-device", "e1000e,netdev=net0,id=nic0"]
+
+        # 8. Graphics (VNC loopback) + Audio + USB input
+        if vga_model == "virtio":
+            cmd += ["-device", "virtio-vga"]
+        elif vga_model == "qxl":
+            cmd += ["-device", "qxl-vga"]
+        else:
+            cmd += ["-vga", "std"]
+
+        cmd += [
+            "-device", "qemu-xhci",
+            "-device", "usb-tablet",
+            "-device", "usb-kbd",
+        ]
+
+        vnc_target = f"127.0.0.1:{vnc_disp}"
+        if audio_mode == "browser":
+            cmd += [
+                "-audiodev", "none,id=snd0",
+                "-device", "ich9-intel-hda",
+                "-device", "hda-duplex,audiodev=snd0",
+            ]
+            vnc_target = f"127.0.0.1:{vnc_disp},audiodev=snd0"
+        elif audio_mode == "host":
+            host_drv = detect_host_audio_driver()
+            cmd += [
+                "-audiodev", f"{host_drv},id=snd0",
+                "-device", "ich9-intel-hda",
+                "-device", "hda-duplex,audiodev=snd0",
+            ]
+
+        cmd += [
+            "-vnc", vnc_target,
+            "-monitor", f"tcp:127.0.0.1:{mon_port},server=on,wait=off",
+            "-serial", f"tcp:127.0.0.1:{ser_port},server=on,wait=off",
+        ]
+
+        # 9. Optional software TPM 2.0 (for Windows 11)
+        if tpm_sock is not None:
+            cmd += [
+                "-chardev", f"socket,id=chrtpm,path={_escape_qemu_opt(tpm_sock)}",
+                "-tpmdev", "emulator,id=tpm0,chardev=chrtpm",
+                "-device", "tpm-tis,tpmdev=tpm0",
+            ]
+        return cmd
 
     def set_network_enabled(self, enabled: bool) -> Tuple[bool, str]:
         with self.lock:
@@ -1899,13 +2234,18 @@ def _ws_send_frame(sock: socket.socket, opcode: int, payload: bytes) -> None:
     sock.sendall(bytes(header) + payload)
 
 
+MAX_WS_FRAME_BYTES = 16 * 1024 * 1024  # 16 MiB safety cap per WS frame/message
+
+
 class _WsFrameParser:
     """Incremental RFC 6455 client-to-server WebSocket frame parser."""
 
-    def __init__(self) -> None:
+    def __init__(self, max_frame_bytes: int = MAX_WS_FRAME_BYTES) -> None:
         self.buf = bytearray()
+        self.max_frame_bytes = max_frame_bytes
         self.frag_opcode: Optional[int] = None
         self.frag_chunks: List[bytes] = []
+        self.frag_size: int = 0
 
     def feed(self, data: bytes) -> List[Tuple[int, bytes]]:
         self.buf.extend(data)
@@ -1930,6 +2270,8 @@ class _WsFrameParser:
                     break
                 length = struct.unpack("!Q", self.buf[2:10])[0]
                 idx = 10
+            if length > self.max_frame_bytes:
+                raise ValueError(f"WebSocket frame payload too large ({length} > {self.max_frame_bytes})")
             mask_len = 4 if masked else 0
             total = idx + mask_len + length
             if len(self.buf) < total:
@@ -1951,17 +2293,28 @@ class _WsFrameParser:
                 else:
                     self.frag_opcode = opcode
                     self.frag_chunks = [payload]
+                    self.frag_size = len(payload)
             else:
                 if self.frag_opcode is not None:
+                    self.frag_size += len(payload)
+                    if self.frag_size > self.max_frame_bytes:
+                        raise ValueError(
+                            f"WebSocket fragmented message too large ({self.frag_size} > {self.max_frame_bytes})"
+                        )
                     self.frag_chunks.append(payload)
                     if fin:
                         frames.append((self.frag_opcode, b"".join(self.frag_chunks)))
                         self.frag_opcode = None
                         self.frag_chunks = []
+                        self.frag_size = 0
         return frames
 
 
-def proxy_websocket_to_vnc(client_sock: socket.socket, vnc_port: int) -> None:
+def proxy_websocket_to_vnc(
+    client_sock: socket.socket,
+    vnc_port: int,
+    initial_data: bytes = b"",
+) -> None:
     """Bidirectional RFC 6455 binary WebSocket <-> local QEMU VNC TCP proxy."""
     vnc_sock: Optional[socket.socket] = None
     deadline = time.monotonic() + 3.0
@@ -1989,6 +2342,42 @@ def proxy_websocket_to_vnc(client_sock: socket.socket, vnc_port: int) -> None:
             pass
 
         parser = _WsFrameParser()
+
+        def _handle_client_bytes(raw_bytes: bytes) -> bool:
+            try:
+                frames = parser.feed(raw_bytes)
+            except ValueError:
+                try:
+                    client_sock.setblocking(True)
+                    _ws_send_frame(client_sock, 0x8, struct.pack("!H", 1009) + b"Message too big")
+                except OSError:
+                    pass
+                return False
+            for opcode, payload in frames:
+                if opcode == 0x8:  # Close
+                    try:
+                        client_sock.setblocking(True)
+                        _ws_send_frame(client_sock, 0x8, b"")
+                    except OSError:
+                        pass
+                    return False
+                elif opcode == 0x9:  # Ping -> Pong
+                    client_sock.setblocking(True)
+                    try:
+                        _ws_send_frame(client_sock, 0xA, payload)
+                    finally:
+                        client_sock.setblocking(False)
+                elif opcode in (0x1, 0x2) and payload:
+                    vnc_sock.setblocking(True)
+                    try:
+                        vnc_sock.sendall(payload)
+                    finally:
+                        vnc_sock.setblocking(False)
+            return True
+
+        if initial_data and not _handle_client_bytes(initial_data):
+            return
+
         while True:
             readable, _, errored = select.select(
                 [client_sock, vnc_sock], [], [client_sock, vnc_sock], 1.0
@@ -2018,26 +2407,8 @@ def proxy_websocket_to_vnc(client_sock: socket.socket, vnc_port: int) -> None:
                     break
                 if not ws_raw:
                     break
-                for opcode, payload in parser.feed(ws_raw):
-                    if opcode == 0x8:  # Close
-                        try:
-                            client_sock.setblocking(True)
-                            _ws_send_frame(client_sock, 0x8, b"")
-                        except OSError:
-                            pass
-                        return
-                    elif opcode == 0x9:  # Ping -> Pong
-                        client_sock.setblocking(True)
-                        try:
-                            _ws_send_frame(client_sock, 0xA, payload)
-                        finally:
-                            client_sock.setblocking(False)
-                    elif opcode in (0x1, 0x2) and payload:
-                        vnc_sock.setblocking(True)
-                        try:
-                            vnc_sock.sendall(payload)
-                        finally:
-                            vnc_sock.setblocking(False)
+                if not _handle_client_bytes(ws_raw):
+                    return
     except OSError:
         pass
     finally:
@@ -2048,8 +2419,2934 @@ def proxy_websocket_to_vnc(client_sock: socket.socket, vnc_port: int) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Multi-Console Emulator Backend, Portable Launcher & Offscreen Streamer
+# (0 required pip deps — pure Python stdlib + ctypes X11/Win32 capture)
+# ---------------------------------------------------------------------------
+EMULATOR_CONSOLES: Dict[str, Dict[str, object]] = {
+    "nes": {
+        "id": "nes",
+        "name": "NES",
+        "mode": "wasm",
+        "core": "fceumm",
+        "exts": [".nes", ".fds", ".unif", ".unf", ".zip"],
+        "bios_required": False,
+        "bios_recommended": False,
+    },
+    "snes": {
+        "id": "snes",
+        "name": "SNES",
+        "mode": "wasm",
+        "core": "snes9x",
+        "exts": [".sfc", ".smc", ".swc", ".fig", ".zip"],
+        "bios_required": False,
+        "bios_recommended": False,
+    },
+    "gb": {
+        "id": "gb",
+        "name": "Game Boy",
+        "mode": "wasm",
+        "core": "gambatte",
+        "exts": [".gb", ".gbc", ".sgb", ".zip"],
+        "bios_required": False,
+        "bios_recommended": False,
+    },
+    "gba": {
+        "id": "gba",
+        "name": "GBA",
+        "mode": "wasm",
+        "core": "mgba",
+        "exts": [".gba", ".agb", ".zip"],
+        "bios_required": False,
+        "bios_recommended": False,
+    },
+    "n64": {
+        "id": "n64",
+        "name": "N64",
+        "mode": "wasm",
+        "core": "mupen64plus_next",
+        "exts": [".z64", ".n64", ".v64", ".zip"],
+        "bios_required": False,
+        "bios_recommended": False,
+    },
+    "ps1": {
+        "id": "ps1",
+        "name": "PS1",
+        "mode": "wasm",
+        "core": "pcsx_rearmed",
+        "exts": [".bin", ".cue", ".chd", ".iso", ".pbp", ".img", ".zip"],
+        "bios_required": False,
+        "bios_recommended": True,
+    },
+    "gamecube": {
+        "id": "gamecube",
+        "name": "GameCube",
+        "mode": "native-stream",
+        "core": "dolphin",
+        "exts": [".iso", ".gcm", ".rvz", ".gcz", ".ciso", ".wbfs", ".dol", ".elf"],
+        "bios_required": False,
+        "bios_recommended": False,
+    },
+    "ps2": {
+        "id": "ps2",
+        "name": "PS2",
+        "mode": "native-stream",
+        "core": "pcsx2",
+        "exts": [".iso", ".chd", ".cso", ".gz", ".bin", ".mdf"],
+        "bios_required": True,
+        "bios_recommended": True,
+    },
+    "ps3": {
+        "id": "ps3",
+        "name": "PS3",
+        "mode": "native-stream",
+        "core": "rpcs3",
+        "exts": [".iso", ".pkg", ".bin", ".sfb"],
+        "bios_required": True,
+        "bios_recommended": True,
+    },
+}
+
+# Generic archive/disc extensions excluded when scanning/serving from ~/Downloads
+SHARED_DIR_EXCLUDED_EXTS = {".zip", ".gz", ".iso", ".bin", ".img", ".elf", ".tar"}
+
+WEB_CORES_MIME_TYPES: Dict[str, str] = {
+    ".js": "application/javascript; charset=utf-8",
+    ".mjs": "application/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".wasm": "application/wasm",
+    ".data": "application/octet-stream",
+    ".bin": "application/octet-stream",
+    ".json": "application/json; charset=utf-8",
+    ".html": "text/html; charset=utf-8",
+    ".htm": "text/html; charset=utf-8",
+    ".png": "image/png",
+    ".svg": "image/svg+xml",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".woff2": "font/woff2",
+    ".zip": "application/octet-stream",
+    ".7z": "application/octet-stream",
+}
+
+DOM_CODE_TO_X11_KEYSYM: Dict[str, int] = {
+    **{f"Key{chr(c)}": 0x0061 + (c - ord("A")) for c in range(ord("A"), ord("Z") + 1)},
+    **{f"Digit{d}": 0x0030 + d for d in range(10)},
+    **{f"F{i}": 0xFFBE + (i - 1) for i in range(1, 13)},
+    "ArrowUp": 0xFF52,
+    "ArrowDown": 0xFF54,
+    "ArrowLeft": 0xFF51,
+    "ArrowRight": 0xFF53,
+    "Enter": 0xFF0D,
+    "NumpadEnter": 0xFF8D,
+    "Space": 0x0020,
+    "Escape": 0xFF1B,
+    "Tab": 0xFF09,
+    "Backspace": 0xFF08,
+    "Delete": 0xFFFF,
+    "Insert": 0xFF63,
+    "Home": 0xFF50,
+    "End": 0xFF57,
+    "PageUp": 0xFF55,
+    "PageDown": 0xFF56,
+    "ShiftLeft": 0xFFE1,
+    "ShiftRight": 0xFFE2,
+    "ControlLeft": 0xFFE3,
+    "ControlRight": 0xFFE4,
+    "AltLeft": 0xFFE9,
+    "AltRight": 0xFFEA,
+    "Minus": 0x002D,
+    "Equal": 0x003D,
+    "BracketLeft": 0x005B,
+    "BracketRight": 0x005D,
+    "Backslash": 0x005C,
+    "Semicolon": 0x003B,
+    "Quote": 0x0027,
+    "Backquote": 0x0060,
+    "Comma": 0x002C,
+    "Period": 0x002E,
+    "Slash": 0x002F,
+}
+
+DOM_CODE_TO_WIN_VK: Dict[str, int] = {
+    **{f"Key{chr(c)}": c for c in range(ord("A"), ord("Z") + 1)},
+    **{f"Digit{d}": 0x30 + d for d in range(10)},
+    **{f"F{i}": 0x70 + (i - 1) for i in range(1, 13)},
+    "ArrowLeft": 0x25,
+    "ArrowUp": 0x26,
+    "ArrowRight": 0x27,
+    "ArrowDown": 0x28,
+    "Enter": 0x0D,
+    "NumpadEnter": 0x0D,
+    "Space": 0x20,
+    "Escape": 0x1B,
+    "Tab": 0x09,
+    "Backspace": 0x08,
+    "Delete": 0x2E,
+    "Insert": 0x2D,
+    "Home": 0x24,
+    "End": 0x23,
+    "PageUp": 0x21,
+    "PageDown": 0x22,
+    "ShiftLeft": 0xA0,
+    "ShiftRight": 0xA1,
+    "ControlLeft": 0xA2,
+    "ControlRight": 0xA3,
+    "AltLeft": 0xA4,
+    "AltRight": 0xA5,
+    "Minus": 0xBD,
+    "Equal": 0xBB,
+    "BracketLeft": 0xDB,
+    "BracketRight": 0xDD,
+    "Backslash": 0xDC,
+    "Semicolon": 0xBA,
+    "Quote": 0xDE,
+    "Backquote": 0xC0,
+    "Comma": 0xBC,
+    "Period": 0xBE,
+    "Slash": 0xBF,
+}
+
+# Standard W3C Gamepad button index -> DOM KeyboardEvent.code for native 3D emulators
+GAMEPAD_BUTTON_TO_DOM_CODE: Dict[int, str] = {
+    0: "KeyX",         # A / Cross
+    1: "KeyZ",         # B / Circle
+    2: "KeyA",         # X / Square
+    3: "KeyS",         # Y / Triangle
+    4: "KeyQ",         # L1
+    5: "KeyE",         # R1
+    6: "KeyC",         # L2
+    7: "KeyV",         # R2
+    8: "Space",        # Select / Back
+    9: "Enter",        # Start
+    12: "ArrowUp",     # D-pad Up
+    13: "ArrowDown",   # D-pad Down
+    14: "ArrowLeft",   # D-pad Left
+    15: "ArrowRight",  # D-pad Right
+}
+
+
+def resolve_emulators_dir(data_dir: Path) -> Path:
+    """Return primary writable emulators directory and ensure console subfolders exist."""
+    emu_dir = Path(data_dir).expanduser().resolve() / "emulators"
+    emu_dir.mkdir(parents=True, exist_ok=True)
+    for sub in ("roms", "bios", "saves"):
+        for cid in EMULATOR_CONSOLES:
+            (emu_dir / sub / cid).mkdir(parents=True, exist_ok=True)
+    return emu_dir
+
+
+def _emulator_search_dirs(data_dir: Path) -> List[Path]:
+    """Ordered, deduplicated candidate directories containing portable emulator bundles."""
+    sd = _script_dir()
+    raw = [
+        Path(data_dir).expanduser().resolve() / "emulators",
+        sd / "emulators",
+        sd.parent / "emulators",
+        Path.cwd() / "emulators",
+    ]
+    out: List[Path] = []
+    seen: set = set()
+    for p in raw:
+        try:
+            rp = p.resolve()
+        except OSError:
+            rp = p
+        key = str(rp)
+        if key not in seen:
+            seen.add(key)
+            out.append(rp)
+    return out
+
+
+def _collect_descendant_pids(root_pid: int) -> set:
+    """Collect root_pid and all descendant PIDs (important for AppImage wrappers on Linux)."""
+    pids = {root_pid}
+    if not sys.platform.startswith("linux"):
+        return pids
+    children_map: Dict[int, List[int]] = {}
+    try:
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            pid = int(entry)
+            try:
+                with open(f"/proc/{pid}/stat", "r", encoding="ascii", errors="ignore") as fh:
+                    stat_txt = fh.read()
+                rparen = stat_txt.rfind(")")
+                if rparen > 0:
+                    rest = stat_txt[rparen + 2 :].split()
+                    if len(rest) >= 2:
+                        ppid = int(rest[1])
+                        children_map.setdefault(ppid, []).append(pid)
+            except OSError:
+                continue
+    except OSError:
+        return pids
+
+    queue = [root_pid]
+    while queue:
+        cur = queue.pop()
+        for ch in children_map.get(cur, ()):
+            if ch not in pids:
+                pids.add(ch)
+                queue.append(ch)
+    return pids
+
+
+def _bgra_to_rgba(raw: bytes, width: int, height: int, stride: int, alpha_plane: bytes) -> bytes:
+    """Convert 32-bit BGRA/BGRX buffer to packed RGBA8888 using C-speed bytearray slicing."""
+    row_bytes = width * 4
+    expected = row_bytes * height
+    if stride == row_bytes and len(raw) >= expected:
+        src = raw[:expected]
+    else:
+        buf = bytearray(expected)
+        for y in range(height):
+            s = y * stride
+            d = y * row_bytes
+            chunk = raw[s : s + row_bytes]
+            buf[d : d + len(chunk)] = chunk
+        src = bytes(buf)
+    rgba = bytearray(expected)
+    rgba[0::4] = src[2::4]
+    rgba[1::4] = src[1::4]
+    rgba[2::4] = src[0::4]
+    rgba[3::4] = alpha_plane
+    return bytes(rgba)
+
+
+# ---------------------------------------------------------------------------
+# Pure-ctypes X11 Offscreen Capture + Input Backend (Tier 1 Xvfb / Tier 2 XComposite)
+# ---------------------------------------------------------------------------
+_X11_ERROR_HANDLER_CB = None
+_X11_THREADS_INIT_DONE = False
+
+
+class _XWindowAttributes(ctypes.Structure):
+    _fields_ = [
+        ("x", ctypes.c_int),
+        ("y", ctypes.c_int),
+        ("width", ctypes.c_int),
+        ("height", ctypes.c_int),
+        ("border_width", ctypes.c_int),
+        ("depth", ctypes.c_int),
+        ("visual", ctypes.c_void_p),
+        ("root", ctypes.c_ulong),
+        ("c_class", ctypes.c_int),
+        ("bit_gravity", ctypes.c_int),
+        ("win_gravity", ctypes.c_int),
+        ("backing_store", ctypes.c_int),
+        ("backing_planes", ctypes.c_ulong),
+        ("backing_pixel", ctypes.c_ulong),
+        ("save_under", ctypes.c_int),
+        ("colormap", ctypes.c_ulong),
+        ("map_installed", ctypes.c_int),
+        ("map_state", ctypes.c_int),
+        ("all_event_masks", ctypes.c_long),
+        ("your_event_mask", ctypes.c_long),
+        ("do_not_propagate_mask", ctypes.c_long),
+        ("override_redirect", ctypes.c_int),
+        ("screen", ctypes.c_void_p),
+    ]
+
+
+class _XImageFuncs(ctypes.Structure):
+    _fields_ = [
+        ("create_image", ctypes.c_void_p),
+        ("destroy_image", ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)),
+        ("get_pixel", ctypes.c_void_p),
+        ("put_pixel", ctypes.c_void_p),
+        ("sub_image", ctypes.c_void_p),
+        ("add_pixel", ctypes.c_void_p),
+    ]
+
+
+class _XImage(ctypes.Structure):
+    _fields_ = [
+        ("width", ctypes.c_int),
+        ("height", ctypes.c_int),
+        ("xoffset", ctypes.c_int),
+        ("format", ctypes.c_int),
+        ("data", ctypes.c_void_p),
+        ("byte_order", ctypes.c_int),
+        ("bitmap_unit", ctypes.c_int),
+        ("bitmap_bit_order", ctypes.c_int),
+        ("bitmap_pad", ctypes.c_int),
+        ("depth", ctypes.c_int),
+        ("bytes_per_line", ctypes.c_int),
+        ("bits_per_pixel", ctypes.c_int),
+        ("red_mask", ctypes.c_ulong),
+        ("green_mask", ctypes.c_ulong),
+        ("blue_mask", ctypes.c_ulong),
+        ("obdata", ctypes.c_void_p),
+        ("f", _XImageFuncs),
+    ]
+
+
+class _XKeyEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("serial", ctypes.c_ulong),
+        ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("window", ctypes.c_ulong),
+        ("root", ctypes.c_ulong),
+        ("subwindow", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("x", ctypes.c_int),
+        ("y", ctypes.c_int),
+        ("x_root", ctypes.c_int),
+        ("y_root", ctypes.c_int),
+        ("state", ctypes.c_uint),
+        ("keycode", ctypes.c_uint),
+        ("same_screen", ctypes.c_int),
+    ]
+
+
+class _XButtonEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("serial", ctypes.c_ulong),
+        ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("window", ctypes.c_ulong),
+        ("root", ctypes.c_ulong),
+        ("subwindow", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("x", ctypes.c_int),
+        ("y", ctypes.c_int),
+        ("x_root", ctypes.c_int),
+        ("y_root", ctypes.c_int),
+        ("state", ctypes.c_uint),
+        ("button", ctypes.c_uint),
+        ("same_screen", ctypes.c_int),
+    ]
+
+
+class _XMotionEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("serial", ctypes.c_ulong),
+        ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("window", ctypes.c_ulong),
+        ("root", ctypes.c_ulong),
+        ("subwindow", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("x", ctypes.c_int),
+        ("y", ctypes.c_int),
+        ("x_root", ctypes.c_int),
+        ("y_root", ctypes.c_int),
+        ("state", ctypes.c_uint),
+        ("is_hint", ctypes.c_char),
+        ("same_screen", ctypes.c_int),
+    ]
+
+
+class _XClientMessageData(ctypes.Union):
+    _fields_ = [
+        ("b", ctypes.c_char * 20),
+        ("s", ctypes.c_short * 10),
+        ("l", ctypes.c_long * 5),
+    ]
+
+
+class _XClientMessageEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("serial", ctypes.c_ulong),
+        ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("window", ctypes.c_ulong),
+        ("message_type", ctypes.c_ulong),
+        ("format", ctypes.c_int),
+        ("data", _XClientMessageData),
+    ]
+
+
+class _XEvent(ctypes.Union):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("xkey", _XKeyEvent),
+        ("xbutton", _XButtonEvent),
+        ("xmotion", _XMotionEvent),
+        ("xclient", _XClientMessageEvent),
+        ("pad", ctypes.c_long * 24),
+    ]
+
+
+def _load_x11_libs() -> Tuple[Optional[ctypes.CDLL], Optional[ctypes.CDLL], Optional[ctypes.CDLL]]:
+    global _X11_ERROR_HANDLER_CB, _X11_THREADS_INIT_DONE
+    try:
+        x11 = ctypes.CDLL("libX11.so.6")
+    except OSError:
+        return None, None, None
+
+    if not _X11_THREADS_INIT_DONE:
+        try:
+            x11.XInitThreads()
+        except Exception:
+            pass
+        _X11_THREADS_INIT_DONE = True
+
+    if _X11_ERROR_HANDLER_CB is None:
+        cb_type = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+        _X11_ERROR_HANDLER_CB = cb_type(lambda _dpy, _ev: 0)
+        try:
+            x11.XSetErrorHandler.argtypes = [ctypes.c_void_p]
+            x11.XSetErrorHandler.restype = ctypes.c_void_p
+            x11.XSetErrorHandler(_X11_ERROR_HANDLER_CB)
+        except Exception:
+            pass
+
+    # Configure function signatures on libX11
+    x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    x11.XOpenDisplay.restype = ctypes.c_void_p
+    x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+    x11.XCloseDisplay.restype = ctypes.c_int
+    x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+    x11.XDefaultRootWindow.restype = ctypes.c_ulong
+    x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+    x11.XInternAtom.restype = ctypes.c_ulong
+    x11.XQueryTree.argtypes = [
+        ctypes.c_void_p, ctypes.c_ulong,
+        ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
+        ctypes.POINTER(ctypes.POINTER(ctypes.c_ulong)), ctypes.POINTER(ctypes.c_uint),
+    ]
+    x11.XQueryTree.restype = ctypes.c_int
+    x11.XFree.argtypes = [ctypes.c_void_p]
+    x11.XFree.restype = ctypes.c_int
+    x11.XGetWindowProperty.argtypes = [
+        ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong,
+        ctypes.c_long, ctypes.c_long, ctypes.c_int, ctypes.c_ulong,
+        ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    x11.XGetWindowProperty.restype = ctypes.c_int
+    x11.XGetWindowAttributes.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(_XWindowAttributes)]
+    x11.XGetWindowAttributes.restype = ctypes.c_int
+    x11.XGetImage.argtypes = [
+        ctypes.c_void_p, ctypes.c_ulong,
+        ctypes.c_int, ctypes.c_int, ctypes.c_uint, ctypes.c_uint,
+        ctypes.c_ulong, ctypes.c_int,
+    ]
+    x11.XGetImage.restype = ctypes.POINTER(_XImage)
+    x11.XMoveResizeWindow.argtypes = [
+        ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int, ctypes.c_uint, ctypes.c_uint
+    ]
+    x11.XMoveResizeWindow.restype = ctypes.c_int
+    x11.XChangeProperty.argtypes = [
+        ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong,
+        ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int,
+    ]
+    x11.XChangeProperty.restype = ctypes.c_int
+    x11.XSendEvent.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_long, ctypes.POINTER(_XEvent)]
+    x11.XSendEvent.restype = ctypes.c_int
+    x11.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    x11.XKeysymToKeycode.restype = ctypes.c_ubyte
+    x11.XFlush.argtypes = [ctypes.c_void_p]
+    x11.XFlush.restype = ctypes.c_int
+    x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    x11.XSync.restype = ctypes.c_int
+    x11.XFreePixmap.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    x11.XFreePixmap.restype = ctypes.c_int
+
+    xcomp: Optional[ctypes.CDLL] = None
+    try:
+        xcomp = ctypes.CDLL("libXcomposite.so.1")
+        xcomp.XCompositeRedirectWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int]
+        xcomp.XCompositeRedirectWindow.restype = None
+        xcomp.XCompositeNameWindowPixmap.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+        xcomp.XCompositeNameWindowPixmap.restype = ctypes.c_ulong
+    except OSError:
+        xcomp = None
+
+    xtst: Optional[ctypes.CDLL] = None
+    try:
+        xtst = ctypes.CDLL("libXtst.so.6")
+        xtst.XTestFakeKeyEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
+        xtst.XTestFakeKeyEvent.restype = ctypes.c_int
+        xtst.XTestFakeButtonEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
+        xtst.XTestFakeButtonEvent.restype = ctypes.c_int
+        xtst.XTestFakeMotionEvent.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_ulong]
+        xtst.XTestFakeMotionEvent.restype = ctypes.c_int
+    except OSError:
+        xtst = None
+
+    return x11, xcomp, xtst
+
+
+def _alloc_free_x_display(start: int = 99, end: int = 199) -> int:
+    for d in range(start, end + 1):
+        if not os.path.exists(f"/tmp/.X{d}-lock") and not os.path.exists(f"/tmp/.X11-unix/X{d}"):
+            return d
+    return start
+
+
+class _X11CaptureBackend:
+    """Linux pure-ctypes X11 capture & input injection for both Tier 1 (Xvfb) and Tier 2 (XComposite)."""
+
+    def __init__(self, display_name: str, mode: str, target_pid: int, width: int, height: int) -> None:
+        self.display_name = display_name
+        self.mode = mode  # "xvfb" or "xcomposite"
+        self.target_pid = target_pid
+        self.width = max(160, width)
+        self.height = max(120, height)
+        self.x11, self.xcomp, self.xtst = _load_x11_libs()
+        self.dpy: Optional[int] = None
+        self.root: int = 0
+        self.target_win: int = 0
+        self._hidden_wins: set = set()
+        self._lock = threading.Lock()
+        self._alpha_cache: Tuple[int, int, bytes] = (0, 0, b"")
+        self._atom_pid = 0
+        self._atom_wm_state = 0
+        self._atom_skip_taskbar = 0
+        self._atom_skip_pager = 0
+        self._atom_opacity = 0
+        self._atom_cardinal = 6  # XA_CARDINAL
+        self._atom_atom = 4      # XA_ATOM
+
+    def open(self) -> bool:
+        if self.x11 is None:
+            return False
+        dpy = self.x11.XOpenDisplay(self.display_name.encode("utf-8"))
+        if not dpy:
+            return False
+        self.dpy = dpy
+        self.root = int(self.x11.XDefaultRootWindow(dpy))
+        self._atom_pid = int(self.x11.XInternAtom(dpy, b"_NET_WM_PID", 0))
+        self._atom_wm_state = int(self.x11.XInternAtom(dpy, b"_NET_WM_STATE", 0))
+        self._atom_skip_taskbar = int(self.x11.XInternAtom(dpy, b"_NET_WM_STATE_SKIP_TASKBAR", 0))
+        self._atom_skip_pager = int(self.x11.XInternAtom(dpy, b"_NET_WM_STATE_SKIP_PAGER", 0))
+        self._atom_opacity = int(self.x11.XInternAtom(dpy, b"_NET_WM_WINDOW_OPACITY", 0))
+        return True
+
+    def close(self) -> None:
+        with self._lock:
+            if self.dpy and self.x11:
+                try:
+                    self.x11.XCloseDisplay(self.dpy)
+                except Exception:
+                    pass
+            self.dpy = None
+            self.target_win = 0
+
+    def _window_pid(self, wid: int) -> Optional[int]:
+        if not self.dpy or not self.x11 or not self._atom_pid:
+            return None
+        actual_type = ctypes.c_ulong(0)
+        actual_fmt = ctypes.c_int(0)
+        nitems = ctypes.c_ulong(0)
+        bytes_after = ctypes.c_ulong(0)
+        prop_ptr = ctypes.c_void_p(0)
+        rc = self.x11.XGetWindowProperty(
+            self.dpy, wid, self._atom_pid, 0, 1, 0, self._atom_cardinal,
+            ctypes.byref(actual_type), ctypes.byref(actual_fmt),
+            ctypes.byref(nitems), ctypes.byref(bytes_after), ctypes.byref(prop_ptr),
+        )
+        if rc == 0 and prop_ptr.value and nitems.value >= 1:
+            try:
+                pid_val = ctypes.cast(prop_ptr, ctypes.POINTER(ctypes.c_ulong)).contents.value
+                return int(pid_val)
+            finally:
+                self.x11.XFree(prop_ptr)
+        if prop_ptr.value:
+            self.x11.XFree(prop_ptr)
+        return None
+
+    def _walk_windows(self, wid: int, depth: int, out: List[int]) -> None:
+        if depth > 4 or not self.dpy or not self.x11:
+            return
+        root_ret = ctypes.c_ulong(0)
+        parent_ret = ctypes.c_ulong(0)
+        children_ptr = ctypes.POINTER(ctypes.c_ulong)()
+        nchildren = ctypes.c_uint(0)
+        if not self.x11.XQueryTree(
+            self.dpy, wid, ctypes.byref(root_ret), ctypes.byref(parent_ret),
+            ctypes.byref(children_ptr), ctypes.byref(nchildren),
+        ):
+            return
+        try:
+            for i in range(nchildren.value):
+                cid = int(children_ptr[i])
+                out.append(cid)
+                if depth < 3:
+                    self._walk_windows(cid, depth + 1, out)
+        finally:
+            if children_ptr:
+                self.x11.XFree(children_ptr)
+
+    def _hide_offscreen_window(self, wid: int) -> None:
+        """Make window invisible on host desktop (Tier 2 XComposite offscreen redirection)."""
+        if not self.dpy or not self.x11 or wid in self._hidden_wins:
+            return
+        self._hidden_wins.add(wid)
+        # 1. Skip taskbar & pager via _NET_WM_STATE
+        states = (ctypes.c_ulong * 2)(self._atom_skip_taskbar, self._atom_skip_pager)
+        self.x11.XChangeProperty(
+            self.dpy, wid, self._atom_wm_state, self._atom_atom, 32, 0,
+            ctypes.byref(states), 2,
+        )
+        # Also send _NET_WM_STATE ClientMessage to root for running EWMH window managers
+        ev = _XEvent()
+        ev.xclient.type = 33  # ClientMessage
+        ev.xclient.window = wid
+        ev.xclient.message_type = self._atom_wm_state
+        ev.xclient.format = 32
+        ev.xclient.data.l[0] = 1  # _NET_WM_STATE_ADD
+        ev.xclient.data.l[1] = self._atom_skip_taskbar
+        ev.xclient.data.l[2] = self._atom_skip_pager
+        ev.xclient.data.l[3] = 1
+        self.x11.XSendEvent(self.dpy, self.root, 0, (1 << 19) | (1 << 20), ctypes.byref(ev))
+
+        # 2. Zero window opacity (_NET_WM_WINDOW_OPACITY = 0)
+        opacity = ctypes.c_ulong(0)
+        self.x11.XChangeProperty(
+            self.dpy, wid, self._atom_opacity, self._atom_cardinal, 32, 0,
+            ctypes.byref(opacity), 1,
+        )
+
+        # 3. Redirect window offscreen via XComposite (CompositeRedirectManual = 1)
+        if self.xcomp is not None:
+            try:
+                self.xcomp.XCompositeRedirectWindow(self.dpy, wid, 1)
+            except Exception:
+                pass
+        self.x11.XFlush(self.dpy)
+
+    def discover_window(self) -> int:
+        """Locate the emulator's primary rendered window (handling AppImage child PIDs)."""
+        if not self.dpy or not self.x11:
+            return 0
+        pids = _collect_descendant_pids(self.target_pid)
+        all_wins: List[int] = []
+        self._walk_windows(self.root, 0, all_wins)
+
+        best_win = 0
+        best_area = 0
+        for wid in all_wins:
+            attrs = _XWindowAttributes()
+            if not self.x11.XGetWindowAttributes(self.dpy, wid, ctypes.byref(attrs)):
+                continue
+            if attrs.map_state != 2:  # IsViewable
+                continue
+            if attrs.width < 64 or attrs.height < 64:
+                continue
+            wpid = self._window_pid(wid)
+            matched = (wpid in pids) if wpid is not None else False
+            if self.mode == "xcomposite" and not matched:
+                continue
+            area = attrs.width * attrs.height
+            # Under Xvfb, everything on the private display belongs to our emulator
+            if matched or self.mode == "xvfb":
+                if self.mode == "xcomposite":
+                    self._hide_offscreen_window(wid)
+                if area > best_area:
+                    best_area = area
+                    best_win = wid
+
+        if best_win:
+            if best_win != self.target_win:
+                self.target_win = best_win
+                if self.mode == "xvfb":
+                    self.x11.XMoveResizeWindow(self.dpy, best_win, 0, 0, self.width, self.height)
+                    self.x11.XFlush(self.dpy)
+        return self.target_win
+
+    def resize(self, width: int, height: int) -> None:
+        w = max(160, min(1920, int(width)))
+        h = max(120, min(1080, int(height)))
+        with self._lock:
+            self.width = w
+            self.height = h
+            if self.dpy and self.x11 and self.target_win:
+                self.x11.XMoveResizeWindow(self.dpy, self.target_win, 0, 0, w, h)
+                self.x11.XFlush(self.dpy)
+
+    def grab_frame(self) -> Optional[Tuple[int, int, bytes]]:
+        """Capture current RGBA frame as (width, height, rgba_bytes)."""
+        with self._lock:
+            if not self.dpy or not self.x11:
+                return None
+            wid = self.target_win
+            if not wid:
+                wid = self.discover_window()
+            if not wid:
+                if self.mode == "xvfb":
+                    wid = self.root
+                else:
+                    return None
+
+            attrs = _XWindowAttributes()
+            if not self.x11.XGetWindowAttributes(self.dpy, wid, ctypes.byref(attrs)):
+                self.target_win = 0
+                return None
+            w = int(attrs.width)
+            h = int(attrs.height)
+            # Clamp capture dimensions to actual root screen size to prevent XGetImage BadMatch on resize/fullscreen
+            root_attrs = _XWindowAttributes()
+            if self.root and self.x11.XGetWindowAttributes(self.dpy, self.root, ctypes.byref(root_attrs)):
+                rw = int(root_attrs.width)
+                rh = int(root_attrs.height)
+                if rw > 0 and rh > 0:
+                    w = min(w, rw)
+                    h = min(h, rh)
+            if w < 16 or h < 16 or w > 4096 or h > 4096:
+                return None
+
+            drawable = wid
+            pixmap = 0
+            if self.mode == "xcomposite" and self.xcomp is not None:
+                try:
+                    pixmap = int(self.xcomp.XCompositeNameWindowPixmap(self.dpy, wid))
+                    if pixmap:
+                        drawable = pixmap
+                except Exception:
+                    pixmap = 0
+
+            img_ptr = self.x11.XGetImage(self.dpy, drawable, 0, 0, w, h, 0xFFFFFFFF, 2)  # ZPixmap=2
+            if not img_ptr and drawable != wid:
+                img_ptr = self.x11.XGetImage(self.dpy, wid, 0, 0, w, h, 0xFFFFFFFF, 2)
+            if pixmap:
+                try:
+                    self.x11.XFreePixmap(self.dpy, pixmap)
+                except Exception:
+                    pass
+            if not img_ptr:
+                return None
+
+            try:
+                img = img_ptr.contents
+                if not img.data or img.bits_per_pixel != 32:
+                    return None
+                stride = int(img.bytes_per_line)
+                raw = ctypes.string_at(img.data, stride * h)
+            finally:
+                try:
+                    if img_ptr.contents.f.destroy_image:
+                        img_ptr.contents.f.destroy_image(ctypes.cast(img_ptr, ctypes.c_void_p))
+                except Exception:
+                    pass
+
+        if self._alpha_cache[0] != w or self._alpha_cache[1] != h:
+            self._alpha_cache = (w, h, b"\xff" * (w * h))
+        rgba = _bgra_to_rgba(raw, w, h, stride, self._alpha_cache[2])
+        return w, h, rgba
+
+    def send_key(self, dom_code: str, pressed: bool) -> None:
+        keysym = DOM_CODE_TO_X11_KEYSYM.get(dom_code)
+        if keysym is None:
+            return
+        with self._lock:
+            if not self.dpy or not self.x11:
+                return
+            keycode = int(self.x11.XKeysymToKeycode(self.dpy, keysym))
+            if keycode == 0:
+                return
+            # On private Xvfb, XTestFakeKeyEvent works reliably across Qt/SDL/OpenGL.
+            # On Tier 2 XComposite (host DISPLAY), always use XSendEvent to target_win so host desktop is untouched!
+            if self.mode == "xvfb" and self.xtst is not None:
+                self.xtst.XTestFakeKeyEvent(self.dpy, keycode, 1 if pressed else 0, 0)
+                self.x11.XFlush(self.dpy)
+                return
+            wid = self.target_win or (self.root if self.mode == "xvfb" else 0)
+            if not wid:
+                return
+            ev = _XEvent()
+            ev.xkey.type = 2 if pressed else 3  # KeyPress / KeyRelease
+            ev.xkey.display = self.dpy
+            ev.xkey.window = wid
+            ev.xkey.root = self.root
+            ev.xkey.keycode = keycode
+            ev.xkey.same_screen = 1
+            mask = (1 << 0) if pressed else (1 << 1)
+            self.x11.XSendEvent(self.dpy, wid, 1, mask, ctypes.byref(ev))
+            self.x11.XFlush(self.dpy)
+
+    def send_mouse(self, x: int, y: int, button: Optional[int] = None, pressed: Optional[bool] = None) -> None:
+        with self._lock:
+            if not self.dpy or not self.x11:
+                return
+            if self.mode == "xvfb" and self.xtst is not None:
+                self.xtst.XTestFakeMotionEvent(self.dpy, -1, int(x), int(y), 0)
+                if button is not None and pressed is not None:
+                    x_btn = {0: 1, 1: 2, 2: 3}.get(int(button), 1)
+                    self.xtst.XTestFakeButtonEvent(self.dpy, x_btn, 1 if pressed else 0, 0)
+                self.x11.XFlush(self.dpy)
+                return
+            wid = self.target_win
+            if not wid:
+                return
+            if button is not None and pressed is not None:
+                x_btn = {0: 1, 1: 2, 2: 3}.get(int(button), 1)
+                ev = _XEvent()
+                ev.xbutton.type = 4 if pressed else 5  # ButtonPress / ButtonRelease
+                ev.xbutton.display = self.dpy
+                ev.xbutton.window = wid
+                ev.xbutton.root = self.root
+                ev.xbutton.x = int(x)
+                ev.xbutton.y = int(y)
+                ev.xbutton.button = x_btn
+                ev.xbutton.same_screen = 1
+                self.x11.XSendEvent(self.dpy, wid, 1, (1 << 2) if pressed else (1 << 3), ctypes.byref(ev))
+            else:
+                ev = _XEvent()
+                ev.xmotion.type = 6  # MotionNotify
+                ev.xmotion.display = self.dpy
+                ev.xmotion.window = wid
+                ev.xmotion.root = self.root
+                ev.xmotion.x = int(x)
+                ev.xmotion.y = int(y)
+                ev.xmotion.same_screen = 1
+                self.x11.XSendEvent(self.dpy, wid, 1, 1 << 6, ctypes.byref(ev))
+            self.x11.XFlush(self.dpy)
+
+
+# ---------------------------------------------------------------------------
+# Pure-ctypes Windows Win32 Offscreen Capture + Input Backend (Tier 3)
+# ---------------------------------------------------------------------------
+def _configure_win32_prototypes(user32, gdi32) -> None:
+    """Declare explicit 64-bit-safe ctypes argtypes/restype for all Win32 user32/gdi32 APIs."""
+    HWND = ctypes.c_void_p
+    HDC = ctypes.c_void_p
+    HBITMAP = ctypes.c_void_p
+    HGDIOBJ = ctypes.c_void_p
+    WPARAM = ctypes.c_size_t
+    LPARAM = ctypes.c_ssize_t
+    DWORD = ctypes.c_uint32
+    UINT = ctypes.c_uint
+    BOOL = ctypes.c_int
+
+    if user32 is not None:
+        user32.GetWindowLongW.argtypes = [HWND, ctypes.c_int]
+        user32.GetWindowLongW.restype = ctypes.c_long
+        user32.SetWindowLongW.argtypes = [HWND, ctypes.c_int, ctypes.c_long]
+        user32.SetWindowLongW.restype = ctypes.c_long
+        user32.SetLayeredWindowAttributes.argtypes = [HWND, DWORD, ctypes.c_ubyte, DWORD]
+        user32.SetLayeredWindowAttributes.restype = BOOL
+        user32.SetWindowPos.argtypes = [HWND, HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, UINT]
+        user32.SetWindowPos.restype = BOOL
+        user32.GetWindowThreadProcessId.argtypes = [HWND, ctypes.POINTER(DWORD)]
+        user32.GetWindowThreadProcessId.restype = DWORD
+        user32.IsWindowVisible.argtypes = [HWND]
+        user32.IsWindowVisible.restype = BOOL
+        user32.GetWindowRect.argtypes = [HWND, ctypes.c_void_p]
+        user32.GetWindowRect.restype = BOOL
+        user32.GetClientRect.argtypes = [HWND, ctypes.c_void_p]
+        user32.GetClientRect.restype = BOOL
+        user32.EnumWindows.argtypes = [ctypes.c_void_p, LPARAM]
+        user32.EnumWindows.restype = BOOL
+        user32.GetWindowDC.argtypes = [HWND]
+        user32.GetWindowDC.restype = HDC
+        user32.ReleaseDC.argtypes = [HWND, HDC]
+        user32.ReleaseDC.restype = ctypes.c_int
+        user32.PrintWindow.argtypes = [HWND, HDC, UINT]
+        user32.PrintWindow.restype = BOOL
+        user32.MapVirtualKeyW.argtypes = [UINT, UINT]
+        user32.MapVirtualKeyW.restype = UINT
+        user32.PostMessageW.argtypes = [HWND, UINT, WPARAM, LPARAM]
+        user32.PostMessageW.restype = BOOL
+
+    if gdi32 is not None:
+        gdi32.CreateCompatibleDC.argtypes = [HDC]
+        gdi32.CreateCompatibleDC.restype = HDC
+        gdi32.CreateCompatibleBitmap.argtypes = [HDC, ctypes.c_int, ctypes.c_int]
+        gdi32.CreateCompatibleBitmap.restype = HBITMAP
+        gdi32.SelectObject.argtypes = [HDC, HGDIOBJ]
+        gdi32.SelectObject.restype = HGDIOBJ
+        gdi32.GetDIBits.argtypes = [HDC, HBITMAP, UINT, UINT, ctypes.c_void_p, ctypes.c_void_p, UINT]
+        gdi32.GetDIBits.restype = ctypes.c_int
+        gdi32.DeleteObject.argtypes = [HGDIOBJ]
+        gdi32.DeleteObject.restype = BOOL
+        gdi32.DeleteDC.argtypes = [HDC]
+        gdi32.DeleteDC.restype = BOOL
+
+
+class _Win32CaptureBackend:
+    """Windows pure-ctypes PrintWindow + layered-opacity offscreen capture & PostMessageW input."""
+
+    def __init__(self, target_pid: int, width: int, height: int) -> None:
+        self.target_pid = target_pid
+        self.width = max(160, width)
+        self.height = max(120, height)
+        self.hwnd: int = 0
+        self._hidden_hwnds: set = set()
+        self._lock = threading.Lock()
+        self._alpha_cache: Tuple[int, int, bytes] = (0, 0, b"")
+        self._user32 = getattr(ctypes, "windll", None).user32 if os.name == "nt" else None
+        self._gdi32 = getattr(ctypes, "windll", None).gdi32 if os.name == "nt" else None
+        if self._user32 is not None or self._gdi32 is not None:
+            _configure_win32_prototypes(self._user32, self._gdi32)
+
+    def open(self) -> bool:
+        return self._user32 is not None and self._gdi32 is not None
+
+    def close(self) -> None:
+        with self._lock:
+            self.hwnd = 0
+
+    def _hide_window(self, hwnd: int) -> None:
+        if not self._user32 or hwnd in self._hidden_hwnds:
+            return
+        self._hidden_hwnds.add(hwnd)
+        GWL_EXSTYLE = -20
+        WS_EX_APPWINDOW = 0x00040000
+        WS_EX_TOOLWINDOW = 0x00000080
+        WS_EX_LAYERED = 0x00080000
+        WS_EX_TRANSPARENT = 0x00000020
+        LWA_ALPHA = 0x00000002
+        try:
+            ex = self._user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+            new_ex = (ex & ~WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT
+            self._user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_ex)
+            self._user32.SetLayeredWindowAttributes(hwnd, 0, 0, LWA_ALPHA)
+            # Push behind other windows without activating (HWND_BOTTOM = 1)
+            self._user32.SetWindowPos(hwnd, 1, 0, 0, self.width, self.height, 0x0010 | 0x0002 | 0x0020)
+        except Exception:
+            pass
+
+    def discover_window(self) -> int:
+        if not self._user32:
+            return 0
+        found: List[Tuple[int, int]] = []
+
+        class _Rect(ctypes.Structure):
+            _fields_ = [
+                ("left", ctypes.c_long), ("top", ctypes.c_long),
+                ("right", ctypes.c_long), ("bottom", ctypes.c_long),
+            ]
+
+        enum_proc = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_ssize_t)
+
+        def _cb(hwnd, _lparam) -> int:
+            pid = ctypes.c_uint32(0)
+            self._user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if int(pid.value) == self.target_pid and self._user32.IsWindowVisible(hwnd):
+                rc = _Rect()
+                self._user32.GetWindowRect(hwnd, ctypes.byref(rc))
+                w = max(0, rc.right - rc.left)
+                h = max(0, rc.bottom - rc.top)
+                if w >= 64 and h >= 64:
+                    self._hide_window(int(hwnd))
+                    found.append((w * h, int(hwnd)))
+            return 1
+
+        self._user32.EnumWindows(enum_proc(_cb), 0)
+        if found:
+            found.sort(reverse=True)
+            self.hwnd = found[0][1]
+        return self.hwnd
+
+    def resize(self, width: int, height: int) -> None:
+        w = max(160, min(1920, int(width)))
+        h = max(120, min(1080, int(height)))
+        with self._lock:
+            self.width = w
+            self.height = h
+            if self._user32 and self.hwnd:
+                self._user32.SetWindowPos(self.hwnd, 1, 0, 0, w, h, 0x0010 | 0x0002)
+
+    def grab_frame(self) -> Optional[Tuple[int, int, bytes]]:
+        if not self._user32 or not self._gdi32:
+            return None
+        with self._lock:
+            hwnd = self.hwnd or self.discover_window()
+            if not hwnd:
+                return None
+
+            class _Rect(ctypes.Structure):
+                _fields_ = [
+                    ("left", ctypes.c_long), ("top", ctypes.c_long),
+                    ("right", ctypes.c_long), ("bottom", ctypes.c_long),
+                ]
+
+            class _BitmapInfoHeader(ctypes.Structure):
+                _fields_ = [
+                    ("biSize", ctypes.c_uint32), ("biWidth", ctypes.c_int32),
+                    ("biHeight", ctypes.c_int32), ("biPlanes", ctypes.c_uint16),
+                    ("biBitCount", ctypes.c_uint16), ("biCompression", ctypes.c_uint32),
+                    ("biSizeImage", ctypes.c_uint32), ("biXPelsPerMeter", ctypes.c_int32),
+                    ("biYPelsPerMeter", ctypes.c_int32), ("biClrUsed", ctypes.c_uint32),
+                    ("biClrImportant", ctypes.c_uint32),
+                ]
+
+            rc = _Rect()
+            if not self._user32.GetClientRect(hwnd, ctypes.byref(rc)):
+                self.hwnd = 0
+                return None
+            w = max(0, int(rc.right - rc.left))
+            h = max(0, int(rc.bottom - rc.top))
+            if w < 16 or h < 16 or w > 4096 or h > 4096:
+                return None
+
+            wnd_dc = self._user32.GetWindowDC(hwnd)
+            if not wnd_dc:
+                return None
+            mem_dc = self._gdi32.CreateCompatibleDC(wnd_dc)
+            bmp = self._gdi32.CreateCompatibleBitmap(wnd_dc, w, h)
+            old_obj = self._gdi32.SelectObject(mem_dc, bmp)
+            try:
+                ok = self._user32.PrintWindow(hwnd, mem_dc, 2)  # PW_RENDERFULLCONTENT
+                if not ok:
+                    ok = self._user32.PrintWindow(hwnd, mem_dc, 0)
+                if not ok:
+                    return None
+                bmi = _BitmapInfoHeader()
+                bmi.biSize = ctypes.sizeof(_BitmapInfoHeader)
+                bmi.biWidth = w
+                bmi.biHeight = -h  # top-down DIB
+                bmi.biPlanes = 1
+                bmi.biBitCount = 32
+                bmi.biCompression = 0  # BI_RGB
+                buf = ctypes.create_string_buffer(w * h * 4)
+                lines = self._gdi32.GetDIBits(mem_dc, bmp, 0, h, buf, ctypes.byref(bmi), 0)
+                if lines == 0:
+                    return None
+                raw = buf.raw
+            finally:
+                self._gdi32.SelectObject(mem_dc, old_obj)
+                self._gdi32.DeleteObject(bmp)
+                self._gdi32.DeleteDC(mem_dc)
+                self._user32.ReleaseDC(hwnd, wnd_dc)
+
+        if self._alpha_cache[0] != w or self._alpha_cache[1] != h:
+            self._alpha_cache = (w, h, b"\xff" * (w * h))
+        rgba = _bgra_to_rgba(raw, w, h, w * 4, self._alpha_cache[2])
+        return w, h, rgba
+
+    def send_key(self, dom_code: str, pressed: bool) -> None:
+        vk = DOM_CODE_TO_WIN_VK.get(dom_code)
+        if vk is None or not self._user32:
+            return
+        with self._lock:
+            hwnd = self.hwnd
+            if not hwnd:
+                return
+            WM_KEYDOWN = 0x0100
+            WM_KEYUP = 0x0101
+            scancode = int(self._user32.MapVirtualKeyW(vk, 0)) & 0xFF
+            lparam_u32 = (1 | (scancode << 16) | (0 if pressed else ((1 << 30) | (1 << 31)))) & 0xFFFFFFFF
+            lparam = ctypes.c_ssize_t(lparam_u32).value
+            self._user32.PostMessageW(hwnd, WM_KEYDOWN if pressed else WM_KEYUP, vk, lparam)
+
+    def send_mouse(self, x: int, y: int, button: Optional[int] = None, pressed: Optional[bool] = None) -> None:
+        if not self._user32:
+            return
+        with self._lock:
+            hwnd = self.hwnd
+            if not hwnd:
+                return
+            lparam_u32 = (((int(y) & 0xFFFF) << 16) | (int(x) & 0xFFFF)) & 0xFFFFFFFF
+            lparam = ctypes.c_ssize_t(lparam_u32).value
+            if button is None or pressed is None:
+                self._user32.PostMessageW(hwnd, 0x0200, 0, lparam)  # WM_MOUSEMOVE
+            else:
+                msg_map = {
+                    (0, True): (0x0201, 0x0001),
+                    (0, False): (0x0202, 0),
+                    (2, True): (0x0204, 0x0002),
+                    (2, False): (0x0205, 0),
+                    (1, True): (0x0207, 0x0010),
+                    (1, False): (0x0208, 0),
+                }
+                msg, wparam = msg_map.get((int(button), bool(pressed)), (0x0200, 0))
+                self._user32.PostMessageW(hwnd, msg, wparam, lparam)
+
+
+class _EmuStreamClient:
+    """Per-WebSocket client frame buffer (latest-video slot + bounded audio/status queues)."""
+
+    def __init__(self) -> None:
+        self.cond = threading.Condition()
+        self.latest_video: Optional[bytes] = None
+        self.audio_queue: collections.deque = collections.deque(maxlen=16)
+        self.status_queue: collections.deque = collections.deque(maxlen=8)
+        self.closed = False
+
+    def push_video(self, frame: bytes) -> None:
+        with self.cond:
+            if not self.closed:
+                self.latest_video = frame
+                self.cond.notify()
+
+    def push_audio(self, frame: bytes) -> None:
+        with self.cond:
+            if not self.closed:
+                self.audio_queue.append(frame)
+                self.cond.notify()
+
+    def push_status(self, frame: bytes) -> None:
+        with self.cond:
+            if not self.closed:
+                self.status_queue.append(frame)
+                self.cond.notify()
+
+    def close(self) -> None:
+        with self.cond:
+            self.closed = True
+            self.cond.notify_all()
+
+
+class EmulatorManager:
+    """Manages 9-console portable emulator discovery, ROM/BIOS/save libraries, installer & native 3D streaming."""
+
+    def __init__(self, data_dir: Path) -> None:
+        self.data_dir = Path(data_dir).expanduser().resolve()
+        self.emulators_dir = resolve_emulators_dir(self.data_dir)
+        self.lock = threading.RLock()
+
+        # Active native streaming session state
+        self.proc: Optional[subprocess.Popen] = None
+        self.xvfb_proc: Optional[subprocess.Popen] = None
+        self.audio_proc: Optional[subprocess.Popen] = None
+        self._capture_backend: Optional[object] = None
+        self._stop_event = threading.Event()
+        self._capture_thread: Optional[threading.Thread] = None
+        self._audio_thread: Optional[threading.Thread] = None
+        self._stderr_thread: Optional[threading.Thread] = None
+
+        self.active_console: Optional[str] = None
+        self.active_rom_path: str = ""
+        self.active_rom_name: str = ""
+        self.active_paused: bool = False
+        self.active_mode: str = "idle"
+        self.active_width: int = 960
+        self.active_height: int = 540
+        self.active_capture_backend: str = ""
+        self.active_error: str = ""
+        self.active_fps: float = 0.0
+
+        # Gamepad edge-tracking state
+        self._gp_pressed_codes: set = set()
+
+        # Stream clients
+        self._clients_lock = threading.Lock()
+        self._clients: List[_EmuStreamClient] = []
+
+        # Background installer state
+        self._install_lock = threading.Lock()
+        self.install: Dict[str, object] = {
+            "running": False,
+            "target": "",
+            "progress": 0,
+            "total": 0,
+            "current_item": "",
+            "log": [],
+            "error": "",
+            "done": False,
+        }
+
+    # --- Probing & discovery ---
+
+    def _search_dirs(self) -> List[Path]:
+        return _emulator_search_dirs(self.data_dir)
+
+    def find_web_cores_dir(self) -> Optional[Path]:
+        for base in self._search_dirs():
+            wc = base / "web-cores"
+            if (wc / "loader.js").is_file() or (wc / "data" / "loader.js").is_file():
+                return wc
+        for base in self._search_dirs():
+            wc = base / "web-cores"
+            if wc.is_dir():
+                return wc
+        return None
+
+    def resolve_web_cores_file(self, relpath: str) -> Optional[Path]:
+        """Safely resolve a relative EmulatorJS asset path inside emulators/web-cores/."""
+        cleaned = urllib.parse.unquote(relpath).replace("\\", "/").lstrip("/")
+        if not cleaned or "\x00" in cleaned:
+            return None
+        parts = [p for p in cleaned.split("/") if p]
+        if not parts or any(p in (".", "..") for p in parts):
+            return None
+        safe_rel = "/".join(parts)
+        for base in self._search_dirs():
+            for root in (base / "web-cores", base / "web-cores" / "data"):
+                if not root.is_dir():
+                    continue
+                cand = resolve_inside(root, safe_rel)
+                if cand is not None and cand.is_file():
+                    return cand
+        return None
+
+    def _find_native_binary(self, console_id: str) -> Optional[Path]:
+        if console_id == "gamecube":
+            sub = "dolphin"
+            win_names = ["Dolphin.exe", "DolphinQt.exe", "DolphinNoGUI.exe"]
+            unix_names = ["Dolphin.AppImage", "dolphin-emu", "dolphin-emu-nogui", "dolphin"]
+            path_names = ["dolphin-emu", "dolphin-emu-nogui", "Dolphin.exe"] if os.name == "nt" else ["dolphin-emu", "dolphin-emu-nogui"]
+        elif console_id == "ps2":
+            sub = "pcsx2"
+            win_names = ["pcsx2-qt.exe", "pcsx2.exe", "pcsx2-qtx64.exe", "pcsx2-qtx64-avx2.exe"]
+            unix_names = ["pcsx2.AppImage", "pcsx2-qt.AppImage", "PCSX2.AppImage", "pcsx2-qt", "pcsx2"]
+            path_names = ["pcsx2-qt.exe", "pcsx2.exe"] if os.name == "nt" else ["pcsx2-qt", "pcsx2"]
+        elif console_id == "ps3":
+            sub = "rpcs3"
+            win_names = ["rpcs3.exe"]
+            unix_names = ["rpcs3.AppImage", "RPCS3.AppImage", "rpcs3"]
+            path_names = ["rpcs3.exe"] if os.name == "nt" else ["rpcs3"]
+        else:
+            return None
+
+        names = win_names if os.name == "nt" else unix_names
+        for base in self._search_dirs():
+            edir = base / sub
+            if not edir.is_dir():
+                continue
+            for rel_dir in (edir, edir / "bin", edir / "usr" / "bin"):
+                if not rel_dir.is_dir():
+                    continue
+                for n in names:
+                    cand = rel_dir / n
+                    if cand.is_file():
+                        return cand
+            # Shallow wildcard scan (depth <= 2) for versioned AppImages / extracted subfolders
+            try:
+                for entry in sorted(edir.iterdir()):
+                    if entry.is_file():
+                        low = entry.name.lower()
+                        if os.name == "nt" and low.endswith(".exe") and sub in low:
+                            return entry
+                        if os.name != "nt" and low.endswith(".appimage"):
+                            return entry
+                    elif entry.is_dir() and entry.name.lower() not in ("user", "config", "bios", "saves"):
+                        for sub_entry in sorted(entry.iterdir()):
+                            if not sub_entry.is_file():
+                                continue
+                            low = sub_entry.name.lower()
+                            if os.name == "nt" and sub_entry.name in win_names:
+                                return sub_entry
+                            if os.name != "nt" and (sub_entry.name in unix_names or low.endswith(".appimage")):
+                                return sub_entry
+            except OSError:
+                pass
+
+        for pn in path_names:
+            found = shutil.which(pn)
+            if found:
+                return Path(found)
+        return None
+
+    def probe_console(self, console_id: str) -> Tuple[bool, Optional[str], str]:
+        meta = EMULATOR_CONSOLES[console_id]
+        mode = str(meta["mode"])
+        core = str(meta["core"])
+        if mode == "wasm":
+            wc = self.find_web_cores_dir()
+            if wc is not None:
+                loader = wc / "loader.js" if (wc / "loader.js").is_file() else (wc / "data" / "loader.js")
+                if loader.is_file():
+                    # Require BOTH loader.js AND the console's specific cores/<core>-wasm.data file
+                    core_filename = f"{core}-wasm.data"
+                    for cores_dir in (wc / "cores", wc / "data" / "cores"):
+                        core_file = cores_dir / core_filename
+                        if core_file.is_file() and core_file.stat().st_size > 0:
+                            return True, str(core_file), f"EmulatorJS ({core}) [local]"
+            # Also check libretro-cores/ presence
+            ext = ".dll" if os.name == "nt" else ".so"
+            for base in self._search_dirs():
+                lc = base / "libretro-cores" / f"{core}_libretro{ext}"
+                if lc.is_file() and lc.stat().st_size > 0:
+                    return True, str(lc), f"libretro ({core})"
+            return False, None, f"EmulatorJS ({core}) — not installed"
+
+        bin_p = self._find_native_binary(console_id)
+        if bin_p is not None:
+            return True, str(bin_p), f"{core.upper()} ({bin_p.name})"
+        return False, None, f"{core.upper()} — not installed"
+
+    # --- ROM / BIOS / Save-state library management ---
+
+    def _allowed_rom_roots(self) -> List[Path]:
+        roots: List[Path] = []
+        for base in self._search_dirs():
+            roots.append(base / "roms")
+        home = Path.home()
+        roots.extend([home / "ROMs", home / "Games", home / "Downloads"])
+        return roots
+
+    def scan_roms(self, console_id: str) -> List[Dict[str, object]]:
+        if console_id not in EMULATOR_CONSOLES:
+            return []
+        exts = {str(e).lower() for e in EMULATOR_CONSOLES[console_id]["exts"]}  # type: ignore[arg-type]
+        downloads_exts = exts - SHARED_DIR_EXCLUDED_EXTS
+        results: List[Dict[str, object]] = []
+        seen: set = set()
+
+        def _scan_dir(directory: Path, depth: int, source: str, allowed_exts: set) -> None:
+            if depth > 2 or not directory.is_dir() or len(results) >= 200 or not allowed_exts:
+                return
+            try:
+                entries = sorted(directory.iterdir(), key=lambda p: p.name.lower())
+            except OSError:
+                return
+            for entry in entries:
+                if len(results) >= 200:
+                    return
+                try:
+                    if entry.is_symlink():
+                        continue
+                    if entry.is_dir():
+                        if depth < 2 and not entry.name.startswith("."):
+                            _scan_dir(entry, depth + 1, source, allowed_exts)
+                    elif entry.is_file() and not entry.name.startswith("."):
+                        if entry.suffix.lower() not in allowed_exts:
+                            continue
+                        resolved = entry.resolve()
+                        rstr = str(resolved)
+                        if rstr in seen:
+                            continue
+                        seen.add(rstr)
+                        st = resolved.stat()
+                        url = (
+                            f"/api/emu/rom-file?console={urllib.parse.quote(console_id)}"
+                            f"&name={urllib.parse.quote(entry.name)}"
+                            if source == "library" and resolved.parent == (self.emulators_dir / "roms" / console_id).resolve()
+                            else f"/api/emu/rom-file?console={urllib.parse.quote(console_id)}"
+                                 f"&path={urllib.parse.quote(rstr)}"
+                        )
+                        results.append({
+                            "name": entry.name,
+                            "stem": entry.stem,
+                            "path": rstr,
+                            "size": st.st_size,
+                            "mtime": int(st.st_mtime),
+                            "source": source,
+                            "url": url,
+                        })
+                except OSError:
+                    continue
+
+        # 1. Library directories first
+        for base in self._search_dirs():
+            _scan_dir(base / "roms" / console_id, 0, "library", exts)
+        # 2. Common local user directories (depth <= 2); exclude generic extensions in ~/Downloads
+        home = Path.home()
+        for user_root in (home / "ROMs", home / "Games"):
+            _scan_dir(user_root, 0, "local", exts)
+        _scan_dir(home / "Downloads", 0, "local", downloads_exts)
+        return results
+
+    def resolve_rom_file(
+        self,
+        console_id: Optional[str] = None,
+        name: Optional[str] = None,
+        path: Optional[str] = None,
+    ) -> Optional[Path]:
+        """Validate and resolve a ROM path strictly within allowed ROM roots & extensions."""
+        if console_id is not None and console_id not in EMULATOR_CONSOLES:
+            return None
+        if console_id is not None:
+            allowed_exts = {str(e).lower() for e in EMULATOR_CONSOLES[console_id]["exts"]}  # type: ignore[arg-type]
+        else:
+            allowed_exts = set()
+            for meta in EMULATOR_CONSOLES.values():
+                allowed_exts.update(str(e).lower() for e in meta["exts"])  # type: ignore[arg-type]
+
+        if path:
+            raw_p = urllib.parse.unquote(path).strip()
+            if not raw_p or "\x00" in raw_p:
+                return None
+            try:
+                target = Path(raw_p).expanduser().resolve()
+            except OSError:
+                return None
+            if not target.is_file():
+                return None
+            ext = target.suffix.lower()
+            if ext not in allowed_exts:
+                return None
+            downloads_dir = (Path.home() / "Downloads").resolve()
+            for root in self._allowed_rom_roots():
+                if not root.exists():
+                    continue
+                try:
+                    root_res = root.resolve()
+                    if os.path.commonpath([str(root_res), str(target)]) == str(root_res) and target != root_res:
+                        # Restrict ~/Downloads: exclude generic archive/ISO/bin extensions and cap depth <= 2
+                        if root_res == downloads_dir:
+                            if ext in SHARED_DIR_EXCLUDED_EXTS:
+                                return None
+                            rel_depth = len(target.relative_to(root_res).parts) - 1
+                            if rel_depth > 2:
+                                return None
+                        return target
+                except (OSError, ValueError):
+                    continue
+            return None
+
+        if name and console_id:
+            safe = sanitize_shared_filename(name, allow_path_basename=False)
+            if not safe:
+                return None
+            if Path(safe).suffix.lower() not in allowed_exts:
+                return None
+            for base in self._search_dirs():
+                rom_dir = base / "roms" / console_id
+                if not rom_dir.is_dir():
+                    continue
+                raw_cand = rom_dir / safe
+                if raw_cand.is_symlink():
+                    continue
+                cand = resolve_inside(rom_dir, safe)
+                if cand is not None and cand.is_file() and cand.suffix.lower() in allowed_exts:
+                    return cand
+        return None
+
+    def list_bios(self, console_id: str) -> List[Dict[str, object]]:
+        if console_id not in EMULATOR_CONSOLES:
+            return []
+        items: List[Dict[str, object]] = []
+        seen: set = set()
+        dirs = [base / "bios" / console_id for base in self._search_dirs()]
+        if console_id == "ps2":
+            for base in self._search_dirs():
+                dirs.append(base / "pcsx2" / "user" / "bios")
+        for d in dirs:
+            if not d.is_dir():
+                continue
+            try:
+                for entry in sorted(d.iterdir(), key=lambda p: p.name.lower()):
+                    if not entry.is_file() or entry.name.startswith("."):
+                        continue
+                    key = entry.name.lower()
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    st = entry.stat()
+                    items.append({
+                        "name": entry.name,
+                        "path": str(entry.resolve()),
+                        "size": st.st_size,
+                        "mtime": int(st.st_mtime),
+                        "url": f"/api/emu/bios-file?console={urllib.parse.quote(console_id)}&name={urllib.parse.quote(entry.name)}",
+                    })
+            except OSError:
+                continue
+        return items
+
+    def resolve_bios_file(self, console_id: str, name: str) -> Optional[Path]:
+        if console_id not in EMULATOR_CONSOLES:
+            return None
+        safe = sanitize_shared_filename(name)
+        if not safe:
+            return None
+        dirs = [base / "bios" / console_id for base in self._search_dirs()]
+        if console_id == "ps2":
+            for base in self._search_dirs():
+                dirs.append(base / "pcsx2" / "user" / "bios")
+        for d in dirs:
+            if not d.is_dir():
+                continue
+            cand = resolve_inside(d, safe)
+            if cand is not None and cand.is_file():
+                return cand
+        return None
+
+    def mirror_ps2_bios(self, src_path: Path, safe_name: str) -> None:
+        """Mirror PS2 BIOS into portable PCSX2 user/bios/ directory."""
+        targets = [self.emulators_dir / "pcsx2" / "user" / "bios"]
+        for base in self._search_dirs():
+            pdir = base / "pcsx2"
+            if pdir.is_dir() and (pdir / "user" / "bios") not in targets:
+                targets.append(pdir / "user" / "bios")
+        for tdir in targets:
+            try:
+                tdir.mkdir(parents=True, exist_ok=True)
+                dest = resolve_inside(tdir, safe_name)
+                if dest is not None and dest.resolve() != src_path.resolve():
+                    shutil.copy2(src_path, dest)
+            except OSError:
+                continue
+
+    def save_state_path(self, console_id: str, rom_stem: str, slot: int) -> Optional[Path]:
+        if console_id not in EMULATOR_CONSOLES:
+            return None
+        if not isinstance(slot, int) or slot < 0 or slot > 9:
+            return None
+        safe_stem = sanitize_shared_filename(rom_stem)
+        if not safe_stem:
+            return None
+        saves_dir = self.emulators_dir / "saves" / console_id
+        saves_dir.mkdir(parents=True, exist_ok=True)
+        return resolve_inside(saves_dir, f"{safe_stem}.slot{slot}.state")
+
+    # --- Status dictionaries ---
+
+    def active_session_dict(self) -> Dict[str, object]:
+        with self.lock:
+            running = self.proc is not None and self.proc.poll() is None
+            if not running and self.proc is not None:
+                self.proc = None
+            return {
+                "running": running,
+                "console": self.active_console if running else None,
+                "rom_path": self.active_rom_path if running else "",
+                "rom_name": self.active_rom_name if running else "",
+                "paused": self.active_paused if running else False,
+                "mode": self.active_mode if running else "idle",
+                "width": self.active_width,
+                "height": self.active_height,
+                "capture_backend": self.active_capture_backend if running else "",
+                "error": self.active_error,
+                "fps": round(self.active_fps, 1) if running else 0.0,
+            }
+
+    def install_status_dict(self) -> Dict[str, object]:
+        with self._install_lock:
+            return {
+                "running": bool(self.install["running"]),
+                "target": str(self.install["target"]),
+                "progress": int(self.install["progress"]),
+                "total": int(self.install["total"]),
+                "current_item": str(self.install["current_item"]),
+                "log": list(self.install["log"])[-80:],  # type: ignore[arg-type]
+                "error": str(self.install["error"]),
+                "done": bool(self.install["done"]),
+            }
+
+    def status_dict(self) -> Dict[str, object]:
+        consoles: Dict[str, Dict[str, object]] = {}
+        for cid, meta in EMULATOR_CONSOLES.items():
+            installed, engine_path, engine_label = self.probe_console(cid)
+            bios_files = self.list_bios(cid)
+            roms = self.scan_roms(cid)
+            consoles[cid] = {
+                "id": cid,
+                "name": meta["name"],
+                "mode": meta["mode"],
+                "core": meta["core"],
+                "installed": installed,
+                "engine_path": engine_path,
+                "engine_label": engine_label,
+                "extensions": list(meta["exts"]),  # type: ignore[arg-type]
+                "bios_required": bool(meta["bios_required"]),
+                "bios_recommended": bool(meta.get("bios_recommended", False)),
+                "bios_files": bios_files,
+                "roms": roms,
+            }
+        return {
+            "emulators_dir": str(self.emulators_dir),
+            "consoles": consoles,
+            "active_session": self.active_session_dict(),
+            "install": self.install_status_dict(),
+        }
+
+    def summary_dict(self) -> Dict[str, object]:
+        """Lightweight emulator summary embedded in GET /api/status."""
+        consoles: Dict[str, Dict[str, object]] = {}
+        installed_count = 0
+        for cid, meta in EMULATOR_CONSOLES.items():
+            installed, engine_path, engine_label = self.probe_console(cid)
+            if installed:
+                installed_count += 1
+            consoles[cid] = {
+                "id": cid,
+                "name": meta["name"],
+                "mode": meta["mode"],
+                "core": meta["core"],
+                "installed": installed,
+                "engine_path": engine_path,
+                "engine_label": engine_label,
+                "extensions": list(meta["exts"]),  # type: ignore[arg-type]
+                "bios_required": bool(meta["bios_required"]),
+                "bios_recommended": bool(meta.get("bios_recommended", False)),
+            }
+        inst = self.install_status_dict()
+        return {
+            "emulators_dir": str(self.emulators_dir),
+            "installed_count": installed_count,
+            "total_consoles": len(EMULATOR_CONSOLES),
+            "web_cores_installed": bool(self.find_web_cores_dir() is not None and (
+                (self.find_web_cores_dir() / "loader.js").is_file()  # type: ignore[operator]
+                or (self.find_web_cores_dir() / "data" / "loader.js").is_file()  # type: ignore[operator]
+            )),
+            "consoles": consoles,
+            "active_session": self.active_session_dict(),
+            "install": {
+                "running": inst["running"],
+                "target": inst["target"],
+                "progress": inst["progress"],
+                "total": inst["total"],
+                "current_item": inst["current_item"],
+                "error": inst["error"],
+                "done": inst["done"],
+            },
+        }
+
+    # --- Background Portable Installer (subprocess setup-emulators.py + pure-stdlib fallback) ---
+
+    def _install_log(self, line: str) -> None:
+        txt = line.rstrip("\r\n")
+        if not txt:
+            return
+        with self._install_lock:
+            log_list = self.install["log"]
+            assert isinstance(log_list, list)
+            log_list.append(txt)
+            if len(log_list) > 80:
+                del log_list[:-80]
+
+    def _find_setup_script(self) -> Optional[Path]:
+        for root in _repo_root_candidates():
+            cand = root / "scripts" / "setup-emulators.py"
+            if cand.is_file():
+                return cand
+        return None
+
+    def start_install(self, targets: Optional[List[str]] = None) -> Tuple[bool, str]:
+        raw_targets = [str(t).strip().lower() for t in (targets or ["all"]) if str(t).strip()]
+        if not raw_targets:
+            raw_targets = ["all"]
+        valid = {
+            "all", "web-cores", "web", "libretro-cores", "native",
+            "dolphin", "pcsx2", "rpcs3",
+            *EMULATOR_CONSOLES.keys(),
+        }
+        cleaned = [t for t in raw_targets if t in valid]
+        if not cleaned:
+            return False, f"Invalid install targets: {raw_targets}"
+
+        with self._install_lock:
+            if self.install["running"]:
+                return False, "Emulator installer is already running."
+            self.install = {
+                "running": True,
+                "target": ",".join(cleaned),
+                "progress": 0,
+                "total": 100,
+                "current_item": "starting",
+                "log": [f"[Installer] Starting portable emulator install: {', '.join(cleaned)}"],
+                "error": "",
+                "done": False,
+            }
+
+        t = threading.Thread(target=self._run_install_worker, args=(cleaned,), daemon=True)
+        t.start()
+        return True, "started"
+
+    def _run_install_worker(self, targets: List[str]) -> None:
+        setup_script = self._find_setup_script()
+        try:
+            if setup_script is not None:
+                self._run_external_setup_script(setup_script, targets)
+            else:
+                self._run_builtin_installer(targets)
+        except Exception as exc:
+            self._install_log(f"[Installer ERROR] {exc}")
+            with self._install_lock:
+                self.install["error"] = str(exc)
+                self.install["running"] = False
+                self.install["done"] = True
+        else:
+            with self._install_lock:
+                self.install["running"] = False
+                self.install["done"] = True
+                if not self.install["error"] and int(self.install["total"]) > 0:
+                    self.install["progress"] = int(self.install["total"])
+
+    def _run_external_setup_script(self, script_path: Path, targets: List[str]) -> None:
+        self._install_log(f"[Installer] Using {script_path}")
+        cmd = [
+            sys.executable,
+            str(script_path),
+            "--data-dir", str(self.data_dir),
+            "--json-progress",
+        ]
+        for tgt in targets:
+            mapped = "web-cores" if tgt == "web" else tgt
+            if mapped == "native":
+                cmd.extend(["--target", "dolphin", "--target", "pcsx2", "--target", "rpcs3"])
+            else:
+                cmd.extend(["--target", mapped])
+        self._install_log(f"[Installer] Running targets: {', '.join(targets)}...")
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        assert proc.stdout is not None
+        for raw_line in proc.stdout:
+            line = raw_line.strip()
+            if not line:
+                continue
+            if line.startswith("{") and line.endswith("}"):
+                try:
+                    obj = json.loads(line)
+                    if isinstance(obj, dict):
+                        with self._install_lock:
+                            if "progress" in obj and isinstance(obj["progress"], (int, float)):
+                                self.install["progress"] = int(obj["progress"])
+                            if "total" in obj and isinstance(obj["total"], (int, float)):
+                                self.install["total"] = max(1, int(obj["total"]))
+                            if "percent" in obj and isinstance(obj["percent"], (int, float)):
+                                self.install["total"] = 100
+                                self.install["progress"] = max(0, min(100, int(obj["percent"])))
+                            item = (
+                                obj.get("current_item")
+                                or obj.get("item")
+                                or obj.get("component")
+                                or obj.get("target")
+                                or obj.get("stage")
+                            )
+                            if item:
+                                self.install["current_item"] = str(item)
+                            if obj.get("error"):
+                                self.install["error"] = str(obj["error"])
+                            elif obj.get("event") == "error" and obj.get("message"):
+                                self.install["error"] = str(obj["message"])
+                        msg = obj.get("message") or obj.get("msg") or obj.get("log")
+                        if msg:
+                            self._install_log(str(msg))
+                        continue
+                except Exception:
+                    pass
+            self._install_log(line)
+        rc = proc.wait()
+        if rc != 0:
+            raise RuntimeError(f"setup-emulators.py exited with code {rc}")
+
+    def _download_url(self, url: str, dest: Path, label: str) -> None:
+        self._install_log(f"[Download] {label}: {url}")
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "IsoVM-Hypermachine/1.0 (+portable-emulator-installer)"},
+        )
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".emu-dl-", dir=str(dest.parent))
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                with os.fdopen(fd, "wb") as fh:
+                    while True:
+                        chunk = resp.read(256 * 1024)
+                        if not chunk:
+                            break
+                        fh.write(chunk)
+            os.replace(tmp_name, str(dest))
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
+    def _github_release_asset(self, repo: str, match_fn) -> Optional[Tuple[str, str]]:
+        api_url = f"https://api.github.com/repos/{repo}/releases/latest"
+        req = urllib.request.Request(
+            api_url,
+            headers={
+                "User-Agent": "IsoVM-Hypermachine/1.0",
+                "Accept": "application/vnd.github+json",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        for asset in data.get("assets", []):
+            name = str(asset.get("name") or "")
+            url = str(asset.get("browser_download_url") or "")
+            if name and url and match_fn(name.lower()):
+                return name, url
+        return None
+
+    def _extract_archive(self, archive: Path, dest_dir: Path) -> None:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest_resolved = dest_dir.resolve()
+        low = archive.name.lower()
+
+        def _validate_rel_member(raw_member: str) -> Path:
+            norm = raw_member.replace("\\", "/")
+            if norm.startswith("/") or re.match(r"^[A-Za-z]:", norm):
+                raise RuntimeError(f"Refusing absolute path in archive: {raw_member}")
+            parts = [p for p in norm.split("/") if p and p != "."]
+            if not parts:
+                return dest_resolved
+            if any(p == ".." for p in parts):
+                raise RuntimeError(f"Refusing path traversal in archive: {raw_member}")
+            target = (dest_resolved / Path(*parts)).resolve()
+            if os.path.commonpath([str(dest_resolved), str(target)]) != str(dest_resolved):
+                raise RuntimeError(f"Archive member escapes destination directory: {raw_member}")
+            return target
+
+        if low.endswith(".zip"):
+            with zipfile.ZipFile(archive, "r") as zf:
+                infos = zf.infolist()
+                for info in infos:
+                    mode = (info.external_attr >> 16) & 0o170000
+                    if mode == 0o120000:
+                        raise RuntimeError(f"Refusing symlink in zip archive: {info.filename}")
+                    _validate_rel_member(info.filename)
+                for info in infos:
+                    target = _validate_rel_member(info.filename)
+                    if info.is_dir():
+                        target.mkdir(parents=True, exist_ok=True)
+                    else:
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        with zf.open(info, "r") as src_f, target.open("wb") as dst_f:
+                            shutil.copyfileobj(src_f, dst_f)
+        elif low.endswith((".tar.gz", ".tgz", ".tar.xz", ".tar.bz2", ".tar")):
+            with tarfile.open(archive, "r:*") as tf:
+                members = tf.getmembers()
+                for member in members:
+                    if member.isdev() or member.isfifo():
+                        raise RuntimeError(f"Refusing special file in tar archive: {member.name}")
+                    target = _validate_rel_member(member.name)
+                    if member.issym() or member.islnk():
+                        link_raw = member.linkname.replace("\\", "/")
+                        if link_raw.startswith("/") or re.match(r"^[A-Za-z]:", link_raw):
+                            raise RuntimeError(f"Refusing absolute link in tar archive: {member.name} -> {member.linkname}")
+                        link_base = target.parent if member.issym() else dest_resolved
+                        link_resolved = (link_base / link_raw).resolve()
+                        try:
+                            inside = os.path.commonpath([str(dest_resolved), str(link_resolved)]) == str(dest_resolved)
+                        except ValueError:
+                            inside = False
+                        if not inside:
+                            raise RuntimeError(f"Refusing escaping link in tar archive: {member.name} -> {member.linkname}")
+                if hasattr(tarfile, "data_filter"):
+                    tf.extractall(dest_resolved, filter="data")
+                else:
+                    tf.extractall(dest_resolved)
+        elif low.endswith(".7z"):
+            tool = shutil.which("7z") or shutil.which("7za") or shutil.which("7zz")
+            with tempfile.TemporaryDirectory(prefix=".isovm-7z-", dir=str(dest_resolved.parent)) as tmp:
+                tmp_path = Path(tmp).resolve()
+                if tool:
+                    subprocess.run([tool, "x", "-y", f"-o{tmp_path}", str(archive)], check=True, capture_output=True)
+                elif shutil.which("tar"):
+                    subprocess.run(["tar", "-xf", str(archive), "-C", str(tmp_path)], check=True, capture_output=True)
+                else:
+                    raise RuntimeError(f"Cannot extract {archive.name}: 7z/tar not installed")
+                for root, dirs, files in os.walk(tmp_path, followlinks=False):
+                    root_p = Path(root)
+                    if root_p.is_symlink():
+                        raise RuntimeError(f"Refusing symlink directory in 7z archive: {root_p}")
+                    rel = root_p.relative_to(tmp_path)
+                    target_dir = _validate_rel_member(str(rel)) if str(rel) != "." else dest_resolved
+                    target_dir.mkdir(parents=True, exist_ok=True)
+                    for d in dirs:
+                        if (root_p / d).is_symlink():
+                            raise RuntimeError(f"Refusing symlink directory in 7z archive: {d}")
+                    for f in files:
+                        src_f = root_p / f
+                        if src_f.is_symlink():
+                            raise RuntimeError(f"Refusing symlink file in 7z archive: {f}")
+                        dst_f = _validate_rel_member(str(rel / f))
+                        dst_f.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(src_f, dst_f)
+
+    def _run_builtin_installer(self, targets: List[str]) -> None:
+        """Pure-stdlib fallback portable installer (works in standalone dist/isovm-standalone.py)."""
+        expanded: List[str] = []
+        for t in targets:
+            if t == "all":
+                expanded.extend(["web-cores", "dolphin", "pcsx2", "rpcs3"])
+            elif t in ("web", "web-cores", "nes", "snes", "gb", "gba", "n64", "ps1"):
+                expanded.append("web-cores")
+            elif t == "native":
+                expanded.extend(["dolphin", "pcsx2", "rpcs3"])
+            elif t in ("gamecube", "dolphin"):
+                expanded.append("dolphin")
+            elif t in ("ps2", "pcsx2"):
+                expanded.append("pcsx2")
+            elif t in ("ps3", "rpcs3"):
+                expanded.append("rpcs3")
+            else:
+                expanded.append(t)
+        # Deduplicate preserving order
+        plan = list(dict.fromkeys(expanded))
+        with self._install_lock:
+            self.install["total"] = len(plan)
+            self.install["progress"] = 0
+
+        for idx, item in enumerate(plan):
+            with self._install_lock:
+                self.install["current_item"] = item
+                self.install["progress"] = idx
+            if item == "web-cores":
+                self._install_builtin_web_cores()
+            elif item == "dolphin":
+                self._install_builtin_native("dolphin")
+            elif item == "pcsx2":
+                self._install_builtin_native("pcsx2")
+            elif item == "rpcs3":
+                self._install_builtin_native("rpcs3")
+            with self._install_lock:
+                self.install["progress"] = idx + 1
+
+        self._install_log("[Installer] Portable installation finished.")
+
+    def _install_builtin_web_cores(self) -> None:
+        wc_dir = self.emulators_dir / "web-cores"
+        wc_dir.mkdir(parents=True, exist_ok=True)
+        base_cdn = "https://cdn.emulatorjs.org/stable/data/"
+        core_files = [
+            "loader.js",
+            "emulator.min.js",
+            "emulator.min.css",
+            "compression/extract7z.js",
+            "compression/extractzip.js",
+            "compression/libunrar.js",
+            "compression/libunrar.wasm",
+            "cores/fceumm-wasm.data",
+            "cores/snes9x-wasm.data",
+            "cores/gambatte-wasm.data",
+            "cores/mgba-wasm.data",
+            "cores/mupen64plus_next-wasm.data",
+            "cores/pcsx_rearmed-wasm.data",
+        ]
+        for rel in core_files:
+            try:
+                self._download_url(base_cdn + rel, wc_dir / rel, f"web-cores/{rel}")
+            except Exception as exc:
+                self._install_log(f"[Warn] Skipped optional {rel}: {exc}")
+
+    def _install_builtin_native(self, engine: str) -> None:
+        target_dir = self.emulators_dir / engine
+        target_dir.mkdir(parents=True, exist_ok=True)
+        is_win = os.name == "nt"
+
+        asset: Optional[Tuple[str, str]] = None
+        if engine == "dolphin":
+            marker = target_dir / "portable.txt"
+            if is_win:
+                # Match setup-emulators.py: query Scoop games manifest, fallback to dl.dolphin-emu.org
+                dl_url = "https://dl.dolphin-emu.org/releases/2612/dolphin-2612-x64.7z"
+                try:
+                    req = urllib.request.Request(
+                        "https://raw.githubusercontent.com/Calinou/scoop-games/master/bucket/dolphin.json",
+                        headers={"User-Agent": "IsoVM-Hypermachine/1.0"},
+                    )
+                    with urllib.request.urlopen(req, timeout=30) as resp:
+                        scoop = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    arch64 = scoop.get("architecture", {}).get("64bit", {})
+                    if arch64.get("url"):
+                        dl_url = str(arch64["url"])
+                except Exception as exc:
+                    self._install_log(f"[Warn] Scoop Dolphin manifest fetch failed ({exc}); using fallback {dl_url}")
+                asset = (Path(urllib.parse.urlsplit(dl_url).path).name or "dolphin-x64.7z", dl_url)
+            else:
+                repo = "pkgforge-dev/Dolphin-emu-AppImage"
+                matcher = lambda n: n.endswith(".appimage") and ("x86_64" in n or "amd64" in n) and not n.endswith(".zsync")
+                asset = self._github_release_asset(repo, matcher)
+        elif engine == "pcsx2":
+            repo = "PCSX2/pcsx2"
+            matcher = (
+                (lambda n: n.endswith(".appimage") and "qt" in n)
+                if not is_win
+                else (lambda n: "windows" in n and "qt" in n and "symbols" not in n and n.endswith((".zip", ".7z")))
+            )
+            marker = target_dir / "portable.ini"
+            asset = self._github_release_asset(repo, matcher)
+        elif engine == "rpcs3":
+            repo = "RPCS3/rpcs3-binaries-linux" if not is_win else "RPCS3/rpcs3-binaries-win"
+            matcher = (
+                (lambda n: n.endswith(".appimage") and not n.endswith(".sha256"))
+                if not is_win
+                else (lambda n: n.endswith((".zip", ".7z")) and not n.endswith(".sha256"))
+            )
+            marker = target_dir / "user" / ".portable"
+            asset = self._github_release_asset(repo, matcher)
+        else:
+            return
+
+        if asset is None:
+            raise RuntimeError(f"Could not locate portable {engine} release asset")
+        name, url = asset
+        dl_path = target_dir / name
+        self._download_url(url, dl_path, f"{engine}/{name}")
+        if name.lower().endswith(".appimage"):
+            try:
+                os.chmod(dl_path, 0o755)
+            except OSError:
+                pass
+        else:
+            self._extract_archive(dl_path, target_dir)
+            try:
+                dl_path.unlink()
+            except OSError:
+                pass
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("", encoding="utf-8")
+        self._install_log(f"[Installer] {engine} installed in portable mode -> {target_dir}")
+
+    # --- Stream Client Management ---
+
+    def register_stream_client(self) -> _EmuStreamClient:
+        cli = _EmuStreamClient()
+        with self._clients_lock:
+            self._clients.append(cli)
+        # Immediately push current status frame
+        cli.push_status(self._encode_status_frame())
+        return cli
+
+    def unregister_stream_client(self, cli: _EmuStreamClient) -> None:
+        cli.close()
+        with self._clients_lock:
+            try:
+                self._clients.remove(cli)
+            except ValueError:
+                pass
+
+    def _encode_status_frame(self) -> bytes:
+        st = self.active_session_dict()
+        payload = json.dumps({
+            "fps": st["fps"],
+            "width": st["width"],
+            "height": st["height"],
+            "state": "paused" if st["paused"] else ("running" if st["running"] else "idle"),
+            "console": st["console"],
+            "rom_name": st["rom_name"],
+            "capture_backend": st["capture_backend"],
+            "error": st["error"],
+        }).encode("utf-8")
+        return b"\x03" + payload
+
+    def _broadcast_video(self, width: int, height: int, rgba: bytes) -> None:
+        with self._clients_lock:
+            if not self._clients:
+                return
+            clients = list(self._clients)
+        comp = zlib.compress(rgba, level=1)
+        if len(comp) < len(rgba):
+            frame = b"\x01" + struct.pack("!HHB", width, height, 1) + comp
+        else:
+            frame = b"\x01" + struct.pack("!HHB", width, height, 0) + rgba
+        for cli in clients:
+            cli.push_video(frame)
+
+    def _broadcast_audio(self, pcm_bytes: bytes) -> None:
+        if not pcm_bytes:
+            return
+        with self._clients_lock:
+            if not self._clients:
+                return
+            clients = list(self._clients)
+        frame = b"\x02" + pcm_bytes
+        for cli in clients:
+            cli.push_audio(frame)
+
+    def _broadcast_status(self) -> None:
+        frame = self._encode_status_frame()
+        with self._clients_lock:
+            clients = list(self._clients)
+        for cli in clients:
+            cli.push_status(frame)
+
+    # --- Portable Config Writers for Native 3D Emulators ---
+
+    def _prepare_dolphin_portable(self, engine_bin: Path, width: int, height: int) -> Tuple[Path, Dict[str, str]]:
+        dolphin_root = self.emulators_dir / "dolphin"
+        user_dir = dolphin_root / "User"
+        cfg_dir = user_dir / "Config"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        for pdir in (dolphin_root, engine_bin.parent):
+            try:
+                if os.path.commonpath([str(self.emulators_dir), str(pdir.resolve())]) == str(self.emulators_dir):
+                    (pdir / "portable.txt").write_text("", encoding="utf-8")
+            except Exception:
+                pass
+
+        gfx_ini = cfg_dir / "GFX.ini"
+        if not gfx_ini.is_file():
+            gfx_ini.write_text(
+                "[Hardware]\nVSync = False\n[Settings]\nShowFPS = False\nAspectRatio = 0\n",
+                encoding="utf-8",
+            )
+
+        dolphin_ini = cfg_dir / "Dolphin.ini"
+        dolphin_ini.write_text(
+            "[Display]\n"
+            "Fullscreen = False\n"
+            "RenderToMain = True\n"
+            f"RenderWindowWidth = {width}\n"
+            f"RenderWindowHeight = {height}\n"
+            "RenderWindowXPos = 0\n"
+            "RenderWindowYPos = 0\n"
+            "KeepWindowOnTop = False\n"
+            "[Interface]\n"
+            "ConfirmStop = False\n"
+            "HideCursor = False\n"
+            "UsePanicHandlers = False\n"
+            "OnScreenDisplayMessages = False\n"
+            "[Core]\n"
+            "GFXBackend = OGL\n",
+            encoding="utf-8",
+        )
+
+        gcpad_ini = cfg_dir / "GCPadNew.ini"
+        if not gcpad_ini.is_file():
+            gcpad_ini.write_text(
+                "[GCPad1]\n"
+                "Device = XInput2/0/Virtual core keyboard\n"
+                "Buttons/A = `X`\n"
+                "Buttons/B = `Z`\n"
+                "Buttons/X = `A`\n"
+                "Buttons/Y = `S`\n"
+                "Buttons/Z = `C`\n"
+                "Buttons/Start = `Return`\n"
+                "Main Stick/Up = `Up`\n"
+                "Main Stick/Down = `Down`\n"
+                "Main Stick/Left = `Left`\n"
+                "Main Stick/Right = `Right`\n"
+                "Triggers/L = `Q`\n"
+                "Triggers/R = `E`\n",
+                encoding="utf-8",
+            )
+        return user_dir, {"DOLPHIN_EMU_USERPATH": str(user_dir)}
+
+    def _prepare_pcsx2_portable(self, engine_bin: Path) -> Tuple[Path, Dict[str, str]]:
+        pcsx2_root = self.emulators_dir / "pcsx2"
+        user_dir = pcsx2_root / "user"
+        bios_dir = user_dir / "bios"
+        inis_dir = user_dir / "inis"
+        bios_dir.mkdir(parents=True, exist_ok=True)
+        inis_dir.mkdir(parents=True, exist_ok=True)
+        (user_dir / "sstates").mkdir(parents=True, exist_ok=True)
+        (user_dir / "memcards").mkdir(parents=True, exist_ok=True)
+
+        # Mirror any BIOS files from emulators/bios/ps2/ into pcsx2/user/bios/
+        src_bios_dir = self.emulators_dir / "bios" / "ps2"
+        if src_bios_dir.is_dir():
+            for f in src_bios_dir.iterdir():
+                if f.is_file() and not (bios_dir / f.name).exists():
+                    try:
+                        shutil.copy2(f, bios_dir / f.name)
+                    except OSError:
+                        pass
+
+        for pdir in (pcsx2_root, engine_bin.parent):
+            try:
+                if os.path.commonpath([str(self.emulators_dir), str(pdir.resolve())]) == str(self.emulators_dir):
+                    (pdir / "portable.ini").write_text("", encoding="utf-8")
+            except Exception:
+                pass
+
+        pcsx2_ini = inis_dir / "PCSX2.ini"
+        if not pcsx2_ini.is_file():
+            pcsx2_ini.write_text(
+                "[UI]\n"
+                "StartFullscreen = false\n"
+                "ConfirmShutdown = false\n"
+                "[Folders]\n"
+                f"Bios = {bios_dir}\n",
+                encoding="utf-8",
+            )
+        return user_dir, {
+            "XDG_CONFIG_HOME": str(user_dir),
+            "XDG_DATA_HOME": str(user_dir),
+            "PCSX2_USER_DIR": str(user_dir),
+        }
+
+    def _prepare_rpcs3_portable(self) -> Tuple[Path, Dict[str, str]]:
+        user_dir = self.emulators_dir / "rpcs3" / "user"
+        user_dir.mkdir(parents=True, exist_ok=True)
+        return user_dir, {"RPCS3_CONFIG_DIR": str(user_dir)}
+
+    # --- Native 3D Offscreen Launcher & Streamer ---
+
+    def _start_audio_capture(self) -> None:
+        """Optionally capture Linux desktop/sink PCM S16LE 44100Hz stereo via parec or pw-record."""
+        if not sys.platform.startswith("linux"):
+            return
+        parec = shutil.which("parec")
+        pw_rec = shutil.which("pw-record")
+        cmd: Optional[List[str]] = None
+        if parec:
+            cmd = [parec, "--raw", "--format=s16le", "--rate=44100", "--channels=2", "--device=@DEFAULT_MONITOR@"]
+        elif pw_rec:
+            cmd = [pw_rec, "-P", "stream.capture.sink=true", "--format=s16", "--rate=44100", "--channels=2", "-"]
+        if not cmd:
+            return
+        try:
+            aproc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            return
+        self.audio_proc = aproc
+
+        def _audio_loop(p: subprocess.Popen, strip_wav: bool) -> None:
+            if p.stdout is None:
+                return
+            try:
+                if strip_wav:
+                    hdr = p.stdout.read(44)
+                    if not hdr:
+                        return
+                chunk_size = 3528  # ~20ms at 44100Hz * 2ch * 2bytes
+                while not self._stop_event.is_set() and p.poll() is None:
+                    data = p.stdout.read(chunk_size)
+                    if not data:
+                        break
+                    self._broadcast_audio(data)
+            except Exception:
+                pass
+
+        t = threading.Thread(target=_audio_loop, args=(aproc, bool(not parec and pw_rec)), daemon=True)
+        t.start()
+        self._audio_thread = t
+
+    def start_native(
+        self,
+        console_id: str,
+        rom_path: Path,
+        width: int = 960,
+        height: int = 540,
+    ) -> Dict[str, object]:
+        if console_id not in EMULATOR_CONSOLES:
+            raise ValueError(f"Unknown console: {console_id}")
+        meta = EMULATOR_CONSOLES[console_id]
+        if meta["mode"] != "native-stream":
+            raise ValueError(f"Console '{console_id}' runs in browser Wasm mode, not native-stream.")
+        rom_p = Path(rom_path).expanduser().resolve()
+        if not rom_p.is_file():
+            raise FileNotFoundError(f"ROM file not found: {rom_p}")
+
+        engine_bin = self._find_native_binary(console_id)
+        if engine_bin is None:
+            raise RuntimeError(
+                f"Portable {meta['core']} engine for {meta['name']} is not installed. "
+                f"Run the portable emulator installer first (POST /api/emu/install)."
+            )
+
+        w = max(320, min(1920, int(width or 960)))
+        h = max(240, min(1080, int(height or 540)))
+
+        with self.lock:
+            self.stop()
+            self._stop_event.clear()
+            self.active_error = ""
+            self.active_width = w
+            self.active_height = h
+            self.active_fps = 0.0
+            self._gp_pressed_codes.clear()
+
+            # Ensure executable permission on portable Linux binaries/AppImages
+            if os.name != "nt":
+                try:
+                    if os.path.commonpath([str(self.emulators_dir), str(engine_bin.resolve())]) == str(self.emulators_dir):
+                        os.chmod(engine_bin, os.stat(engine_bin).st_mode | 0o111)
+                except Exception:
+                    pass
+
+            env = dict(os.environ)
+            if console_id == "gamecube":
+                _, extra_env = self._prepare_dolphin_portable(engine_bin, w, h)
+                env.update(extra_env)
+                cmd = [str(engine_bin), "-b", "-e", str(rom_p)]
+            elif console_id == "ps2":
+                _, extra_env = self._prepare_pcsx2_portable(engine_bin)
+                env.update(extra_env)
+                cmd = [str(engine_bin), "-batch", "-nogui", str(rom_p)]
+            elif console_id == "ps3":
+                _, extra_env = self._prepare_rpcs3_portable()
+                env.update(extra_env)
+                cmd = [str(engine_bin), "--no-gui", str(rom_p)]
+            else:
+                raise ValueError(f"Unsupported native console: {console_id}")
+
+            # AppImage FUSE fallback if /dev/fuse is missing or inaccessible
+            is_appimage = os.name != "nt" and engine_bin.name.lower().endswith(".appimage")
+            if is_appimage and (not os.path.exists("/dev/fuse") or not os.access("/dev/fuse", os.R_OK | os.W_OK)):
+                env["APPIMAGE_EXTRACT_AND_RUN"] = "1"
+
+            # Select zero-visible-window capture tier
+            capture_backend_name = ""
+            xvfb_disp_str = ""
+            if sys.platform.startswith("linux"):
+                env["QT_QPA_PLATFORM"] = "xcb"
+                env["SDL_VIDEODRIVER"] = "x11"
+                xvfb_bin = shutil.which("Xvfb")
+                if xvfb_bin:
+                    disp_num = _alloc_free_x_display()
+                    xvfb_disp_str = f":{disp_num}"
+                    xvfb_proc = subprocess.Popen(
+                        [xvfb_bin, xvfb_disp_str, "-screen", "0", "1920x1080x24", "-ac", "-nolisten", "tcp"],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    sock_path = f"/tmp/.X11-unix/X{disp_num}"
+                    deadline = time.monotonic() + 2.5
+                    while time.monotonic() < deadline and xvfb_proc.poll() is None:
+                        if os.path.exists(sock_path):
+                            break
+                        time.sleep(0.05)
+                    if xvfb_proc.poll() is None and os.path.exists(sock_path):
+                        self.xvfb_proc = xvfb_proc
+                        env["DISPLAY"] = xvfb_disp_str
+                        env.pop("WAYLAND_DISPLAY", None)
+                        capture_backend_name = f"xvfb({xvfb_disp_str})"
+                    else:
+                        try:
+                            xvfb_proc.terminate()
+                        except Exception:
+                            pass
+                        xvfb_disp_str = ""
+
+                if not capture_backend_name:
+                    host_disp = env.get("DISPLAY")
+                    if not host_disp:
+                        raise RuntimeError(
+                            "No X11 DISPLAY available and Xvfb is not installed. "
+                            "Install xvfb (e.g. `apt install xvfb`) or run inside a graphical X11 session."
+                        )
+                    xvfb_disp_str = host_disp
+                    capture_backend_name = f"xcomposite({host_disp})"
+            elif os.name == "nt":
+                capture_backend_name = "win32-offscreen"
+            else:
+                raise RuntimeError(f"Native offscreen streaming is not supported on platform: {sys.platform}")
+
+            def _spawn(spawn_env: Dict[str, str]) -> subprocess.Popen:
+                kwargs: Dict[str, object] = {
+                    "stdin": subprocess.DEVNULL,
+                    "stdout": subprocess.DEVNULL,
+                    "stderr": subprocess.PIPE,
+                    "env": spawn_env,
+                }
+                if os.name != "nt":
+                    kwargs["start_new_session"] = True
+                return subprocess.Popen(cmd, **kwargs)  # type: ignore[arg-type]
+
+            proc = _spawn(env)
+            # Brief early-exit check for AppImage FUSE failure -> auto-retry with APPIMAGE_EXTRACT_AND_RUN=1
+            if is_appimage and env.get("APPIMAGE_EXTRACT_AND_RUN") != "1":
+                time.sleep(0.35)
+                if proc.poll() is not None:
+                    err_txt = ""
+                    if proc.stderr is not None:
+                        try:
+                            err_txt = proc.stderr.read().decode("utf-8", errors="replace")
+                        except Exception:
+                            pass
+                    if "fuse" in err_txt.lower() or "dlopen" in err_txt.lower() or proc.returncode != 0:
+                        env["APPIMAGE_EXTRACT_AND_RUN"] = "1"
+                        proc = _spawn(env)
+
+            # Instantiate capture backend
+            backend: Optional[object] = None
+            if sys.platform.startswith("linux"):
+                mode_tag = "xvfb" if self.xvfb_proc is not None else "xcomposite"
+                backend = _X11CaptureBackend(xvfb_disp_str, mode_tag, proc.pid, w, h)
+            elif os.name == "nt":
+                backend = _Win32CaptureBackend(proc.pid, w, h)
+
+            if backend is None or not backend.open():  # type: ignore[attr-defined]
+                self.proc = proc
+                self.stop()
+                self.active_error = f"Failed to initialize offscreen capture backend ({capture_backend_name})"
+                raise RuntimeError(self.active_error)
+
+            self.proc = proc
+            self._capture_backend = backend
+            self.active_console = console_id
+            self.active_rom_path = str(rom_p)
+            self.active_rom_name = rom_p.name
+            self.active_paused = False
+            self.active_mode = "native-stream"
+            self.active_capture_backend = capture_backend_name
+
+            # Start stderr monitor thread
+            def _stderr_reader(p: subprocess.Popen) -> None:
+                if p.stderr is None:
+                    return
+                last_lines: List[str] = []
+                try:
+                    for raw_l in iter(p.stderr.readline, b""):
+                        if not raw_l:
+                            break
+                        txt = raw_l.decode("utf-8", errors="replace").strip()
+                        if txt:
+                            last_lines.append(txt)
+                            if len(last_lines) > 8:
+                                del last_lines[:-8]
+                except Exception:
+                    pass
+                rc = p.poll()
+                if rc not in (None, 0) and not self._stop_event.is_set() and last_lines:
+                    with self.lock:
+                        self.active_error = f"Emulator exited ({rc}): {last_lines[-1]}"
+                    self._broadcast_status()
+
+            t_err = threading.Thread(target=_stderr_reader, args=(proc,), daemon=True)
+            t_err.start()
+            self._stderr_thread = t_err
+
+            # Start capture thread (~30 FPS)
+            def _capture_loop(p: subprocess.Popen, cap) -> None:
+                frame_interval = 1.0 / 30.0
+                fps_count = 0
+                fps_t0 = time.monotonic()
+                status_t0 = fps_t0
+                try:
+                    while not self._stop_event.is_set():
+                        if p.poll() is not None:
+                            break
+                        t_start = time.monotonic()
+                        if not self.active_paused:
+                            frame = cap.grab_frame()
+                            if frame is not None:
+                                fw, fh, rgba = frame
+                                self.active_width = fw
+                                self.active_height = fh
+                                self._broadcast_video(fw, fh, rgba)
+                                fps_count += 1
+                        now = time.monotonic()
+                        if now - fps_t0 >= 1.0:
+                            self.active_fps = fps_count / max(1e-6, now - fps_t0)
+                            fps_count = 0
+                            fps_t0 = now
+                        if now - status_t0 >= 1.0:
+                            self._broadcast_status()
+                            status_t0 = now
+                        sleep_dt = frame_interval - (time.monotonic() - t_start)
+                        if sleep_dt > 0.002:
+                            self._stop_event.wait(sleep_dt)
+                finally:
+                    cap.close()
+                    # If the emulator exited on its own (not via stop()), cleanly reset session state and helpers
+                    with self.lock:
+                        if self.proc is p and p.poll() is not None:
+                            self.proc = None
+                            self._capture_backend = None
+                            self.active_console = None
+                            self.active_rom_path = ""
+                            self.active_rom_name = ""
+                            self.active_paused = False
+                            self.active_mode = "idle"
+                            self.active_capture_backend = ""
+                            self.active_fps = 0.0
+                            self._gp_pressed_codes.clear()
+                            helpers = [self.audio_proc, self.xvfb_proc]
+                            self.audio_proc = None
+                            self.xvfb_proc = None
+                        else:
+                            helpers = []
+                    for helper in helpers:
+                        if helper is not None and helper.poll() is None:
+                            try:
+                                helper.terminate()
+                                helper.wait(timeout=1.5)
+                            except Exception:
+                                try:
+                                    helper.kill()
+                                except Exception:
+                                    pass
+                    self._broadcast_status()
+
+            t_cap = threading.Thread(target=_capture_loop, args=(proc, backend), daemon=True)
+            t_cap.start()
+            self._capture_thread = t_cap
+
+            # Optional audio capture
+            self._start_audio_capture()
+            self._broadcast_status()
+            return self.active_session_dict()
+
+    def stop(self) -> None:
+        with self.lock:
+            self._stop_event.set()
+            proc = self.proc
+            self.proc = None
+            xvfb = self.xvfb_proc
+            self.xvfb_proc = None
+            aproc = self.audio_proc
+            self.audio_proc = None
+            backend = self._capture_backend
+            self._capture_backend = None
+
+            if proc is not None:
+                try:
+                    if proc.poll() is None:
+                        if os.name != "nt":
+                            try:
+                                pgid = os.getpgid(proc.pid)
+                                os.killpg(pgid, signal.SIGCONT)
+                                os.killpg(pgid, signal.SIGTERM)
+                            except OSError:
+                                proc.terminate()
+                        else:
+                            proc.terminate()
+                        try:
+                            proc.wait(timeout=3.0)
+                        except subprocess.TimeoutExpired:
+                            if os.name != "nt":
+                                try:
+                                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                                except OSError:
+                                    proc.kill()
+                            else:
+                                proc.kill()
+                            proc.wait(timeout=2.0)
+                except Exception:
+                    pass
+
+            for helper in (aproc, xvfb):
+                if helper is not None:
+                    try:
+                        if helper.poll() is None:
+                            helper.terminate()
+                            try:
+                                helper.wait(timeout=1.5)
+                            except subprocess.TimeoutExpired:
+                                helper.kill()
+                    except Exception:
+                        pass
+
+            if backend is not None:
+                try:
+                    backend.close()  # type: ignore[attr-defined]
+                except Exception:
+                    pass
+
+            self.active_console = None
+            self.active_rom_path = ""
+            self.active_rom_name = ""
+            self.active_paused = False
+            self.active_mode = "idle"
+            self.active_capture_backend = ""
+            self.active_fps = 0.0
+            self._gp_pressed_codes.clear()
+        self._broadcast_status()
+
+    # --- Input & Actions ---
+
+    def _send_key_tap(self, dom_code: str, shift: bool = False, ctrl: bool = False) -> None:
+        backend = self._capture_backend
+        if backend is None:
+            return
+        if ctrl:
+            backend.send_key("ControlLeft", True)  # type: ignore[attr-defined]
+        if shift:
+            backend.send_key("ShiftLeft", True)  # type: ignore[attr-defined]
+        backend.send_key(dom_code, True)  # type: ignore[attr-defined]
+        time.sleep(0.03)
+        backend.send_key(dom_code, False)  # type: ignore[attr-defined]
+        if shift:
+            backend.send_key("ShiftLeft", False)  # type: ignore[attr-defined]
+        if ctrl:
+            backend.send_key("ControlLeft", False)  # type: ignore[attr-defined]
+
+    def handle_input(self, msg: Dict[str, object]) -> None:
+        kind = str(msg.get("type") or "").lower()
+        backend = self._capture_backend
+        if kind == "key" and backend is not None:
+            code = str(msg.get("code") or "")
+            pressed = bool(msg.get("pressed", msg.get("down", False)))
+            if code:
+                backend.send_key(code, pressed)  # type: ignore[attr-defined]
+        elif kind == "mouse" and backend is not None:
+            x = int(float(msg.get("x") or 0))
+            y = int(float(msg.get("y") or 0))
+            if str(msg.get("event") or "").lower() == "move":
+                btn = None
+                pressed = None
+            else:
+                btn = msg.get("button")
+                pressed = msg.get("pressed") if "pressed" in msg else msg.get("down")
+            backend.send_mouse(  # type: ignore[attr-defined]
+                x, y,
+                int(btn) if btn is not None else None,
+                bool(pressed) if pressed is not None else None,
+            )
+        elif kind == "gamepad" and backend is not None:
+            buttons = msg.get("buttons") or []
+            axes = msg.get("axes") or []
+            wanted: set = set()
+            if isinstance(buttons, list):
+                for idx, val in enumerate(buttons):
+                    pressed = bool(val.get("pressed")) if isinstance(val, dict) else bool(val)
+                    if pressed and idx in GAMEPAD_BUTTON_TO_DOM_CODE:
+                        wanted.add(GAMEPAD_BUTTON_TO_DOM_CODE[idx])
+            if isinstance(axes, list) and len(axes) >= 2:
+                try:
+                    ax_x = float(axes[0])
+                    ax_y = float(axes[1])
+                    if ax_x < -0.45:
+                        wanted.add("ArrowLeft")
+                    elif ax_x > 0.45:
+                        wanted.add("ArrowRight")
+                    if ax_y < -0.45:
+                        wanted.add("ArrowUp")
+                    elif ax_y > 0.45:
+                        wanted.add("ArrowDown")
+                except (TypeError, ValueError):
+                    pass
+            # Edge-triggered transitions
+            for code in wanted - self._gp_pressed_codes:
+                backend.send_key(code, True)  # type: ignore[attr-defined]
+            for code in self._gp_pressed_codes - wanted:
+                backend.send_key(code, False)  # type: ignore[attr-defined]
+            self._gp_pressed_codes = wanted
+        elif kind == "resize" and backend is not None:
+            w = int(msg.get("width") or self.active_width)
+            h = int(msg.get("height") or self.active_height)
+            backend.resize(w, h)  # type: ignore[attr-defined]
+        elif kind == "action":
+            act = str(msg.get("action") or "")
+            if act:
+                try:
+                    self.handle_action(act, msg)
+                except Exception:
+                    pass
+
+    def handle_action(self, action: str, params: Optional[Dict[str, object]] = None) -> Dict[str, object]:
+        act = action.strip().lower()
+        p = params or {}
+
+        if act == "install_firmware":
+            return self._install_ps3_firmware(p.get("path"))
+
+        if act == "stop":
+            self.stop()
+            return {"ok": True, "active_session": self.active_session_dict()}
+
+        with self.lock:
+            running = self.proc is not None and self.proc.poll() is None
+            console = self.active_console
+            rom_path = self.active_rom_path
+            w, h = self.active_width, self.active_height
+
+        if not running or not console:
+            return {"ok": False, "error": "No active native emulator session."}
+
+        if act in ("pause", "resume"):
+            new_paused = (not self.active_paused) if (act == "pause" and "paused" not in p) else (
+                bool(p.get("paused", act == "pause"))
+            )
+            if os.name != "nt" and self.proc is not None:
+                try:
+                    pgid = os.getpgid(self.proc.pid)
+                    os.killpg(pgid, signal.SIGSTOP if new_paused else signal.SIGCONT)
+                except OSError:
+                    pass
+            else:
+                if console == "gamecube":
+                    self._send_key_tap("F10")
+                elif console == "ps2":
+                    self._send_key_tap("Space")
+                elif console == "ps3":
+                    self._send_key_tap("KeyP", ctrl=True)
+            self.active_paused = new_paused
+            self._broadcast_status()
+            return {"ok": True, "paused": new_paused, "active_session": self.active_session_dict()}
+
+        if act == "reset":
+            st = self.start_native(console, Path(rom_path), w, h)
+            return {"ok": True, "active_session": st}
+
+        if act == "save_state":
+            raw_slot = p.get("slot", 1)
+            if isinstance(raw_slot, bool):
+                raise ValueError("invalid slot")
+            try:
+                slot = int(raw_slot if raw_slot is not None else 1)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("invalid slot") from exc
+            slot = max(1, min(8, slot))
+            if console == "gamecube":
+                self._send_key_tap(f"F{slot}", shift=True)
+            elif console == "ps2":
+                self._send_key_tap("F1")
+            elif console == "ps3":
+                self._send_key_tap("KeyS", ctrl=True)
+            return {"ok": True, "action": "save_state", "slot": slot}
+
+        if act == "load_state":
+            raw_slot = p.get("slot", 1)
+            if isinstance(raw_slot, bool):
+                raise ValueError("invalid slot")
+            try:
+                slot = int(raw_slot if raw_slot is not None else 1)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("invalid slot") from exc
+            slot = max(1, min(8, slot))
+            if console == "gamecube":
+                self._send_key_tap(f"F{slot}")
+            elif console == "ps2":
+                self._send_key_tap("F3")
+            elif console == "ps3":
+                self._send_key_tap("KeyL", ctrl=True)
+            return {"ok": True, "action": "load_state", "slot": slot}
+
+        return {"ok": False, "error": f"Unknown emulator action: {act}"}
+
+    def _install_ps3_firmware(self, explicit_path: object = None) -> Dict[str, object]:
+        rpcs3_bin = self._find_native_binary("ps3")
+        if rpcs3_bin is None:
+            return {"ok": False, "error": "RPCS3 is not installed. Run the portable emulator installer first."}
+        pup_path: Optional[Path] = None
+        if isinstance(explicit_path, str) and explicit_path.strip():
+            cand = self.resolve_bios_file("ps3", Path(explicit_path).name)
+            if cand is not None:
+                pup_path = cand
+        if pup_path is None:
+            for item in self.list_bios("ps3"):
+                name = str(item["name"])
+                if name.lower() == "ps3updat.pup" or name.lower().endswith(".pup"):
+                    pup_path = Path(str(item["path"]))
+                    break
+        if pup_path is None or not pup_path.is_file():
+            return {"ok": False, "error": "PS3UPDAT.PUP not found in emulators/bios/ps3/. Upload it first."}
+
+        _, extra_env = self._prepare_rpcs3_portable()
+        env = dict(os.environ)
+        env.update(extra_env)
+        if os.name != "nt" and rpcs3_bin.name.lower().endswith(".appimage"):
+            if not os.path.exists("/dev/fuse") or not os.access("/dev/fuse", os.R_OK | os.W_OK):
+                env["APPIMAGE_EXTRACT_AND_RUN"] = "1"
+        res = subprocess.run(
+            [str(rpcs3_bin), "--installfw", str(pup_path)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
+        )
+        ok = res.returncode == 0
+        out = (res.stdout or "") + ("\n" + res.stderr if res.stderr else "")
+        return {
+            "ok": ok,
+            "returncode": res.returncode,
+            "pup_path": str(pup_path),
+            "output": out.strip()[-2000:],
+            "error": "" if ok else (out.strip()[-500:] or f"RPCS3 --installfw exited with {res.returncode}"),
+        }
+
+
+def stream_emulator_websocket(
+    client_sock: socket.socket,
+    emu: EmulatorManager,
+    initial_data: bytes = b"",
+) -> None:
+    """RFC 6455 WebSocket session streaming video (0x01), audio (0x02), status (0x03) and reading JSON input."""
+    cli = emu.register_stream_client()
+    send_lock = threading.Lock()
+    stop_flag = threading.Event()
+
+    def _safe_ws_send(opcode: int, payload: bytes) -> bool:
+        with send_lock:
+            try:
+                client_sock.setblocking(True)
+                _ws_send_frame(client_sock, opcode, payload)
+                return True
+            except OSError:
+                return False
+
+    def _sender_loop() -> None:
+        try:
+            while not stop_flag.is_set():
+                video_pkt: Optional[bytes] = None
+                audio_pkts: List[bytes] = []
+                status_pkts: List[bytes] = []
+                with cli.cond:
+                    while (
+                        not cli.closed
+                        and cli.latest_video is None
+                        and not cli.audio_queue
+                        and not cli.status_queue
+                    ):
+                        cli.cond.wait(timeout=0.5)
+                        if stop_flag.is_set():
+                            return
+                    if cli.closed:
+                        return
+                    video_pkt = cli.latest_video
+                    cli.latest_video = None
+                    while cli.audio_queue:
+                        audio_pkts.append(cli.audio_queue.popleft())
+                    while cli.status_queue:
+                        status_pkts.append(cli.status_queue.popleft())
+
+                for sp in status_pkts:
+                    if not _safe_ws_send(0x2, sp):
+                        return
+                if video_pkt is not None:
+                    if not _safe_ws_send(0x2, video_pkt):
+                        return
+                for ap in audio_pkts:
+                    if not _safe_ws_send(0x2, ap):
+                        return
+        finally:
+            stop_flag.set()
+
+    sender = threading.Thread(target=_sender_loop, daemon=True)
+    sender.start()
+
+    try:
+        try:
+            client_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        parser = _WsFrameParser()
+
+        def _process_ws_bytes(raw_bytes: bytes) -> bool:
+            try:
+                frames = parser.feed(raw_bytes)
+            except ValueError:
+                _safe_ws_send(0x8, struct.pack("!H", 1009) + b"Message too big")
+                return False
+            for opcode, payload in frames:
+                if opcode == 0x8:  # Close
+                    _safe_ws_send(0x8, b"")
+                    return False
+                elif opcode == 0x9:  # Ping -> Pong
+                    _safe_ws_send(0xA, payload)
+                elif opcode == 0x1 and payload:  # JSON input/control
+                    try:
+                        obj = json.loads(payload.decode("utf-8", errors="replace"))
+                        if isinstance(obj, dict):
+                            emu.handle_input(obj)
+                    except Exception:
+                        pass
+            return True
+
+        if initial_data and not _process_ws_bytes(initial_data):
+            return
+
+        while not stop_flag.is_set():
+            readable, _, errored = select.select([client_sock], [], [client_sock], 0.25)
+            if errored:
+                break
+            if not readable:
+                continue
+            try:
+                raw = client_sock.recv(65536)
+            except OSError:
+                break
+            if not raw:
+                break
+            if not _process_ws_bytes(raw):
+                return
+    except OSError:
+        pass
+    finally:
+        stop_flag.set()
+        emu.unregister_stream_client(cli)
+
+
+# ---------------------------------------------------------------------------
 # Mode 1: Local Web Server (`--mode web`, 100% Python stdlib, 0 pip deps)
 # ---------------------------------------------------------------------------
+class _HttpError(Exception):
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
 class LocalWebState:
     def __init__(
         self,
@@ -2057,14 +5354,18 @@ class LocalWebState:
         data_dir: Path,
         disk_path: Path,
         config_dict: Dict[str, object],
+        *,
+        explicit_disk: bool = False,
     ) -> None:
         self.html_bytes = html_bytes
-        self.data_dir = data_dir
-        self.disk_path = disk_path
-        self.snapshots_dir = data_dir / "snapshots"
-        self.isos_dir = data_dir / "isos"
-        self.shared_dir = data_dir / "shared"
-        self.profiles_file = data_dir / "profiles.json"
+        self.api_token: str = secrets.token_urlsafe(32)
+        self.data_dir = data_dir.expanduser().resolve()
+        self.disk_path = disk_path.expanduser().resolve()
+        self.explicit_disk = explicit_disk
+        self.snapshots_dir = self.data_dir / "snapshots"
+        self.isos_dir = self.data_dir / "isos"
+        self.shared_dir = self.data_dir / "shared"
+        self.profiles_file = self.data_dir / "profiles.json"
         self.config_dict = config_dict
         self.server_port: int = 0
         self.lock = threading.Lock()
@@ -2073,7 +5374,20 @@ class LocalWebState:
         self.isos_dir.mkdir(parents=True, exist_ok=True)
         self.shared_dir.mkdir(parents=True, exist_ok=True)
         self.profiles: Dict[str, Dict[str, object]] = self._load_profiles()
-        self.x86 = QemuX86Manager(data_dir)
+        self.x86 = QemuX86Manager(self.data_dir)
+        self.emu = EmulatorManager(self.data_dir)
+
+    def rendered_html_bytes(self) -> bytes:
+        """Inject per-session API token into served HTML without mutating self.html_bytes."""
+        token_script = f"<script>window.__ISOVM_API_TOKEN__ = {json.dumps(self.api_token)};</script>"
+        html_text = self.html_bytes.decode("utf-8", errors="replace")
+        if "</head>" in html_text:
+            html_text = html_text.replace("</head>", token_script + "\n</head>", 1)
+        elif "<script" in html_text:
+            html_text = html_text.replace("<script", token_script + "\n<script", 1)
+        else:
+            html_text = token_script + "\n" + html_text
+        return html_text.encode("utf-8")
 
     def _load_profiles(self) -> Dict[str, Dict[str, object]]:
         defaults = default_os_profiles(self.data_dir)
@@ -2091,6 +5405,8 @@ class LocalWebState:
                             defaults[pid] = merged
             except Exception:
                 pass
+        if self.explicit_disk:
+            defaults["alpine"]["disk_path"] = str(self.disk_path)
         return defaults
 
     def save_profiles(self) -> None:
@@ -2112,16 +5428,65 @@ class LocalWebState:
     def update_profile(self, pid: str, updates: Dict[str, object]) -> Dict[str, object]:
         if pid not in self.profiles:
             raise KeyError(f"Unknown OS profile: {pid}")
+        if not isinstance(updates, dict):
+            raise ValueError("Expected JSON object for profile updates")
         allowed = {
             "name", "preset", "ram_mb", "cpus", "disk_gb", "disk_path",
             "iso_path", "drivers_iso_path", "firmware", "disk_bus",
             "nic_model", "tpm_enabled", "net_enabled", "accel", "boot_order",
             "cpu_mode", "audio_mode", "vga_model",
         }
-        prof = self.profiles[pid]
+        enum_validators: Dict[str, set] = {
+            "firmware": {"opensbi", "uefi", "bios"},
+            "disk_bus": {"virtio", "sata", "ide"},
+            "nic_model": {"virtio", "e1000e", "e1000", "rtl8139"},
+            "accel": {"auto", "kvm", "whpx", "hvf", "tcg", "wasm"},
+            "boot_order": {"auto", "cd", "disk"},
+            "cpu_mode": {"block-cache", "interpreter"},
+            "audio_mode": {"browser", "host", "off"},
+            "vga_model": {"std", "virtio", "qxl"},
+        }
+        int_ranges: Dict[str, Tuple[int, int]] = {
+            "ram_mb": (16, 262144),
+            "cpus": (1, 64),
+            "disk_gb": (1, 4096),
+        }
+        bool_fields = {"tpm_enabled", "net_enabled"}
+        str_fields = {"name", "preset", "iso_path", "drivers_iso_path"}
+
+        validated: Dict[str, object] = {}
         for k, v in updates.items():
-            if k in allowed:
-                prof[k] = v
+            if k not in allowed:
+                continue
+            if k in int_ranges:
+                if isinstance(v, bool) or not isinstance(v, int):
+                    raise ValueError(f"Field '{k}' must be an integer")
+                lo, hi = int_ranges[k]
+                if v < lo or v > hi:
+                    raise ValueError(f"Field '{k}' out of range [{lo}, {hi}]")
+                validated[k] = v
+            elif k in enum_validators:
+                if not isinstance(v, str) or v.strip().lower() not in enum_validators[k]:
+                    raise ValueError(f"Invalid value for '{k}': {v!r}")
+                validated[k] = v.strip().lower()
+            elif k in bool_fields:
+                if not isinstance(v, bool):
+                    raise ValueError(f"Field '{k}' must be a boolean")
+                validated[k] = v
+            elif k == "disk_path":
+                if not isinstance(v, str) or not v.strip() or "\x00" in v:
+                    raise ValueError("Invalid disk_path")
+                contained = resolve_path_inside_dir(self.data_dir, Path(v.strip()))
+                if contained is None:
+                    raise ValueError("disk_path must stay strictly inside data_dir")
+                validated[k] = str(contained)
+            elif k in str_fields:
+                if not isinstance(v, str) or "\x00" in v:
+                    raise ValueError(f"Field '{k}' must be a valid string")
+                validated[k] = v.strip()
+
+        prof = self.profiles[pid]
+        prof.update(validated)
         self.save_profiles()
         return self.profiles_with_runtime()[pid]
 
@@ -2130,7 +5495,7 @@ class LocalWebState:
             return []
         names = []
         for entry in sorted(self.snapshots_dir.iterdir()):
-            if entry.is_file() and entry.name.endswith(".isosnap"):
+            if not entry.is_symlink() and entry.is_file() and entry.name.endswith(".isosnap"):
                 names.append(entry.name)
         return names
 
@@ -2139,17 +5504,22 @@ class LocalWebState:
             return []
         items: List[Dict[str, object]] = []
         for entry in sorted(self.shared_dir.iterdir(), key=lambda p: p.name.lower()):
-            if entry.is_file() and not entry.name.startswith("."):
-                try:
-                    st = entry.stat()
-                    items.append({
-                        "name": entry.name,
-                        "size": st.st_size,
-                        "mtime": int(st.st_mtime),
-                        "url": f"/shared/{urllib.parse.quote(entry.name)}",
-                    })
-                except OSError:
-                    continue
+            if entry.is_symlink():
+                continue
+            if not entry.is_file() or entry.name.startswith("."):
+                continue
+            if resolve_inside(self.shared_dir, entry.name) is None:
+                continue
+            try:
+                st = entry.stat()
+                items.append({
+                    "name": entry.name,
+                    "size": st.st_size,
+                    "mtime": int(st.st_mtime),
+                    "url": f"/shared/{urllib.parse.quote(entry.name)}",
+                })
+            except OSError:
+                continue
         return items
 
     def shared_urls(self) -> Dict[str, str]:
@@ -2163,6 +5533,7 @@ class LocalWebState:
 def make_web_handler(state: LocalWebState):
     class IsoVMRequestHandler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        rbufsize = 0  # Prevent HTTP header parsing from consuming pipelined WebSocket bytes
 
         def log_message(self, fmt: str, *args) -> None:
             # Keep console clean; only log API writes or errors
@@ -2173,28 +5544,134 @@ def make_web_handler(state: LocalWebState):
             host = self.client_address[0]
             return host in ("127.0.0.1", "::1")
 
+        def _effective_port(self) -> int:
+            if state.server_port:
+                return int(state.server_port)
+            try:
+                return int(self.server.server_address[1])
+            except Exception:
+                return 0
+
+        def _is_shared_path(self, path: str) -> bool:
+            return path == "/shared" or path.startswith("/shared/")
+
+        def _validate_host_header(self, path: str) -> bool:
+            raw_host = (self.headers.get("Host") or "").strip().lower()
+            if not raw_host:
+                return False
+            port = self._effective_port()
+            allowed = {
+                f"127.0.0.1:{port}",
+                f"localhost:{port}",
+                f"[::1]:{port}",
+            }
+            if port == 80:
+                allowed.update({"127.0.0.1", "localhost", "[::1]"})
+            if self._is_shared_path(path):
+                allowed.add(f"10.0.2.2:{port}")
+                if port == 80:
+                    allowed.add("10.0.2.2")
+            return raw_host in allowed
+
+        def _validate_origin_header(self) -> bool:
+            raw_origin = self.headers.get("Origin")
+            if raw_origin is None:
+                return True
+            origin = raw_origin.strip().lower()
+            port = self._effective_port()
+            allowed = {
+                f"http://127.0.0.1:{port}",
+                f"http://localhost:{port}",
+                f"http://[::1]:{port}",
+            }
+            if port == 80:
+                allowed.update({"http://127.0.0.1", "http://localhost", "http://[::1]"})
+            return origin in allowed
+
+        def _extract_cookie_token(self) -> str:
+            raw_cookie = self.headers.get("Cookie") or ""
+            for part in raw_cookie.split(";"):
+                kv = part.strip()
+                if kv.startswith("isovm_token="):
+                    return kv[len("isovm_token=") :].strip()
+            return ""
+
+        def _check_api_auth(self, qs: Dict[str, List[str]], *, require_header: bool = False) -> bool:
+            if not self._validate_origin_header():
+                return False
+            expected = state.api_token
+            hdr_tok = (self.headers.get("X-IsoVM-Token") or "").strip()
+            if hdr_tok and secrets.compare_digest(hdr_tok, expected):
+                return True
+            if require_header:
+                return False
+            cookie_tok = self._extract_cookie_token()
+            if cookie_tok and secrets.compare_digest(cookie_tok, expected):
+                return True
+            qs_tok = (qs.get("token", [""])[0] or "").strip()
+            if qs_tok and secrets.compare_digest(qs_tok, expected):
+                return True
+            return False
+
+        def _drain_rfile_buffer(self) -> bytes:
+            """Return any bytes already buffered in self.rfile without blocking on the socket."""
+            if not hasattr(self.rfile, "peek"):
+                return b""
+            try:
+                self.connection.setblocking(False)
+                try:
+                    peeked = self.rfile.peek(1)
+                    if peeked:
+                        return self.rfile.read1(len(peeked))  # type: ignore[attr-defined]
+                except BlockingIOError:
+                    return b""
+                finally:
+                    self.connection.setblocking(True)
+            except Exception:
+                return b""
+            return b""
+
         def _send_json(self, status: int, payload: object) -> None:
             body = json.dumps(payload).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            if status >= 400:
+                self.send_header("Connection", "close")
+                self.close_connection = True
             self.end_headers()
             self.wfile.write(body)
 
-        def _send_bytes(self, status: int, content_type: str, body: bytes) -> None:
+        def _send_bytes(
+            self,
+            status: int,
+            content_type: str,
+            body: bytes,
+            *,
+            extra_headers: Optional[List[Tuple[str, str]]] = None,
+            head_only: bool = False,
+        ) -> None:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            if extra_headers:
+                for hk, hv in extra_headers:
+                    self.send_header(hk, hv)
             self.end_headers()
-            self.wfile.write(body)
+            if not head_only:
+                self.wfile.write(body)
 
-        def _send_file(self, path: Path, download_name: Optional[str] = None) -> None:
-            if not path.is_file():
+        def _send_file(self, path: Path, download_name: Optional[str] = None, *, head_only: bool = False) -> None:
+            try:
+                if path.is_symlink() or not path.is_file():
+                    self._send_json(404, {"ok": False, "error": "not found"})
+                    return
+                size = path.stat().st_size
+            except OSError:
                 self._send_json(404, {"ok": False, "error": "not found"})
                 return
-            size = path.stat().st_size
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
             if download_name:
@@ -2203,8 +5680,78 @@ def make_web_handler(state: LocalWebState):
             self.send_header("Content-Length", str(size))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
+            if head_only:
+                return
             with path.open("rb") as fh:
                 shutil.copyfileobj(fh, self.wfile, length=1024 * 1024)
+
+        def _send_file_range(
+            self,
+            path: Path,
+            content_type: str = "application/octet-stream",
+            download_name: Optional[str] = None,
+            cache_control: str = "no-store",
+            head_only: bool = False,
+        ) -> None:
+            if not path.is_file():
+                self._send_json(404, {"ok": False, "error": "not found"})
+                return
+            size = path.stat().st_size
+            range_hdr = self.headers.get("Range")
+            start = 0
+            end = size - 1
+            is_partial = False
+
+            if range_hdr and range_hdr.lower().startswith("bytes=") and size > 0:
+                spec = range_hdr[6:].split(",")[0].strip()
+                if "-" in spec:
+                    s_part, e_part = spec.split("-", 1)
+                    try:
+                        if s_part == "" and e_part != "":
+                            suffix = int(e_part)
+                            if suffix <= 0:
+                                raise ValueError("invalid suffix")
+                            start = max(0, size - suffix)
+                            end = size - 1
+                        else:
+                            start = int(s_part)
+                            end = int(e_part) if e_part != "" else (size - 1)
+                        if start < 0 or start >= size or end < start:
+                            self.send_response(416)
+                            self.send_header("Content-Range", f"bytes */{size}")
+                            self.send_header("Content-Length", "0")
+                            self.end_headers()
+                            return
+                        end = min(end, size - 1)
+                        is_partial = True
+                    except ValueError:
+                        is_partial = False
+
+            length = (end - start + 1) if size > 0 else 0
+            self.send_response(206 if is_partial else 200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Accept-Ranges", "bytes")
+            if is_partial:
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+            if download_name:
+                safe_disp = download_name.replace('"', "_")
+                self.send_header("Content-Disposition", f'attachment; filename="{safe_disp}"')
+            self.send_header("Content-Length", str(length))
+            self.send_header("Cache-Control", cache_control)
+            self.end_headers()
+
+            if head_only or length == 0:
+                return
+            with path.open("rb") as fh:
+                if start > 0:
+                    fh.seek(start)
+                remaining = length
+                while remaining > 0:
+                    chunk = fh.read(min(remaining, 1024 * 1024))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
 
         def _render_shared_html(self) -> bytes:
             import html as html_mod
@@ -2260,18 +5807,37 @@ Vierasosoite (QEMU NAT): <code>{html_mod.escape(urls["guest_url"])}</code></p>
             raw_len = self.headers.get("Content-Length")
             if not raw_len:
                 return {}
-            length = int(raw_len)
+            try:
+                length = int(raw_len)
+            except ValueError as exc:
+                raise _HttpError(400, "Invalid Content-Length") from exc
             if length < 0 or length > max_bytes:
-                raise ValueError("JSON body too large")
+                raise _HttpError(400, "JSON body too large")
             if length == 0:
                 return {}
+            ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                raise _HttpError(415, "Content-Type must be application/json")
             raw = self.rfile.read(length)
-            data = json.loads(raw.decode("utf-8"))
+            try:
+                data = json.loads(raw.decode("utf-8"))
+            except Exception as exc:
+                raise _HttpError(400, f"Malformed JSON: {exc}") from exc
             if not isinstance(data, dict):
-                raise ValueError("Expected JSON object")
+                raise _HttpError(400, "Expected JSON object")
             return data
 
-        def _handle_vnc_websocket(self) -> None:
+        def _negotiated_ws_protocol_header(self) -> str:
+            raw = self.headers.get("Sec-WebSocket-Protocol") or ""
+            for proto in raw.split(","):
+                if proto.strip().lower() == "binary":
+                    return "Sec-WebSocket-Protocol: binary\r\n"
+            return ""
+
+        def _handle_vnc_websocket(self, qs: Dict[str, List[str]]) -> None:
+            if not self._check_api_auth(qs, require_header=False):
+                self._send_json(403, {"ok": False, "error": "unauthorized WebSocket connection"})
+                return
             ws_key = self.headers.get("Sec-WebSocket-Key")
             if not ws_key:
                 self._send_json(400, {"ok": False, "error": "missing Sec-WebSocket-Key"})
@@ -2284,16 +5850,174 @@ Vierasosoite (QEMU NAT): <code>{html_mod.escape(urls["guest_url"])}</code></p>
             accept = base64.b64encode(
                 hashlib.sha1((ws_key.strip() + WS_GUID).encode("ascii")).digest()
             ).decode("ascii")
+            proto_hdr = self._negotiated_ws_protocol_header()
             resp = (
                 "HTTP/1.1 101 Switching Protocols\r\n"
                 "Upgrade: websocket\r\n"
                 "Connection: Upgrade\r\n"
                 f"Sec-WebSocket-Accept: {accept}\r\n"
+                f"{proto_hdr}"
                 "\r\n"
             ).encode("ascii")
+            buffered = self._drain_rfile_buffer()
             self.connection.sendall(resp)
             self.close_connection = True
-            proxy_websocket_to_vnc(self.connection, vnc_port)
+            proxy_websocket_to_vnc(self.connection, vnc_port, initial_data=buffered)
+
+        def _handle_emu_websocket(self, qs: Dict[str, List[str]]) -> None:
+            if not self._check_api_auth(qs, require_header=False):
+                self._send_json(403, {"ok": False, "error": "unauthorized WebSocket connection"})
+                return
+            ws_key = self.headers.get("Sec-WebSocket-Key")
+            if not ws_key:
+                self._send_json(400, {"ok": False, "error": "missing Sec-WebSocket-Key"})
+                return
+            accept = base64.b64encode(
+                hashlib.sha1((ws_key.strip() + WS_GUID).encode("ascii")).digest()
+            ).decode("ascii")
+            proto_hdr = self._negotiated_ws_protocol_header()
+            resp = (
+                "HTTP/1.1 101 Switching Protocols\r\n"
+                "Upgrade: websocket\r\n"
+                "Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Accept: {accept}\r\n"
+                f"{proto_hdr}"
+                "\r\n"
+            ).encode("ascii")
+            buffered = self._drain_rfile_buffer()
+            self.connection.sendall(resp)
+            self.close_connection = True
+            stream_emulator_websocket(self.connection, state.emu, initial_data=buffered)
+
+        def do_HEAD(self) -> None:
+            if not self._is_loopback():
+                self.send_response(403)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            parsed = urllib.parse.urlsplit(self.path)
+            path = parsed.path
+            qs = urllib.parse.parse_qs(parsed.query)
+            if not self._validate_host_header(path):
+                self.send_response(403)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if path.startswith("/api/") and not self._check_api_auth(qs, require_header=False):
+                self.send_response(403)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+
+            if path in ("/", "/index.html", "/isovm.html"):
+                body = state.rendered_html_bytes()
+                self._send_bytes(200, "text/html; charset=utf-8", body, head_only=True)
+                return
+
+            if path in ("/shared", "/shared/"):
+                body = self._render_shared_html()
+                self._send_bytes(200, "text/html; charset=utf-8", body, head_only=True)
+                return
+
+            if path.startswith("/shared/"):
+                raw_name = path[len("/shared/") :]
+                safe_name = sanitize_shared_filename(raw_name, allow_path_basename=False)
+                if not safe_name:
+                    self.send_response(400)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                raw_cand = state.shared_dir / safe_name
+                if raw_cand.is_symlink():
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                target = resolve_inside(state.shared_dir, safe_name)
+                if target is None or not target.is_file():
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self._send_file(target, download_name=safe_name, head_only=True)
+                return
+
+            if path == "/api/status":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", "0")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                return
+
+            if path == "/api/disk":
+                with state.lock:
+                    disk_p = state.disk_path
+                if not disk_p.is_file():
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self._send_file(disk_p, head_only=True)
+                return
+
+            if path.startswith("/api/snapshots/"):
+                raw_name = path[len("/api/snapshots/") :]
+                safe_name = sanitize_snapshot_name(raw_name)
+                if not safe_name:
+                    self.send_response(400)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                target = resolve_inside(state.snapshots_dir, safe_name)
+                if target is None or not target.is_file():
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self._send_file(target, head_only=True)
+                return
+
+            if path == "/api/emu/rom-file":
+                cid = (qs.get("console", [""])[0] or "").strip().lower() or None
+                name = qs.get("name", [None])[0]
+                raw_p = qs.get("path", [None])[0]
+                target = state.emu.resolve_rom_file(cid, name=name, path=raw_p)
+                if target is None:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self._send_file_range(target, head_only=True)
+                return
+
+            if path == "/api/emu/bios-file":
+                cid = (qs.get("console", [""])[0] or "").strip().lower()
+                name = qs.get("name", [""])[0]
+                target = state.emu.resolve_bios_file(cid, name)
+                if target is None:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self._send_file_range(target, head_only=True)
+                return
+
+            if path.startswith("/api/emu/web-cores/"):
+                rel = path[len("/api/emu/web-cores/") :]
+                target = state.emu.resolve_web_cores_file(rel)
+                if target is None:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                mime = WEB_CORES_MIME_TYPES.get(target.suffix.lower(), "application/octet-stream")
+                self._send_file_range(target, content_type=mime, cache_control="public, max-age=3600", head_only=True)
+                return
+
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
 
         def do_GET(self) -> None:
             if not self._is_loopback():
@@ -2304,12 +6028,30 @@ Vierasosoite (QEMU NAT): <code>{html_mod.escape(urls["guest_url"])}</code></p>
             path = parsed.path
             qs = urllib.parse.parse_qs(parsed.query)
 
+            if not self._validate_host_header(path):
+                self._send_json(403, {"ok": False, "error": "forbidden Host header"})
+                return
+
             if path == "/api/x86/vnc" and self.headers.get("Upgrade", "").lower() == "websocket":
-                self._handle_vnc_websocket()
+                self._handle_vnc_websocket(qs)
+                return
+
+            if path == "/api/emu/stream" and self.headers.get("Upgrade", "").lower() == "websocket":
+                self._handle_emu_websocket(qs)
+                return
+
+            if path.startswith("/api/") and not self._check_api_auth(qs, require_header=False):
+                self._send_json(403, {"ok": False, "error": "unauthorized API request"})
                 return
 
             if path in ("/", "/index.html", "/isovm.html"):
-                self._send_bytes(200, "text/html; charset=utf-8", state.html_bytes)
+                cookie_val = f"isovm_token={state.api_token}; HttpOnly; SameSite=Strict; Path=/api"
+                self._send_bytes(
+                    200,
+                    "text/html; charset=utf-8",
+                    state.rendered_html_bytes(),
+                    extra_headers=[("Set-Cookie", cookie_val)],
+                )
                 return
 
             if path in ("/shared", "/shared/"):
@@ -2318,16 +6060,19 @@ Vierasosoite (QEMU NAT): <code>{html_mod.escape(urls["guest_url"])}</code></p>
 
             if path.startswith("/shared/"):
                 raw_name = path[len("/shared/") :]
-                safe_name = sanitize_shared_filename(raw_name)
+                safe_name = sanitize_shared_filename(raw_name, allow_path_basename=False)
                 if not safe_name:
                     self._send_json(400, {"ok": False, "error": "invalid shared filename"})
+                    return
+                raw_cand = state.shared_dir / safe_name
+                if raw_cand.is_symlink():
+                    self._send_json(404, {"ok": False, "error": "not found"})
                     return
                 target = resolve_inside(state.shared_dir, safe_name)
                 if target is None:
                     self._send_json(400, {"ok": False, "error": "invalid shared path"})
                     return
-                with state.lock:
-                    self._send_file(target, download_name=safe_name)
+                self._send_file(target, download_name=safe_name)
                 return
 
             if path == "/api/shared/files":
@@ -2370,6 +6115,7 @@ Vierasosoite (QEMU NAT): <code>{html_mod.escape(urls["guest_url"])}</code></p>
                         "x86_caps": probe_x86_capabilities(state.data_dir),
                         "profiles": profiles,
                         "active_x86": state.x86.status_dict(),
+                        "emulators": state.emu.summary_dict(),
                         "shared": {
                             "files": shared_files,
                             "guest_url": shared_urls["guest_url"],
@@ -2378,6 +6124,83 @@ Vierasosoite (QEMU NAT): <code>{html_mod.escape(urls["guest_url"])}</code></p>
                         },
                     },
                 )
+                return
+
+            if path == "/api/emu/status":
+                self._send_json(200, {"ok": True, **state.emu.status_dict()})
+                return
+
+            if path == "/api/emu/install/status":
+                inst = state.emu.install_status_dict()
+                self._send_json(200, {"ok": True, "install": inst, **inst})
+                return
+
+            if path == "/api/emu/roms":
+                cid = (qs.get("console", [""])[0] or "").strip().lower()
+                if cid not in EMULATOR_CONSOLES:
+                    self._send_json(400, {"ok": False, "error": f"invalid console: {cid}"})
+                    return
+                roms = state.emu.scan_roms(cid)
+                bios = state.emu.list_bios(cid)
+                self._send_json(
+                    200,
+                    {"ok": True, "console": cid, "roms": roms, "bios": bios, "bios_files": bios},
+                )
+                return
+
+            if path == "/api/emu/rom-file":
+                cid = (qs.get("console", [""])[0] or "").strip().lower() or None
+                name = qs.get("name", [None])[0]
+                raw_p = qs.get("path", [None])[0]
+                if cid is not None and cid not in EMULATOR_CONSOLES:
+                    self._send_json(400, {"ok": False, "error": f"invalid console: {cid}"})
+                    return
+                target = state.emu.resolve_rom_file(cid, name=name, path=raw_p)
+                if target is None:
+                    self._send_json(403, {"ok": False, "error": "ROM file not found or outside allowed ROM roots"})
+                    return
+                self._send_file_range(target)
+                return
+
+            if path == "/api/emu/bios-file":
+                cid = (qs.get("console", [""])[0] or "").strip().lower()
+                name = qs.get("name", [""])[0]
+                if cid not in EMULATOR_CONSOLES:
+                    self._send_json(400, {"ok": False, "error": f"invalid console: {cid}"})
+                    return
+                target = state.emu.resolve_bios_file(cid, name)
+                if target is None:
+                    self._send_json(404, {"ok": False, "error": "BIOS file not found"})
+                    return
+                self._send_file_range(target)
+                return
+
+            if path == "/api/emu/save-state":
+                cid = (qs.get("console", [""])[0] or "").strip().lower()
+                rom_stem = qs.get("rom", [""])[0]
+                try:
+                    slot = int(qs.get("slot", ["0"])[0])
+                except ValueError:
+                    self._send_json(400, {"ok": False, "error": "invalid slot"})
+                    return
+                target = state.emu.save_state_path(cid, rom_stem, slot)
+                if target is None:
+                    self._send_json(400, {"ok": False, "error": "invalid save-state parameters"})
+                    return
+                if not target.is_file():
+                    self._send_json(404, {"ok": False, "error": "save state not found"})
+                    return
+                self._send_file(target)
+                return
+
+            if path.startswith("/api/emu/web-cores/"):
+                rel = path[len("/api/emu/web-cores/") :]
+                target = state.emu.resolve_web_cores_file(rel)
+                if target is None:
+                    self._send_json(404, {"ok": False, "error": "web-cores asset not found"})
+                    return
+                mime = WEB_CORES_MIME_TYPES.get(target.suffix.lower(), "application/octet-stream")
+                self._send_file_range(target, content_type=mime, cache_control="public, max-age=3600")
                 return
 
             if path == "/api/profiles":
@@ -2413,10 +6236,12 @@ Vierasosoite (QEMU NAT): <code>{html_mod.escape(urls["guest_url"])}</code></p>
 
             if path == "/api/disk":
                 with state.lock:
-                    if not state.disk_path.is_file():
-                        self._send_json(404, {"ok": False, "error": "disk not created yet"})
-                        return
-                    self._send_file(state.disk_path)
+                    disk_p = state.disk_path
+                    exists = disk_p.is_file()
+                if not exists:
+                    self._send_json(404, {"ok": False, "error": "disk not created yet"})
+                    return
+                self._send_file(disk_p)
                 return
 
             if path == "/api/snapshots":
@@ -2435,8 +6260,7 @@ Vierasosoite (QEMU NAT): <code>{html_mod.escape(urls["guest_url"])}</code></p>
                 if target is None:
                     self._send_json(400, {"ok": False, "error": "invalid snapshot path"})
                     return
-                with state.lock:
-                    self._send_file(target)
+                self._send_file(target)
                 return
 
             self._send_json(404, {"ok": False, "error": "unknown endpoint"})
@@ -2450,7 +6274,11 @@ Vierasosoite (QEMU NAT): <code>{html_mod.escape(urls["guest_url"])}</code></p>
             path = parsed.path
             qs = urllib.parse.parse_qs(parsed.query)
 
-            # Guest browser multipart upload to /shared/upload (bidirectional transfer)
+            if not self._validate_host_header(path):
+                self._send_json(403, {"ok": False, "error": "forbidden Host header"})
+                return
+
+            # Guest browser multipart upload to /shared/upload (bidirectional transfer, no API token needed)
             if path == "/shared/upload":
                 raw_len = self.headers.get("Content-Length")
                 ctype = self.headers.get("Content-Type", "")
@@ -2462,7 +6290,10 @@ Vierasosoite (QEMU NAT): <code>{html_mod.escape(urls["guest_url"])}</code></p>
                 except ValueError:
                     self._send_json(400, {"ok": False, "error": "invalid Content-Length"})
                     return
-                if content_length <= 0 or content_length > 512 * 1024 * 1024:
+                if content_length <= 0:
+                    self._send_json(400, {"ok": False, "error": "empty upload"})
+                    return
+                if content_length > 512 * 1024 * 1024:
                     self._send_json(413, {"ok": False, "error": "file too large (max 512 MiB via browser form)"})
                     return
                 body = self.rfile.read(content_length)
@@ -2477,8 +6308,20 @@ Vierasosoite (QEMU NAT): <code>{html_mod.escape(urls["guest_url"])}</code></p>
                     self._send_json(400, {"ok": False, "error": "invalid filename"})
                     return
                 try:
-                    with state.lock:
-                        atomic_write_bytes(target, file_data)
+                    fd, tmp_name = tempfile.mkstemp(prefix=".isovm-tmp-", dir=str(state.shared_dir))
+                    try:
+                        with os.fdopen(fd, "wb") as fh:
+                            fh.write(file_data)
+                            fh.flush()
+                            os.fsync(fh.fileno())
+                        with state.lock:
+                            os.replace(tmp_name, str(target))
+                    except Exception:
+                        try:
+                            os.unlink(tmp_name)
+                        except OSError:
+                            pass
+                        raise
                 except Exception as exc:
                     self._send_json(500, {"ok": False, "error": str(exc)})
                     return
@@ -2487,6 +6330,12 @@ Vierasosoite (QEMU NAT): <code>{html_mod.escape(urls["guest_url"])}</code></p>
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
+
+            # All /api/* POST endpoints require valid Origin (if present) AND X-IsoVM-Token header
+            if path.startswith("/api/"):
+                if not self._check_api_auth(qs, require_header=True):
+                    self._send_json(403, {"ok": False, "error": "unauthorized API request"})
+                    return
 
             # Host Web UI streaming upload to shared transfer folder (Drag & Drop)
             if path == "/api/shared/upload":
@@ -2499,7 +6348,10 @@ Vierasosoite (QEMU NAT): <code>{html_mod.escape(urls["guest_url"])}</code></p>
                 except ValueError:
                     self._send_json(400, {"ok": False, "error": "invalid Content-Length"})
                     return
-                if content_length < 0 or content_length > MAX_UPLOAD_BYTES:
+                if content_length < 0:
+                    self._send_json(400, {"ok": False, "error": "invalid Content-Length"})
+                    return
+                if content_length > MAX_UPLOAD_BYTES:
                     self._send_json(413, {"ok": False, "error": "file too large"})
                     return
                 raw_name = qs.get("name", ["shared-file.bin"])[0]
@@ -2512,10 +6364,18 @@ Vierasosoite (QEMU NAT): <code>{html_mod.escape(urls["guest_url"])}</code></p>
                     self._send_json(400, {"ok": False, "error": "invalid path"})
                     return
                 try:
-                    with state.lock:
-                        written = atomic_write_stream(target, self.rfile, content_length)
-                        files = state.list_shared_files()
-                        urls = state.shared_urls()
+                    tmp_name, written = _stream_to_temp_file(state.shared_dir, self.rfile, content_length)
+                    try:
+                        with state.lock:
+                            os.replace(tmp_name, str(target))
+                            files = state.list_shared_files()
+                            urls = state.shared_urls()
+                    except Exception:
+                        try:
+                            os.unlink(tmp_name)
+                        except OSError:
+                            pass
+                        raise
                 except Exception as exc:
                     self._send_json(500, {"ok": False, "error": str(exc)})
                     return
@@ -2535,19 +6395,30 @@ Vierasosoite (QEMU NAT): <code>{html_mod.escape(urls["guest_url"])}</code></p>
             if path == "/api/shared/delete":
                 try:
                     body = self._read_json_body()
-                    safe_name = sanitize_shared_filename(str(body.get("name") or ""))
+                except _HttpError as exc:
+                    self._send_json(exc.status, {"ok": False, "error": exc.message})
+                    return
                 except Exception as exc:
                     self._send_json(400, {"ok": False, "error": str(exc)})
                     return
+                raw_name = body.get("name")
+                if not isinstance(raw_name, str):
+                    self._send_json(400, {"ok": False, "error": "invalid filename"})
+                    return
+                safe_name = sanitize_shared_filename(raw_name, allow_path_basename=False)
                 if not safe_name:
                     self._send_json(400, {"ok": False, "error": "invalid filename"})
+                    return
+                raw_cand = state.shared_dir / safe_name
+                if raw_cand.is_symlink():
+                    self._send_json(400, {"ok": False, "error": "refusing symlink"})
                     return
                 target = resolve_inside(state.shared_dir, safe_name)
                 if target is None:
                     self._send_json(400, {"ok": False, "error": "invalid path"})
                     return
                 with state.lock:
-                    if target.is_file():
+                    if target.is_file() and not target.is_symlink():
                         target.unlink()
                     files = state.list_shared_files()
                 self._send_json(200, {"ok": True, "files": files})
@@ -2564,7 +6435,10 @@ Vierasosoite (QEMU NAT): <code>{html_mod.escape(urls["guest_url"])}</code></p>
                 except ValueError:
                     self._send_json(400, {"ok": False, "error": "invalid Content-Length"})
                     return
-                if content_length <= 0 or content_length > MAX_MEDIA_UPLOAD_BYTES:
+                if content_length <= 0:
+                    self._send_json(400, {"ok": False, "error": "empty media upload"})
+                    return
+                if content_length > MAX_MEDIA_UPLOAD_BYTES:
                     self._send_json(413, {"ok": False, "error": "invalid media size"})
                     return
 
@@ -2579,7 +6453,13 @@ Vierasosoite (QEMU NAT): <code>{html_mod.escape(urls["guest_url"])}</code></p>
                     return
 
                 if kind == "disk" and pid in state.profiles:
-                    target = Path(str(state.profiles[pid]["disk_path"])).expanduser()
+                    with state.lock:
+                        raw_disk = Path(str(state.profiles[pid]["disk_path"]))
+                    target_opt = resolve_path_inside_dir(state.data_dir, raw_disk)
+                    if target_opt is None:
+                        self._send_json(400, {"ok": False, "error": "disk_path outside data_dir"})
+                        return
+                    target = target_opt
                 else:
                     target_opt = resolve_inside(state.isos_dir, safe_name)
                     if target_opt is None:
@@ -2620,6 +6500,9 @@ Vierasosoite (QEMU NAT): <code>{html_mod.escape(urls["guest_url"])}</code></p>
                     body = self._read_json_body()
                     with state.lock:
                         prof = state.update_profile(pid, body)
+                except _HttpError as exc:
+                    self._send_json(exc.status, {"ok": False, "error": exc.message})
+                    return
                 except KeyError as exc:
                     self._send_json(404, {"ok": False, "error": str(exc)})
                     return
@@ -2632,6 +6515,13 @@ Vierasosoite (QEMU NAT): <code>{html_mod.escape(urls["guest_url"])}</code></p>
             if path == "/api/x86/start":
                 try:
                     body = self._read_json_body()
+                except _HttpError as exc:
+                    self._send_json(exc.status, {"ok": False, "error": exc.message})
+                    return
+                except Exception as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                try:
                     pid = str(body.get("profile") or "ubuntu").strip()
                     with state.lock:
                         if pid not in state.profiles:
@@ -2650,6 +6540,8 @@ Vierasosoite (QEMU NAT): <code>{html_mod.escape(urls["guest_url"])}</code></p>
                             state.update_profile(pid, {"ram_mb": st["ram_mb"]})
                         profiles = state.profiles_with_runtime()
                     self._send_json(200, {"ok": True, "active_x86": st, "profiles": profiles})
+                except (ValueError, FileNotFoundError) as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
                 except Exception as exc:
                     self._send_json(500, {"ok": False, "error": str(exc)})
                 return
@@ -2657,6 +6549,9 @@ Vierasosoite (QEMU NAT): <code>{html_mod.escape(urls["guest_url"])}</code></p>
             if path == "/api/x86/stop":
                 try:
                     body = self._read_json_body()
+                except _HttpError as exc:
+                    self._send_json(exc.status, {"ok": False, "error": exc.message})
+                    return
                 except Exception:
                     body = {}
                 if body.get("acpi"):
@@ -2676,6 +6571,9 @@ Vierasosoite (QEMU NAT): <code>{html_mod.escape(urls["guest_url"])}</code></p>
                 try:
                     body = self._read_json_body()
                     paused = bool(body.get("paused", True))
+                except _HttpError as exc:
+                    self._send_json(exc.status, {"ok": False, "error": exc.message})
+                    return
                 except Exception as exc:
                     self._send_json(400, {"ok": False, "error": str(exc)})
                     return
@@ -2688,6 +6586,9 @@ Vierasosoite (QEMU NAT): <code>{html_mod.escape(urls["guest_url"])}</code></p>
                     body = self._read_json_body()
                     enabled = bool(body.get("enabled", True))
                     pid = body.get("profile")
+                except _HttpError as exc:
+                    self._send_json(exc.status, {"ok": False, "error": exc.message})
+                    return
                 except Exception as exc:
                     self._send_json(400, {"ok": False, "error": str(exc)})
                     return
@@ -2702,6 +6603,9 @@ Vierasosoite (QEMU NAT): <code>{html_mod.escape(urls["guest_url"])}</code></p>
                 try:
                     body = self._read_json_body()
                     keys = str(body.get("keys") or "ctrl-alt-delete").strip().lower()
+                except _HttpError as exc:
+                    self._send_json(exc.status, {"ok": False, "error": exc.message})
+                    return
                 except Exception as exc:
                     self._send_json(400, {"ok": False, "error": str(exc)})
                     return
@@ -2731,19 +6635,29 @@ Vierasosoite (QEMU NAT): <code>{html_mod.escape(urls["guest_url"])}</code></p>
             if path == "/api/x86/disk/reset":
                 try:
                     body = self._read_json_body()
+                except _HttpError as exc:
+                    self._send_json(exc.status, {"ok": False, "error": exc.message})
+                    return
+                except Exception as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                try:
                     pid = str(body.get("profile") or "").strip()
                     with state.lock:
                         if pid not in state.profiles:
                             self._send_json(404, {"ok": False, "error": f"Unknown profile: {pid}"})
                             return
                         prof = dict(state.profiles[pid])
+                    dp = resolve_path_inside_dir(state.data_dir, Path(str(prof["disk_path"])))
+                    if dp is None:
+                        self._send_json(400, {"ok": False, "error": "disk_path outside data_dir"})
+                        return
                     if state.x86.active_profile_id == pid:
                         state.x86.stop()
-                    dp = Path(str(prof["disk_path"])).expanduser()
-                    if dp.is_file():
+                    if dp.is_file() and not dp.is_symlink():
                         dp.unlink()
                     # Also remove per-profile OVMF_VARS so UEFI NVRAM resets cleanly
-                    for vname in ("OVMF_VARS.fd", "OVMF_VARS.qcow2"):
+                    for vname in ("OVMF_VARS.fd", "OVMF_VARS.qcow2", "OVMF_VARS_SECBOOT.fd", "OVMF_VARS_SECBOOT.qcow2"):
                         vars_p = state.data_dir / "profiles" / pid / vname
                         if vars_p.is_file():
                             vars_p.unlink()
@@ -2754,15 +6668,299 @@ Vierasosoite (QEMU NAT): <code>{html_mod.escape(urls["guest_url"])}</code></p>
                     self._send_json(500, {"ok": False, "error": str(exc)})
                 return
 
+            if path == "/api/disk/reset":
+                try:
+                    self._read_json_body()
+                except _HttpError as exc:
+                    self._send_json(exc.status, {"ok": False, "error": exc.message})
+                    return
+                except Exception as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                try:
+                    with state.lock:
+                        dp = state.disk_path
+                        if dp.is_file() and not dp.is_symlink():
+                            dp.unlink()
+                        profiles = state.profiles_with_runtime()
+                    self._send_json(200, {"ok": True, "disk_exists": False, "profiles": profiles})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                return
+
             if path == "/api/x86/console":
                 try:
                     body = self._read_json_body()
                     txt = str(body.get("text") or "")
+                except _HttpError as exc:
+                    self._send_json(exc.status, {"ok": False, "error": exc.message})
+                    return
                 except Exception as exc:
                     self._send_json(400, {"ok": False, "error": str(exc)})
                     return
                 ok = state.x86.write_console(txt.encode("utf-8"))
                 self._send_json(200, {"ok": ok})
+                return
+
+            # Emulator HTTP API endpoints
+            if path == "/api/emu/install":
+                try:
+                    body = self._read_json_body()
+                except _HttpError as exc:
+                    self._send_json(exc.status, {"ok": False, "error": exc.message})
+                    return
+                except Exception as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                raw_targets = body.get("targets")
+                if raw_targets is None and body.get("target"):
+                    raw_targets = [str(body.get("target"))]
+                if not isinstance(raw_targets, list):
+                    raw_targets = ["all"]
+                ok, msg = state.emu.start_install([str(t) for t in raw_targets])
+                status_code = 200 if ok else 409
+                self._send_json(
+                    status_code,
+                    {"ok": ok, "message": msg, "install": state.emu.install_status_dict()},
+                )
+                return
+
+            if path == "/api/emu/upload-rom":
+                cid = (qs.get("console", [""])[0] or "").strip().lower()
+                if cid not in EMULATOR_CONSOLES:
+                    self._send_json(400, {"ok": False, "error": f"invalid console: {cid}"})
+                    return
+                raw_len = self.headers.get("Content-Length")
+                if raw_len is None:
+                    self._send_json(411, {"ok": False, "error": "Content-Length required"})
+                    return
+                try:
+                    content_length = int(raw_len)
+                except ValueError:
+                    self._send_json(400, {"ok": False, "error": "invalid Content-Length"})
+                    return
+                if content_length <= 0:
+                    self._send_json(400, {"ok": False, "error": "empty ROM upload"})
+                    return
+                if content_length > MAX_MEDIA_UPLOAD_BYTES:
+                    self._send_json(413, {"ok": False, "error": "invalid ROM size"})
+                    return
+                safe_name = sanitize_shared_filename(qs.get("name", ["game.rom"])[0])
+                if not safe_name:
+                    self._send_json(400, {"ok": False, "error": "invalid ROM filename"})
+                    return
+                allowed_exts = {str(e).lower() for e in EMULATOR_CONSOLES[cid]["exts"]}  # type: ignore[arg-type]
+                if Path(safe_name).suffix.lower() not in allowed_exts:
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": f"unsupported ROM extension for {cid}: {Path(safe_name).suffix}"},
+                    )
+                    return
+                rom_dir = state.emu.emulators_dir / "roms" / cid
+                rom_dir.mkdir(parents=True, exist_ok=True)
+                target = resolve_inside(rom_dir, safe_name)
+                if target is None:
+                    self._send_json(400, {"ok": False, "error": "invalid ROM path"})
+                    return
+                try:
+                    written = atomic_write_stream(target, self.rfile, content_length)
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                    return
+                print(f"[IsoVM Emu] Uploaded ROM ({cid}) -> {target} ({format_bytes(written)})", flush=True)
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "console": cid,
+                        "name": safe_name,
+                        "path": str(target),
+                        "bytes": written,
+                        "roms": state.emu.scan_roms(cid),
+                    },
+                )
+                return
+
+            if path == "/api/emu/upload-bios":
+                cid = (qs.get("console", [""])[0] or "").strip().lower()
+                if cid not in EMULATOR_CONSOLES:
+                    self._send_json(400, {"ok": False, "error": f"invalid console: {cid}"})
+                    return
+                raw_len = self.headers.get("Content-Length")
+                if raw_len is None:
+                    self._send_json(411, {"ok": False, "error": "Content-Length required"})
+                    return
+                try:
+                    content_length = int(raw_len)
+                except ValueError:
+                    self._send_json(400, {"ok": False, "error": "invalid Content-Length"})
+                    return
+                if content_length <= 0:
+                    self._send_json(400, {"ok": False, "error": "empty BIOS upload"})
+                    return
+                if content_length > MAX_UPLOAD_BYTES:
+                    self._send_json(413, {"ok": False, "error": "invalid BIOS size"})
+                    return
+                safe_name = sanitize_shared_filename(qs.get("name", ["bios.bin"])[0])
+                if not safe_name:
+                    self._send_json(400, {"ok": False, "error": "invalid BIOS filename"})
+                    return
+                bios_dir = state.emu.emulators_dir / "bios" / cid
+                bios_dir.mkdir(parents=True, exist_ok=True)
+                target = resolve_inside(bios_dir, safe_name)
+                if target is None:
+                    self._send_json(400, {"ok": False, "error": "invalid BIOS path"})
+                    return
+                try:
+                    written = atomic_write_stream(target, self.rfile, content_length)
+                    if cid == "ps2":
+                        state.emu.mirror_ps2_bios(target, safe_name)
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                    return
+                print(f"[IsoVM Emu] Uploaded BIOS ({cid}) -> {target} ({format_bytes(written)})", flush=True)
+                bios_list = state.emu.list_bios(cid)
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "console": cid,
+                        "name": safe_name,
+                        "path": str(target),
+                        "bytes": written,
+                        "bios": bios_list,
+                        "bios_files": bios_list,
+                    },
+                )
+                return
+
+            if path == "/api/emu/save-state":
+                cid = (qs.get("console", [""])[0] or "").strip().lower()
+                rom_stem = qs.get("rom", [""])[0]
+                try:
+                    slot = int(qs.get("slot", ["0"])[0])
+                except ValueError:
+                    self._send_json(400, {"ok": False, "error": "invalid slot"})
+                    return
+                target = state.emu.save_state_path(cid, rom_stem, slot)
+                if target is None:
+                    self._send_json(400, {"ok": False, "error": "invalid save-state parameters"})
+                    return
+                raw_len = self.headers.get("Content-Length")
+                if raw_len is None:
+                    self._send_json(411, {"ok": False, "error": "Content-Length required"})
+                    return
+                try:
+                    content_length = int(raw_len)
+                except ValueError:
+                    self._send_json(400, {"ok": False, "error": "invalid Content-Length"})
+                    return
+                if content_length < 0:
+                    self._send_json(400, {"ok": False, "error": "invalid Content-Length"})
+                    return
+                if content_length > 256 * 1024 * 1024:
+                    self._send_json(413, {"ok": False, "error": "save state too large"})
+                    return
+                try:
+                    written = atomic_write_stream(target, self.rfile, content_length)
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                    return
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "console": cid,
+                        "rom": rom_stem,
+                        "slot": slot,
+                        "bytes": written,
+                        "path": str(target),
+                    },
+                )
+                return
+
+            if path == "/api/emu/start":
+                try:
+                    body = self._read_json_body()
+                except _HttpError as exc:
+                    self._send_json(exc.status, {"ok": False, "error": exc.message})
+                    return
+                except Exception as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                cid = str(body.get("console") or "").strip().lower()
+                if cid not in EMULATOR_CONSOLES:
+                    self._send_json(400, {"ok": False, "error": f"invalid console: {cid}"})
+                    return
+                rom_path_raw = str(body.get("rom_path") or body.get("path") or "").strip()
+                rom_name_raw = str(body.get("name") or body.get("rom") or "").strip()
+                resolved_rom = state.emu.resolve_rom_file(
+                    cid,
+                    name=rom_name_raw if (rom_name_raw and not rom_path_raw) else None,
+                    path=rom_path_raw if rom_path_raw else None,
+                )
+                if resolved_rom is None:
+                    self._send_json(400, {"ok": False, "error": "ROM file not found or outside allowed ROM roots"})
+                    return
+                raw_w = body.get("width", 960)
+                raw_h = body.get("height", 540)
+                if isinstance(raw_w, bool) or isinstance(raw_h, bool):
+                    self._send_json(400, {"ok": False, "error": "invalid width/height"})
+                    return
+                try:
+                    width = int(raw_w if raw_w is not None else 960)
+                    height = int(raw_h if raw_h is not None else 540)
+                except (TypeError, ValueError):
+                    self._send_json(400, {"ok": False, "error": "invalid width/height"})
+                    return
+                if width <= 0 or height <= 0:
+                    self._send_json(400, {"ok": False, "error": "width and height must be positive"})
+                    return
+                try:
+                    session = state.emu.start_native(cid, resolved_rom, width=width, height=height)
+                except (ValueError, FileNotFoundError) as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                    return
+                self._send_json(200, {"ok": True, "active_session": session})
+                return
+
+            if path == "/api/emu/stop":
+                try:
+                    self._read_json_body()
+                except _HttpError as exc:
+                    self._send_json(exc.status, {"ok": False, "error": exc.message})
+                    return
+                except Exception:
+                    pass
+                state.emu.stop()
+                self._send_json(200, {"ok": True, "active_session": state.emu.active_session_dict()})
+                return
+
+            if path == "/api/emu/action":
+                try:
+                    body = self._read_json_body()
+                    action = str(body.get("action") or "").strip()
+                except _HttpError as exc:
+                    self._send_json(exc.status, {"ok": False, "error": exc.message})
+                    return
+                except Exception as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                if not action:
+                    self._send_json(400, {"ok": False, "error": "missing action"})
+                    return
+                try:
+                    res = state.emu.handle_action(action, body)
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                    return
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                    return
+                self._send_json(200 if res.get("ok") else 400, res)
                 return
 
             # Legacy binary endpoints (/api/disk and /api/snapshots/*)
@@ -2775,24 +6973,37 @@ Vierasosoite (QEMU NAT): <code>{html_mod.escape(urls["guest_url"])}</code></p>
             except ValueError:
                 self._send_json(400, {"ok": False, "error": "invalid Content-Length"})
                 return
-            if content_length < 0 or content_length > MAX_UPLOAD_BYTES:
+            if content_length < 0:
+                self._send_json(400, {"ok": False, "error": "invalid Content-Length"})
+                return
+            if content_length > MAX_UPLOAD_BYTES:
                 self._send_json(413, {"ok": False, "error": "payload too large"})
                 return
 
             if path == "/api/disk":
                 try:
                     with state.lock:
-                        written = atomic_write_stream(state.disk_path, self.rfile, content_length)
+                        disk_target = state.disk_path
+                    tmp_name, written = _stream_to_temp_file(disk_target.parent, self.rfile, content_length)
+                    try:
+                        with state.lock:
+                            os.replace(tmp_name, str(disk_target))
+                    except Exception:
+                        try:
+                            os.unlink(tmp_name)
+                        except OSError:
+                            pass
+                        raise
                 except Exception as exc:
                     self._send_json(500, {"ok": False, "error": str(exc)})
                     return
                 print(
-                    f"[IsoVM] Saved disk -> {state.disk_path} ({format_bytes(written)})",
+                    f"[IsoVM] Saved disk -> {disk_target} ({format_bytes(written)})",
                     flush=True,
                 )
                 self._send_json(
                     200,
-                    {"ok": True, "bytes": written, "disk_path": str(state.disk_path)},
+                    {"ok": True, "bytes": written, "disk_path": str(disk_target)},
                 )
                 return
 
@@ -2807,8 +7018,16 @@ Vierasosoite (QEMU NAT): <code>{html_mod.escape(urls["guest_url"])}</code></p>
                     self._send_json(400, {"ok": False, "error": "invalid snapshot path"})
                     return
                 try:
-                    with state.lock:
-                        written = atomic_write_stream(target, self.rfile, content_length)
+                    tmp_name, written = _stream_to_temp_file(state.snapshots_dir, self.rfile, content_length)
+                    try:
+                        with state.lock:
+                            os.replace(tmp_name, str(target))
+                    except Exception:
+                        try:
+                            os.unlink(tmp_name)
+                        except OSError:
+                            pass
+                        raise
                 except Exception as exc:
                     self._send_json(500, {"ok": False, "error": str(exc)})
                     return
@@ -2847,12 +7066,23 @@ def run_web_mode(args: argparse.Namespace, bundle: PayloadBundle) -> int:
             "height": args.height,
             "fullscreen": bool(getattr(args, "fullscreen", False)),
         },
+        explicit_disk=bool(args.disk),
     )
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", args.port), make_web_handler(state))
     actual_port = server.server_address[1]
     state.server_port = actual_port
     url = f"http://127.0.0.1:{actual_port}/"
+
+    # Register SIGTERM handler so systemd/kill/container stop shuts down cleanly and reaps QEMU/emulators
+    prev_sigterm = None
+    if hasattr(signal, "SIGTERM"):
+        def _handle_sigterm(_signum, _frame) -> None:
+            threading.Thread(target=server.shutdown, daemon=True).start()
+        try:
+            prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+        except Exception:
+            prev_sigterm = None
 
     x86_caps = probe_x86_capabilities(data_dir)
     print("============================================================")
@@ -2872,6 +7102,11 @@ def run_web_mode(args: argparse.Namespace, bundle: PayloadBundle) -> int:
     print(f"  Data dir / Tallennus   : {data_dir}")
     print(f"  Virtual disk (.isodisk): {disk_path}")
     print(f"  Snapshots (.isosnap)   : {state.snapshots_dir}")
+    emu_sum = state.emu.summary_dict()
+    print(
+        f"  Emulators (9 consoles) : {emu_sum['installed_count']}/{emu_sum['total_consoles']} ready "
+        f"({state.emu.emulators_dir})"
+    )
     print("  Lopeta / Quit          : Ctrl+C")
     print("============================================================", flush=True)
 
@@ -2890,6 +7125,12 @@ def run_web_mode(args: argparse.Namespace, bundle: PayloadBundle) -> int:
     except KeyboardInterrupt:
         print("\n[IsoVM] Suljetaan paikallinen palvelin ja käynnissä olevat VM:t...")
     finally:
+        if prev_sigterm is not None and hasattr(signal, "SIGTERM"):
+            try:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            except Exception:
+                pass
+        state.emu.stop()
         state.x86.stop()
         server.server_close()
     return 0
@@ -3959,6 +8200,32 @@ def cmd_init_disk(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_disk_info(args: argparse.Namespace) -> int:
+    disk_path = Path(args.path).expanduser()
+    try:
+        info = inspect_isodisk(disk_path)
+    except (FileNotFoundError, ValueError, OSError) as exc:
+        sys.stderr.write(f"Error inspecting disk {disk_path}: {exc}\n")
+        return 1
+
+    print(f"Disk Image:       {info['path']}")
+    if info["format"] == "isodisk":
+        vsize = int(info["virtual_size"])
+        psize = int(info["physical_size"])
+        alloc = int(info["allocated_blocks"])
+        bsize = int(info.get("block_size") or ISODISK_BLOCK_SIZE)
+        print("  Format:         isodisk (sparse CoW)")
+        print(f"  Virtual Size:   {vsize // (1024 * 1024)} MiB ({vsize} bytes)")
+        print(f"  Physical Size:  {psize} bytes")
+        print(f"  Allocated:      {alloc} blocks ({(alloc * bsize) // 1024} KiB)")
+        print(f"  Backing Image:  {info['backing_path'] or '(none)'}")
+    else:
+        psize = int(info["physical_size"])
+        print("  Format:         raw")
+        print(f"  Size:           {psize // (1024 * 1024)} MiB ({psize} bytes)")
+    return 0
+
+
 def cmd_init(args: argparse.Namespace) -> int:
     ram_raw = str(args.ram).strip()
     is_auto_ram = ram_raw.upper() in ("AUTO", "")
@@ -4176,6 +8443,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Overwrite existing file if it already exists",
     )
     p_disk_create.set_defaults(func=cmd_init_disk)
+    p_disk_info = disk_sub.add_parser("info", help="Inspect an .isodisk or raw disk image")
+    p_disk_info.add_argument("path", help="Disk image path")
+    p_disk_info.set_defaults(func=cmd_disk_info)
     p_disk.set_defaults(func=lambda _args, _p=p_disk: (_p.print_help() or 0))
 
     return parser

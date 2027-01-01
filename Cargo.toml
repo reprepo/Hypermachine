@@ -7,6 +7,7 @@ members = [
     "crates/vm-devices",
     "crates/vm-sandbox",
     "crates/vm-ui",
+    "crates/vm-emulator",
     "crates/vm-backend",
     "crates/isovm-cli",
     "crates/isovm-wasm",

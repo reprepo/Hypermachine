@@ -43,7 +43,7 @@ ORG_NAME="${ORG_NAME:-IsoVM Project}"
 ROOT_CN="${ROOT_CN:-IsoVM Internal Root CA}"
 SIGNER_CN="${SIGNER_CN:-IsoVM Code Signing}"
 APP_DESC="${APP_DESC:-IsoVM Portable Virtual Machine}"
-APP_URL="${APP_URL:-https://github.com/isovm}"
+APP_URL="${APP_URL:-https://github.com/reprepo/Hypermachine}"
 
 ROOT_KEY="${CERT_DIR}/isovm-root-ca.key"
 ROOT_CRT="${CERT_DIR}/isovm-root-ca.crt"

@@ -197,6 +197,15 @@ pub struct DescriptorChain {
     pub writable: Vec<(u64, u32)>,
 }
 
+/// Error returned by [`DescriptorChain::read_all_capped`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadCappedError {
+    /// Total readable descriptor length exceeded `max_len` (or overflowed `usize`).
+    TooLarge,
+    /// Guest physical memory read failed (out-of-bounds GPA or address overflow).
+    MemoryFault,
+}
+
 impl DescriptorChain {
     /// Total readable byte length across all device-readable descriptors.
     pub fn total_readable_len(&self) -> usize {
@@ -210,6 +219,44 @@ impl DescriptorChain {
         self.writable
             .iter()
             .fold(0usize, |acc, &(_, l)| acc.saturating_add(l as usize))
+    }
+
+    /// Checked total readable byte length across all device-readable descriptors.
+    pub fn checked_readable_len(&self) -> Option<usize> {
+        self.readable
+            .iter()
+            .try_fold(0usize, |acc, &(_, l)| acc.checked_add(l as usize))
+    }
+
+    /// Checked total writable byte length across all device-writable descriptors.
+    pub fn checked_writable_len(&self) -> Option<usize> {
+        self.writable
+            .iter()
+            .try_fold(0usize, |acc, &(_, l)| acc.checked_add(l as usize))
+    }
+
+    /// Concatenates and reads all device-readable descriptors into a newly allocated buffer,
+    /// checking that the total length does not overflow or exceed `max_len` BEFORE allocating.
+    pub fn read_all_capped(
+        &self,
+        mem: &GuestMemory<'_>,
+        max_len: usize,
+    ) -> Result<Vec<u8>, ReadCappedError> {
+        let mut total = 0usize;
+        for &(_, len) in &self.readable {
+            total = total
+                .checked_add(len as usize)
+                .ok_or(ReadCappedError::TooLarge)?;
+            if total > max_len {
+                return Err(ReadCappedError::TooLarge);
+            }
+        }
+        let mut out = vec![0u8; total];
+        let n = self
+            .read_range(mem, 0, &mut out)
+            .ok_or(ReadCappedError::MemoryFault)?;
+        out.truncate(n);
+        Ok(out)
     }
 
     /// Concatenates and reads all device-readable descriptors into a newly allocated buffer.
@@ -922,5 +969,37 @@ mod tests {
         let mut mmio2 = VirtioMmio::new(VirtioRng::new());
         mmio2.restore_state(&snap);
         assert_eq!(mmio2.snapshot_state(), snap);
+    }
+
+    #[test]
+    fn read_all_capped_rejects_oversized_and_overflowing_chains() {
+        let mut dram = vec![0u8; 4096];
+        dram[0..8].copy_from_slice(b"12345678");
+        let mem = GuestMemory::new(&mut dram, TEST_DRAM_BASE);
+
+        let chain_ok = DescriptorChain {
+            head_index: 0,
+            readable: vec![(TEST_DRAM_BASE, 4), (TEST_DRAM_BASE + 4, 4)],
+            writable: Vec::new(),
+        };
+        assert_eq!(
+            chain_ok.read_all_capped(&mem, 8).unwrap(),
+            b"12345678"
+        );
+        assert_eq!(
+            chain_ok.read_all_capped(&mem, 7),
+            Err(ReadCappedError::TooLarge)
+        );
+
+        // Adversarial huge descriptors must be rejected BEFORE any allocation.
+        let chain_huge = DescriptorChain {
+            head_index: 0,
+            readable: vec![(TEST_DRAM_BASE, u32::MAX), (TEST_DRAM_BASE, u32::MAX)],
+            writable: Vec::new(),
+        };
+        assert_eq!(
+            chain_huge.read_all_capped(&mem, 65536),
+            Err(ReadCappedError::TooLarge)
+        );
     }
 }

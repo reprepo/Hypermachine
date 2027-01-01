@@ -10,13 +10,17 @@ use std::process::Child;
 use std::sync::Mutex;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, FALSE, HANDLE, HLOCAL, WAIT_OBJECT_0,
+    CloseHandle, GetHandleInformation, GetLastError, LocalFree, SetHandleInformation, FALSE,
+    HANDLE, HANDLE_FLAG_INHERIT, HLOCAL, INVALID_HANDLE_VALUE, TRUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
 use windows_sys::Win32::Security::{
     CreateRestrictedToken, GetLengthSid, SetTokenInformation, TokenIntegrityLevel,
     DISABLE_MAX_PRIVILEGE, PSID, SID_AND_ATTRIBUTES, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY,
     TOKEN_DUPLICATE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+};
+use windows_sys::Win32::System::Console::{
+    GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicUIRestrictions,
@@ -33,10 +37,13 @@ use windows_sys::Win32::System::SystemServices::{
     PROCESS_MITIGATION_DEP_POLICY, PROCESS_MITIGATION_DYNAMIC_CODE_POLICY, SE_GROUP_INTEGRITY,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateProcessAsUserW, CreateProcessW, GetCurrentProcess, GetExitCodeProcess, OpenProcessToken,
-    ProcessASLRPolicy, ProcessChildProcessPolicy, ProcessDEPPolicy, ProcessDynamicCodePolicy,
-    ResumeThread, SetProcessMitigationPolicy, TerminateProcess, WaitForSingleObject,
-    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, INFINITE, PROCESS_INFORMATION, STARTUPINFOW,
+    CreateProcessAsUserW, CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess,
+    GetExitCodeProcess, InitializeProcThreadAttributeList, OpenProcessToken, ProcessASLRPolicy,
+    ProcessChildProcessPolicy, ProcessDEPPolicy, ProcessDynamicCodePolicy, ResumeThread,
+    SetProcessMitigationPolicy, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, INFINITE,
+    LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
 };
 
 use crate::{
@@ -182,31 +189,33 @@ fn create_sandbox_job(config: &SandboxConfig) -> Result<HANDLE, SandboxError> {
         return Err(err);
     }
 
-    let ui_restrictions = JOBOBJECT_BASIC_UI_RESTRICTIONS {
-        UIRestrictionsClass: JOB_OBJECT_UILIMIT_READCLIPBOARD
-            | JOB_OBJECT_UILIMIT_WRITECLIPBOARD
-            | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
-            | JOB_OBJECT_UILIMIT_EXITWINDOWS
-            | JOB_OBJECT_UILIMIT_GLOBALATOMS
-            | JOB_OBJECT_UILIMIT_DESKTOP
-            | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
-            | JOB_OBJECT_UILIMIT_HANDLES,
-    };
+    if config.restrict_ui {
+        let ui_restrictions = JOBOBJECT_BASIC_UI_RESTRICTIONS {
+            UIRestrictionsClass: JOB_OBJECT_UILIMIT_READCLIPBOARD
+                | JOB_OBJECT_UILIMIT_WRITECLIPBOARD
+                | JOB_OBJECT_UILIMIT_SYSTEMPARAMETERS
+                | JOB_OBJECT_UILIMIT_EXITWINDOWS
+                | JOB_OBJECT_UILIMIT_GLOBALATOMS
+                | JOB_OBJECT_UILIMIT_DESKTOP
+                | JOB_OBJECT_UILIMIT_DISPLAYSETTINGS
+                | JOB_OBJECT_UILIMIT_HANDLES,
+        };
 
-    let ok_ui = unsafe {
-        SetInformationJobObject(
-            job,
-            JobObjectBasicUIRestrictions,
-            &ui_restrictions as *const _ as *const c_void,
-            std::mem::size_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>() as u32,
-        )
-    };
-    if ok_ui == FALSE {
-        let err = last_error("SetInformationJobObject(BasicUIRestrictions)");
-        unsafe {
-            CloseHandle(job);
+        let ok_ui = unsafe {
+            SetInformationJobObject(
+                job,
+                JobObjectBasicUIRestrictions,
+                &ui_restrictions as *const _ as *const c_void,
+                std::mem::size_of::<JOBOBJECT_BASIC_UI_RESTRICTIONS>() as u32,
+            )
+        };
+        if ok_ui == FALSE {
+            let err = last_error("SetInformationJobObject(BasicUIRestrictions)");
+            unsafe {
+                CloseHandle(job);
+            }
+            return Err(err);
         }
-        return Err(err);
     }
 
     Ok(job)
@@ -260,8 +269,13 @@ pub(crate) fn attach_child_to_sandbox_job(
     Ok(WindowsJobGuard { job_handle: job })
 }
 
-/// Create a restricted primary token with `DISABLE_MAX_PRIVILEGE` and Low Integrity Level (`S-1-16-4096`).
-fn create_low_integrity_restricted_token() -> Result<HANDLE, SandboxError> {
+/// Create a restricted primary token with `DISABLE_MAX_PRIVILEGE`, optionally dropping its
+/// mandatory integrity level to Low IL (`S-1-16-4096`) when `low_integrity` is `true`.
+///
+/// Leaving `low_integrity = false` preserves Medium IL so the worker can open user-writable
+/// `.isodisk` / `.isosnap` files while still stripping privileges and enforcing Job Object
+/// and Process Mitigation Policy boundaries.
+fn create_restricted_token(low_integrity: bool) -> Result<HANDLE, SandboxError> {
     let mut current_token: HANDLE = std::ptr::null_mut();
     let desired_access =
         TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT;
@@ -290,6 +304,10 @@ fn create_low_integrity_restricted_token() -> Result<HANDLE, SandboxError> {
     }
     if ok_restrict == FALSE {
         return Err(last_error("CreateRestrictedToken"));
+    }
+
+    if !low_integrity {
+        return Ok(restricted);
     }
 
     // Apply Low Integrity Level SID ("S-1-16-4096") using a single contiguous, properly aligned
@@ -483,8 +501,11 @@ pub(crate) fn apply_self_sandbox(
     let (mitigations_applied, dynamic_code_prohibited) =
         apply_process_mitigations(config, &mut notes);
 
+    if !config.restrict_ui {
+        notes.push("Job Object UI restrictions disabled (restrict_ui=false)".to_string());
+    }
     notes.push(
-        "Restricted Token + Low Integrity Level is applied when launching worker via spawn_sandboxed_worker"
+        "Restricted Token (with optional Low Integrity Level) is applied when launching worker via spawn_sandboxed_worker"
             .to_string(),
     );
 
@@ -497,6 +518,131 @@ pub(crate) fn apply_self_sandbox(
         dynamic_code_prohibited,
         notes,
     })
+}
+
+/// RAII guard that temporarily enables `HANDLE_FLAG_INHERIT` on valid std handles and
+/// cleans up an optional `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` attribute list on drop.
+struct StdHandleInheritance {
+    stdin: HANDLE,
+    stdout: HANDLE,
+    stderr: HANDLE,
+    inherit_handles: Vec<HANDLE>,
+    saved_flags: Vec<(HANDLE, u32)>,
+    attr_buf: Vec<usize>,
+    attr_list: LPPROC_THREAD_ATTRIBUTE_LIST,
+}
+
+impl StdHandleInheritance {
+    fn prepare() -> Self {
+        let stdin = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+        let stdout = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+        let stderr = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+
+        let mut inherit_handles = Vec::with_capacity(3);
+        let mut saved_flags = Vec::with_capacity(3);
+
+        for h in [stdin, stdout, stderr] {
+            if h.is_null() || h == INVALID_HANDLE_VALUE || inherit_handles.contains(&h) {
+                continue;
+            }
+            let mut orig_flags: u32 = 0;
+            let got = unsafe { GetHandleInformation(h, &mut orig_flags) };
+            if got != FALSE {
+                if (orig_flags & HANDLE_FLAG_INHERIT) == 0 {
+                    let ok = unsafe {
+                        SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)
+                    };
+                    if ok == FALSE {
+                        continue;
+                    }
+                    saved_flags.push((h, orig_flags));
+                }
+                inherit_handles.push(h);
+            }
+        }
+
+        let mut state = Self {
+            stdin,
+            stdout,
+            stderr,
+            inherit_handles,
+            saved_flags,
+            attr_buf: Vec::new(),
+            attr_list: std::ptr::null_mut(),
+        };
+
+        // Prefer `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` so ONLY the explicit std handles are
+        // inherited by the child process (no stray inheritable parent handles leak).
+        if !state.inherit_handles.is_empty() {
+            let mut bytes_needed: usize = 0;
+            unsafe {
+                let _ = InitializeProcThreadAttributeList(
+                    std::ptr::null_mut(),
+                    1,
+                    0,
+                    &mut bytes_needed,
+                );
+            }
+            if bytes_needed > 0 {
+                let words = bytes_needed.div_ceil(std::mem::size_of::<usize>());
+                state.attr_buf = vec![0usize; words];
+                let list_ptr = state.attr_buf.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
+                let init_ok = unsafe {
+                    InitializeProcThreadAttributeList(list_ptr, 1, 0, &mut bytes_needed)
+                };
+                if init_ok != FALSE {
+                    let update_ok = unsafe {
+                        UpdateProcThreadAttribute(
+                            list_ptr,
+                            0,
+                            PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                            state.inherit_handles.as_ptr() as *const c_void,
+                            state.inherit_handles.len() * std::mem::size_of::<HANDLE>(),
+                            std::ptr::null_mut(),
+                            std::ptr::null(),
+                        )
+                    };
+                    if update_ok != FALSE {
+                        state.attr_list = list_ptr;
+                    } else {
+                        unsafe {
+                            DeleteProcThreadAttributeList(list_ptr);
+                        }
+                    }
+                }
+            }
+        }
+
+        state
+    }
+
+    fn has_inheritable_stdio(&self) -> bool {
+        !self.inherit_handles.is_empty()
+    }
+
+    fn has_attr_list(&self) -> bool {
+        !self.attr_list.is_null()
+    }
+}
+
+impl Drop for StdHandleInheritance {
+    fn drop(&mut self) {
+        if !self.attr_list.is_null() {
+            unsafe {
+                DeleteProcThreadAttributeList(self.attr_list);
+            }
+            self.attr_list = std::ptr::null_mut();
+        }
+        for &(h, orig_flags) in &self.saved_flags {
+            unsafe {
+                let _ = SetHandleInformation(
+                    h,
+                    HANDLE_FLAG_INHERIT,
+                    orig_flags & HANDLE_FLAG_INHERIT,
+                );
+            }
+        }
+    }
 }
 
 pub(crate) fn spawn_sandboxed_worker(
@@ -512,16 +658,36 @@ pub(crate) fn spawn_sandboxed_worker(
     let mut cmdline_wide = to_wide_null(&cmdline_str);
     let env_vars = sanitized_env_allowlist(false, &[]);
     let env_block = build_windows_env_block(&env_vars);
-    let creation_flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT;
 
-    let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
-    si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    let stdio = StdHandleInheritance::prepare();
+    let mut creation_flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT;
+    let b_inherit_handles = if stdio.has_inheritable_stdio() {
+        TRUE
+    } else {
+        FALSE
+    };
+
+    let mut si_ex: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+    if stdio.has_inheritable_stdio() {
+        si_ex.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
+        si_ex.StartupInfo.hStdInput = stdio.stdin;
+        si_ex.StartupInfo.hStdOutput = stdio.stdout;
+        si_ex.StartupInfo.hStdError = stdio.stderr;
+    }
+    if stdio.has_attr_list() {
+        si_ex.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+        si_ex.lpAttributeList = stdio.attr_list;
+        creation_flags |= EXTENDED_STARTUPINFO_PRESENT;
+    } else {
+        si_ex.StartupInfo.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+    }
+    let si_ptr: *const STARTUPINFOW = &si_ex.StartupInfo;
     let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
 
-    // Launch suspended with Restricted Token + Low Integrity Level and sanitized Unicode environment.
+    // Launch suspended with Restricted Token (optionally Low IL) and sanitized Unicode environment.
     let mut spawned = false;
     let mut restricted_err: Option<SandboxError> = None;
-    match create_low_integrity_restricted_token() {
+    match create_restricted_token(config.low_integrity) {
         Ok(token) => {
             let ok = unsafe {
                 CreateProcessAsUserW(
@@ -530,11 +696,11 @@ pub(crate) fn spawn_sandboxed_worker(
                     cmdline_wide.as_mut_ptr(),
                     std::ptr::null(),
                     std::ptr::null(),
-                    FALSE,
+                    b_inherit_handles,
                     creation_flags,
                     env_block.as_ptr() as *const c_void,
                     std::ptr::null(),
-                    &si,
+                    si_ptr,
                     &mut pi,
                 )
             };
@@ -577,11 +743,11 @@ pub(crate) fn spawn_sandboxed_worker(
                 fallback_cmdline.as_mut_ptr(),
                 std::ptr::null(),
                 std::ptr::null(),
-                FALSE,
+                b_inherit_handles,
                 creation_flags,
                 env_block.as_ptr() as *const c_void,
                 std::ptr::null(),
-                &si,
+                si_ptr,
                 &mut pi,
             )
         };

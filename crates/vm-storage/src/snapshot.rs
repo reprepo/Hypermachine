@@ -14,7 +14,7 @@
 //!     All-zero 4 KiB pages are omitted during save and zero-filled during load.
 
 use std::fs::File;
-use std::io::{Cursor, Read, Write};
+use std::io::{BufReader, BufWriter, Cursor, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -29,8 +29,14 @@ pub const ISOSNAP_MAGIC: [u8; 8] = *b"ISOSNAP\0";
 pub const ISOSNAP_VERSION: u32 = 1;
 /// Guest RAM page granularity for zero-page skipping (4 KiB).
 pub const PAGE_SIZE: usize = 4096;
+/// Maximum allowed guest RAM size in a snapshot header (32 GiB).
+pub const MAX_SNAPSHOT_RAM_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+/// Maximum allowed serialized machine state size in a snapshot header (64 MiB).
+pub const MAX_SNAPSHOT_STATE_BYTES: u64 = 64 * 1024 * 1024;
 
 const MAX_HEADER_BYTES: usize = 1024 * 1024; // 1 MiB safety cap
+const PREAMBLE_BYTES: usize = 20;
+const STREAM_BUF_BYTES: usize = 64 * 1024;
 
 /// Metadata header stored at the start of an `.isosnap` file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,63 +79,250 @@ pub struct SnapshotStats {
     pub total_pages: u64,
 }
 
-/// Save a live VM snapshot into an in-memory `.isosnap` byte vector (portable across native & Wasm).
-pub fn save_snapshot_to_vec(
-    data: &SnapshotData,
-    timestamp_unix: u64,
-) -> Result<(Vec<u8>, SnapshotStats), StorageError> {
-    if data.ram.len() as u64 != data.ram_bytes {
+fn current_unix_timestamp() -> u64 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        0u64
+    }
+}
+
+fn validate_save_sizes(ram_len: usize, state_len: usize) -> Result<u64, StorageError> {
+    let ram_bytes = ram_len as u64;
+    if ram_bytes > MAX_SNAPSHOT_RAM_BYTES {
         return Err(StorageError::InvalidSize(format!(
-            "ram buffer length ({}) does not match ram_bytes ({})",
-            data.ram.len(),
-            data.ram_bytes
+            "RAM size ({ram_bytes} bytes) exceeds maximum ({MAX_SNAPSHOT_RAM_BYTES})"
         )));
     }
-
-    let total_pages = data.ram_bytes.div_ceil(PAGE_SIZE as u64);
+    if ram_bytes % (PAGE_SIZE as u64) != 0 {
+        return Err(StorageError::InvalidSize(format!(
+            "RAM size ({ram_bytes} bytes) must be a multiple of page size ({PAGE_SIZE})"
+        )));
+    }
+    let state_bytes = state_len as u64;
+    if state_bytes > MAX_SNAPSHOT_STATE_BYTES {
+        return Err(StorageError::InvalidSize(format!(
+            "machine state size ({state_bytes} bytes) exceeds maximum ({MAX_SNAPSHOT_STATE_BYTES})"
+        )));
+    }
+    let total_pages = ram_bytes / (PAGE_SIZE as u64);
     if total_pages > u32::MAX as u64 {
         return Err(StorageError::InvalidSize(format!(
             "RAM page count {total_pages} exceeds u32 index limit"
         )));
     }
+    Ok(total_pages)
+}
 
-    let mut raw_payload = Vec::with_capacity(data.machine_state.len() + PAGE_SIZE);
-    raw_payload.extend_from_slice(&data.machine_state);
+fn validate_header_bounds(header: &SnapshotHeader) -> Result<(usize, usize, usize), StorageError> {
+    if header.ram_bytes > MAX_SNAPSHOT_RAM_BYTES {
+        return Err(StorageError::CorruptImage(format!(
+            "header ram_bytes ({}) exceeds maximum ({MAX_SNAPSHOT_RAM_BYTES})",
+            header.ram_bytes
+        )));
+    }
+    if header.ram_bytes % (PAGE_SIZE as u64) != 0 {
+        return Err(StorageError::CorruptImage(format!(
+            "header ram_bytes ({}) is not a multiple of page size ({PAGE_SIZE})",
+            header.ram_bytes
+        )));
+    }
+    let total_pages = header.ram_bytes / (PAGE_SIZE as u64);
+    if header.ram_nonzero_pages > total_pages {
+        return Err(StorageError::CorruptImage(format!(
+            "header ram_nonzero_pages ({}) exceeds total RAM pages ({total_pages})",
+            header.ram_nonzero_pages
+        )));
+    }
+    if header.state_len > MAX_SNAPSHOT_STATE_BYTES {
+        return Err(StorageError::CorruptImage(format!(
+            "header state_len ({}) exceeds maximum ({MAX_SNAPSHOT_STATE_BYTES})",
+            header.state_len
+        )));
+    }
 
-    let mut skipped_zero_pages = 0u64;
-    let mut nonzero_pages = 0u64;
+    let ram_len = usize::try_from(header.ram_bytes)
+        .map_err(|_| StorageError::CorruptImage("ram_bytes overflows usize".into()))?;
+    let state_len = usize::try_from(header.state_len)
+        .map_err(|_| StorageError::CorruptImage("state_len overflows usize".into()))?;
+    let nonzero_pages = usize::try_from(header.ram_nonzero_pages)
+        .map_err(|_| StorageError::CorruptImage("ram_nonzero_pages overflows usize".into()))?;
+    let record_size = 4usize + PAGE_SIZE;
+    let pages_bytes = nonzero_pages
+        .checked_mul(record_size)
+        .ok_or_else(|| StorageError::CorruptImage("snapshot pages size overflow".into()))?;
+    let expected_raw_len = state_len
+        .checked_add(pages_bytes)
+        .ok_or_else(|| StorageError::CorruptImage("snapshot payload size overflow".into()))?;
 
-    for (idx, chunk) in data.ram.chunks(PAGE_SIZE).enumerate() {
-        if is_zero_page(chunk) {
-            skipped_zero_pages += 1;
-        } else {
-            nonzero_pages += 1;
-            raw_payload.extend_from_slice(&(idx as u32).to_le_bytes());
-            raw_payload.extend_from_slice(chunk);
-            if chunk.len() < PAGE_SIZE {
-                raw_payload.resize(raw_payload.len() + (PAGE_SIZE - chunk.len()), 0);
+    Ok((ram_len, state_len, expected_raw_len))
+}
+
+/// Zero-copy streaming [`Read`] adapter that yields `machine_state` followed by sparse
+/// `(page_index: u32 LE, page_data: [u8; 4096])` records directly from `ram`, skipping
+/// all-zero pages without allocating an intermediate payload buffer.
+struct SparseSnapshotReader<'a> {
+    state: &'a [u8],
+    state_pos: usize,
+    ram: &'a [u8],
+    next_page_idx: usize,
+    cur_record_header: [u8; 4],
+    cur_record_page: &'a [u8],
+    cur_record_pos: usize, // 0..4 = header, 4..4+PAGE_SIZE = page bytes
+    in_record: bool,
+    skipped_zero_pages: u64,
+    nonzero_pages: u64,
+}
+
+impl<'a> SparseSnapshotReader<'a> {
+    fn new(ram: &'a [u8], state: &'a [u8]) -> Self {
+        Self {
+            state,
+            state_pos: 0,
+            ram,
+            next_page_idx: 0,
+            cur_record_header: [0u8; 4],
+            cur_record_page: &[],
+            cur_record_pos: 0,
+            in_record: false,
+            skipped_zero_pages: 0,
+            nonzero_pages: 0,
+        }
+    }
+
+    fn advance_to_next_nonzero_page(&mut self) -> bool {
+        let total_pages = self.ram.len() / PAGE_SIZE;
+        while self.next_page_idx < total_pages {
+            let idx = self.next_page_idx;
+            self.next_page_idx += 1;
+            let base = idx * PAGE_SIZE;
+            let page = &self.ram[base..base + PAGE_SIZE];
+            if is_zero_page(page) {
+                self.skipped_zero_pages += 1;
+            } else {
+                self.nonzero_pages += 1;
+                self.cur_record_header = (idx as u32).to_le_bytes();
+                self.cur_record_page = page;
+                self.cur_record_pos = 0;
+                self.in_record = true;
+                return true;
+            }
+        }
+        false
+    }
+}
+
+impl Read for SparseSnapshotReader<'_> {
+    fn read(&mut self, mut buf: &mut [u8]) -> std::io::Result<usize> {
+        let mut total_written = 0usize;
+
+        while !buf.is_empty() {
+            if self.state_pos < self.state.len() {
+                let avail = &self.state[self.state_pos..];
+                let n = buf.len().min(avail.len());
+                buf[..n].copy_from_slice(&avail[..n]);
+                self.state_pos += n;
+                buf = &mut buf[n..];
+                total_written += n;
+                continue;
+            }
+
+            if !self.in_record && !self.advance_to_next_nonzero_page() {
+                break;
+            }
+
+            if self.cur_record_pos < 4 {
+                let avail = &self.cur_record_header[self.cur_record_pos..4];
+                let n = buf.len().min(avail.len());
+                buf[..n].copy_from_slice(&avail[..n]);
+                self.cur_record_pos += n;
+                buf = &mut buf[n..];
+                total_written += n;
+                continue;
+            }
+
+            let page_off = self.cur_record_pos - 4;
+            let avail = &self.cur_record_page[page_off..];
+            let n = buf.len().min(avail.len());
+            buf[..n].copy_from_slice(&avail[..n]);
+            self.cur_record_pos += n;
+            buf = &mut buf[n..];
+            total_written += n;
+
+            if self.cur_record_pos == 4 + PAGE_SIZE {
+                self.in_record = false;
+            }
+        }
+
+        Ok(total_written)
+    }
+}
+
+/// [`Write`] wrapper that computes CRC32 and byte count on the fly while capturing any I/O
+/// error instead of letting `ruzstd::encoding::FrameCompressor` unwrap and panic on write failure.
+struct CrcWriteTracker<W: Write> {
+    inner: W,
+    hasher: crc32fast::Hasher,
+    bytes_written: u64,
+    io_err: Option<std::io::Error>,
+}
+
+impl<W: Write> CrcWriteTracker<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hasher: crc32fast::Hasher::new(),
+            bytes_written: 0,
+            io_err: None,
+        }
+    }
+
+    fn finish(mut self) -> Result<(W, u32, u64), StorageError> {
+        if let Some(err) = self.io_err.take() {
+            return Err(StorageError::Io(err));
+        }
+        self.inner.flush()?;
+        Ok((self.inner, self.hasher.finalize(), self.bytes_written))
+    }
+}
+
+impl<W: Write> Write for CrcWriteTracker<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.io_err.is_some() {
+            return Ok(buf.len());
+        }
+        match self.inner.write_all(buf) {
+            Ok(()) => {
+                self.hasher.update(buf);
+                self.bytes_written = self.bytes_written.saturating_add(buf.len() as u64);
+                Ok(buf.len())
+            }
+            Err(err) => {
+                self.io_err = Some(err);
+                Ok(buf.len())
             }
         }
     }
 
-    let compressed_payload = ruzstd::encoding::compress_to_vec(
-        raw_payload.as_slice(),
-        ruzstd::encoding::CompressionLevel::Fastest,
-    );
-    let payload_crc32 = crc32fast::hash(&compressed_payload);
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.io_err.is_some() {
+            return Ok(());
+        }
+        if let Err(err) = self.inner.flush() {
+            self.io_err = Some(err);
+        }
+        Ok(())
+    }
+}
 
-    let header = SnapshotHeader {
-        magic: ISOSNAP_MAGIC,
-        version: ISOSNAP_VERSION,
-        ram_bytes: data.ram_bytes,
-        disk_ref: data.disk_ref.clone(),
-        timestamp_unix,
-        state_len: data.machine_state.len() as u64,
-        ram_nonzero_pages: nonzero_pages,
-        payload_crc32,
-    };
-
-    let header_bytes = bincode::serialize(&header)?;
+fn serialize_checked_header(header: &SnapshotHeader) -> Result<([u8; PREAMBLE_BYTES], Vec<u8>), StorageError> {
+    let header_bytes = bincode::serialize(header)?;
     if header_bytes.len() > MAX_HEADER_BYTES {
         return Err(StorageError::CorruptImage(format!(
             "serialized header ({} bytes) exceeds limit ({MAX_HEADER_BYTES})",
@@ -140,17 +333,67 @@ pub fn save_snapshot_to_vec(
     let header_crc32 =
         compute_header_crc(&ISOSNAP_MAGIC, ISOSNAP_VERSION, header_len_u32, &header_bytes);
 
-    let compressed_bytes = compressed_payload.len() as u64;
-    let total_file_bytes = 20u64 + (header_bytes.len() as u64) + compressed_bytes;
+    let mut preamble = [0u8; PREAMBLE_BYTES];
+    preamble[0..8].copy_from_slice(&ISOSNAP_MAGIC);
+    preamble[8..12].copy_from_slice(&ISOSNAP_VERSION.to_le_bytes());
+    preamble[12..16].copy_from_slice(&header_len_u32.to_le_bytes());
+    preamble[16..20].copy_from_slice(&header_crc32.to_le_bytes());
 
-    let mut out = Vec::with_capacity(total_file_bytes as usize);
-    out.extend_from_slice(&ISOSNAP_MAGIC);
-    out.extend_from_slice(&ISOSNAP_VERSION.to_le_bytes());
-    out.extend_from_slice(&header_len_u32.to_le_bytes());
-    out.extend_from_slice(&header_crc32.to_le_bytes());
-    out.extend_from_slice(&header_bytes);
-    out.extend_from_slice(&compressed_payload);
+    Ok((preamble, header_bytes))
+}
 
+/// Zero-copy helper that streams `ram` and `state` into an in-memory `.isosnap` byte vector
+/// with explicit `disk_ref` and `timestamp_unix`, avoiding intermediate uncompressed payload copies.
+pub fn save_snapshot_to_vec_from_slice_with_meta(
+    ram: &[u8],
+    state: &[u8],
+    disk_ref: Option<&str>,
+    timestamp_unix: u64,
+) -> Result<(Vec<u8>, SnapshotStats), StorageError> {
+    let total_pages = validate_save_sizes(ram.len(), state.len())?;
+
+    let mut header = SnapshotHeader {
+        magic: ISOSNAP_MAGIC,
+        version: ISOSNAP_VERSION,
+        ram_bytes: ram.len() as u64,
+        disk_ref: disk_ref.map(str::to_owned),
+        timestamp_unix,
+        state_len: state.len() as u64,
+        ram_nonzero_pages: 0,
+        payload_crc32: 0,
+    };
+
+    let (placeholder_preamble, placeholder_header) = serialize_checked_header(&header)?;
+    let header_region_len = PREAMBLE_BYTES + placeholder_header.len();
+
+    let mut out = Vec::with_capacity(header_region_len + state.len().min(STREAM_BUF_BYTES) + 4096);
+    out.extend_from_slice(&placeholder_preamble);
+    out.extend_from_slice(&placeholder_header);
+
+    let mut reader = SparseSnapshotReader::new(ram, state);
+    let mut tracker = CrcWriteTracker::new(&mut out);
+    ruzstd::encoding::compress(
+        &mut reader,
+        &mut tracker,
+        ruzstd::encoding::CompressionLevel::Fastest,
+    );
+    let skipped_zero_pages = reader.skipped_zero_pages;
+    let nonzero_pages = reader.nonzero_pages;
+    let (_, payload_crc32, compressed_bytes) = tracker.finish()?;
+
+    header.ram_nonzero_pages = nonzero_pages;
+    header.payload_crc32 = payload_crc32;
+    let (final_preamble, final_header) = serialize_checked_header(&header)?;
+    if final_header.len() != placeholder_header.len() {
+        return Err(StorageError::CorruptImage(
+            "serialized snapshot header length changed between placeholder and final write".into(),
+        ));
+    }
+
+    out[..PREAMBLE_BYTES].copy_from_slice(&final_preamble);
+    out[PREAMBLE_BYTES..header_region_len].copy_from_slice(&final_header);
+
+    let total_file_bytes = out.len() as u64;
     Ok((
         out,
         SnapshotStats {
@@ -163,24 +406,133 @@ pub fn save_snapshot_to_vec(
     ))
 }
 
+/// Zero-copy helper that streams `ram` and `state` into an in-memory `.isosnap` byte vector.
+pub fn save_snapshot_to_vec_from_slice(
+    ram: &[u8],
+    state: &[u8],
+) -> Result<(Vec<u8>, SnapshotStats), StorageError> {
+    save_snapshot_to_vec_from_slice_with_meta(ram, state, None, current_unix_timestamp())
+}
+
+/// Save a live VM snapshot into an in-memory `.isosnap` byte vector (portable across native & Wasm).
+pub fn save_snapshot_to_vec(
+    data: &SnapshotData,
+    timestamp_unix: u64,
+) -> Result<(Vec<u8>, SnapshotStats), StorageError> {
+    if data.ram.len() as u64 != data.ram_bytes {
+        return Err(StorageError::InvalidSize(format!(
+            "ram buffer length ({}) does not match ram_bytes ({})",
+            data.ram.len(),
+            data.ram_bytes
+        )));
+    }
+    save_snapshot_to_vec_from_slice_with_meta(
+        &data.ram,
+        &data.machine_state,
+        data.disk_ref.as_deref(),
+        timestamp_unix,
+    )
+}
+
+/// Zero-copy streaming save of `ram` and `state` directly to `path` with explicit metadata.
+///
+/// Streams non-zero 4 KiB pages straight into the zstd encoder and buffered file writer
+/// without duplicating guest RAM or building an intermediate uncompressed payload buffer.
+pub fn save_snapshot_from_slice_with_meta(
+    path: impl AsRef<Path>,
+    ram: &[u8],
+    state: &[u8],
+    disk_ref: Option<&str>,
+    timestamp_unix: u64,
+) -> Result<SnapshotStats, StorageError> {
+    let total_pages = validate_save_sizes(ram.len(), state.len())?;
+
+    let mut header = SnapshotHeader {
+        magic: ISOSNAP_MAGIC,
+        version: ISOSNAP_VERSION,
+        ram_bytes: ram.len() as u64,
+        disk_ref: disk_ref.map(str::to_owned),
+        timestamp_unix,
+        state_len: state.len() as u64,
+        ram_nonzero_pages: 0,
+        payload_crc32: 0,
+    };
+
+    let (placeholder_preamble, placeholder_header) = serialize_checked_header(&header)?;
+    let header_region_len = (PREAMBLE_BYTES + placeholder_header.len()) as u64;
+
+    let file = File::create(path.as_ref())?;
+    let mut writer = BufWriter::with_capacity(STREAM_BUF_BYTES, file);
+    writer.write_all(&placeholder_preamble)?;
+    writer.write_all(&placeholder_header)?;
+
+    let mut reader = SparseSnapshotReader::new(ram, state);
+    let mut tracker = CrcWriteTracker::new(writer);
+    ruzstd::encoding::compress(
+        &mut reader,
+        &mut tracker,
+        ruzstd::encoding::CompressionLevel::Fastest,
+    );
+    let skipped_zero_pages = reader.skipped_zero_pages;
+    let nonzero_pages = reader.nonzero_pages;
+    let (mut writer, payload_crc32, compressed_bytes) = tracker.finish()?;
+
+    header.ram_nonzero_pages = nonzero_pages;
+    header.payload_crc32 = payload_crc32;
+    let (final_preamble, final_header) = serialize_checked_header(&header)?;
+    if final_header.len() != placeholder_header.len() {
+        return Err(StorageError::CorruptImage(
+            "serialized snapshot header length changed between placeholder and final write".into(),
+        ));
+    }
+
+    writer.flush()?;
+    let mut file = writer
+        .into_inner()
+        .map_err(|e| StorageError::Io(e.into_error()))?;
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(&final_preamble)?;
+    file.write_all(&final_header)?;
+    file.sync_data()?;
+
+    let total_file_bytes = header_region_len.saturating_add(compressed_bytes);
+    Ok(SnapshotStats {
+        compressed_bytes,
+        total_file_bytes,
+        skipped_zero_pages,
+        nonzero_pages,
+        total_pages,
+    })
+}
+
+/// Zero-copy streaming save of `ram` and `state` directly to `path`.
+pub fn save_snapshot_from_slice(
+    path: impl AsRef<Path>,
+    ram: &[u8],
+    state: &[u8],
+) -> Result<SnapshotStats, StorageError> {
+    save_snapshot_from_slice_with_meta(path, ram, state, None, current_unix_timestamp())
+}
+
 /// Save a live VM snapshot to `path`, skipping all-zero 4 KiB RAM pages and compressing with zstd.
 pub fn save_snapshot(
     path: impl AsRef<Path>,
     data: &SnapshotData,
 ) -> Result<SnapshotStats, StorageError> {
-    #[cfg(not(target_arch = "wasm32"))]
-    let timestamp_unix = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    #[cfg(target_arch = "wasm32")]
-    let timestamp_unix = 0u64;
-
-    let (bytes, stats) = save_snapshot_to_vec(data, timestamp_unix)?;
-    let mut file = File::create(path.as_ref())?;
-    file.write_all(&bytes)?;
-    file.sync_data()?;
-    Ok(stats)
+    if data.ram.len() as u64 != data.ram_bytes {
+        return Err(StorageError::InvalidSize(format!(
+            "ram buffer length ({}) does not match ram_bytes ({})",
+            data.ram.len(),
+            data.ram_bytes
+        )));
+    }
+    save_snapshot_from_slice_with_meta(
+        path,
+        &data.ram,
+        &data.machine_state,
+        data.disk_ref.as_deref(),
+        current_unix_timestamp(),
+    )
 }
 
 /// Inspect a snapshot's [`SnapshotHeader`] from an in-memory `.isosnap` byte slice.
@@ -195,25 +547,87 @@ pub fn inspect_snapshot(path: impl AsRef<Path>) -> Result<SnapshotHeader, Storag
     read_and_validate_header(&mut file)
 }
 
+/// Load a live snapshot from an in-memory `.isosnap` byte slice directly into `dram` in-place,
+/// returning the serialized `machine_state` bytes.
+///
+/// Reuses `dram` in-place when its length matches `header.ram_bytes` (zeroing before applying
+/// sparse pages) or frees excess capacity before resizing, avoiding a second full RAM allocation.
+pub fn load_snapshot_from_bytes_into_ram(
+    bytes: &[u8],
+    dram: &mut Vec<u8>,
+) -> Result<Vec<u8>, StorageError> {
+    let mut cursor = Cursor::new(bytes);
+    let (_, machine_state) = load_snapshot_from_seek_reader_into_ram(&mut cursor, dram)?;
+    Ok(machine_state)
+}
+
+/// Load a live snapshot from `path` directly into `dram` in-place, returning `machine_state`.
+///
+/// Streams CRC32 verification and zstd decompression page-by-page without allocating a second
+/// full RAM buffer or an intermediate uncompressed payload buffer.
+pub fn load_snapshot_into_ram(
+    path: impl AsRef<Path>,
+    dram: &mut Vec<u8>,
+) -> Result<Vec<u8>, StorageError> {
+    let mut file = BufReader::with_capacity(STREAM_BUF_BYTES, File::open(path.as_ref())?);
+    let (_, machine_state) = load_snapshot_from_seek_reader_into_ram(&mut file, dram)?;
+    Ok(machine_state)
+}
+
 /// Load a full live snapshot from an in-memory `.isosnap` byte slice.
 pub fn load_snapshot_from_bytes(bytes: &[u8]) -> Result<SnapshotData, StorageError> {
     let mut cursor = Cursor::new(bytes);
-    load_snapshot_from_reader(&mut cursor)
+    let mut ram = Vec::new();
+    let (header, machine_state) = load_snapshot_from_seek_reader_into_ram(&mut cursor, &mut ram)?;
+    Ok(SnapshotData {
+        ram_bytes: header.ram_bytes,
+        disk_ref: header.disk_ref,
+        machine_state,
+        ram,
+    })
 }
 
 /// Load a full live snapshot from `path`, verifying magic, version, header CRC32, and payload CRC32.
 pub fn load_snapshot(path: impl AsRef<Path>) -> Result<SnapshotData, StorageError> {
-    let mut file = File::open(path.as_ref())?;
-    load_snapshot_from_reader(&mut file)
+    let mut file = BufReader::with_capacity(STREAM_BUF_BYTES, File::open(path.as_ref())?);
+    let mut ram = Vec::new();
+    let (header, machine_state) = load_snapshot_from_seek_reader_into_ram(&mut file, &mut ram)?;
+    Ok(SnapshotData {
+        ram_bytes: header.ram_bytes,
+        disk_ref: header.disk_ref,
+        machine_state,
+        ram,
+    })
 }
 
-fn load_snapshot_from_reader<R: Read>(reader: &mut R) -> Result<SnapshotData, StorageError> {
+fn read_exact_or_corrupt<R: Read>(reader: &mut R, dst: &mut [u8], label: &str) -> Result<(), StorageError> {
+    reader.read_exact(dst).map_err(|err| match err.kind() {
+        ErrorKind::UnexpectedEof => {
+            StorageError::CorruptImage(format!("decompressed payload truncated while reading {label}"))
+        }
+        _ => StorageError::CorruptImage(format!("zstd decode error while reading {label}: {err}")),
+    })
+}
+
+fn load_snapshot_from_seek_reader_into_ram<R: Read + Seek>(
+    reader: &mut R,
+    dram: &mut Vec<u8>,
+) -> Result<(SnapshotHeader, Vec<u8>), StorageError> {
     let header = read_and_validate_header(reader)?;
+    let (ram_len, state_len, expected_raw_len) = validate_header_bounds(&header)?;
 
-    let mut compressed_payload = Vec::new();
-    reader.read_to_end(&mut compressed_payload)?;
-
-    let actual_payload_crc = crc32fast::hash(&compressed_payload);
+    // Verify compressed payload CRC32 via streaming read before mutating `dram` or decoding.
+    let payload_offset = reader.stream_position()?;
+    let mut hasher = crc32fast::Hasher::new();
+    let mut crc_buf = [0u8; 8192];
+    loop {
+        let n = reader.read(&mut crc_buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&crc_buf[..n]);
+    }
+    let actual_payload_crc = hasher.finalize();
     if actual_payload_crc != header.payload_crc32 {
         return Err(StorageError::ChecksumMismatch {
             expected: header.payload_crc32,
@@ -221,59 +635,66 @@ fn load_snapshot_from_reader<R: Read>(reader: &mut R) -> Result<SnapshotData, St
         });
     }
 
-    let mut decoder = ruzstd::decoding::StreamingDecoder::new(compressed_payload.as_slice())
+    reader.seek(SeekFrom::Start(payload_offset))?;
+
+    let decoder = ruzstd::decoding::StreamingDecoder::new(reader)
         .map_err(|e| StorageError::CorruptImage(format!("zstd decode init failed: {e}")))?;
-    let mut raw_payload = Vec::new();
-    decoder.read_to_end(&mut raw_payload)?;
+    // Cap decompression strictly at `expected_raw_len + 1` bytes so a zstd decompression bomb
+    // cannot exhaust host memory; any byte past `expected_raw_len` is rejected as corrupt.
+    let cap = (expected_raw_len as u64).saturating_add(1);
+    let mut capped = decoder.take(cap);
 
-    let state_len = usize::try_from(header.state_len)
-        .map_err(|_| StorageError::CorruptImage("state_len overflows usize".into()))?;
-    let nonzero_pages = usize::try_from(header.ram_nonzero_pages)
-        .map_err(|_| StorageError::CorruptImage("ram_nonzero_pages overflows usize".into()))?;
-    let record_size = 4usize + PAGE_SIZE;
-    let pages_bytes = nonzero_pages
-        .checked_mul(record_size)
-        .ok_or_else(|| StorageError::CorruptImage("snapshot pages size overflow".into()))?;
-    let expected_raw_len = state_len
-        .checked_add(pages_bytes)
-        .ok_or_else(|| StorageError::CorruptImage("snapshot payload size overflow".into()))?;
-
-    if raw_payload.len() != expected_raw_len {
-        return Err(StorageError::CorruptImage(format!(
-            "decompressed payload length mismatch: expected {expected_raw_len}, got {}",
-            raw_payload.len()
-        )));
+    let mut machine_state = vec![0u8; state_len];
+    if state_len > 0 {
+        read_exact_or_corrupt(&mut capped, &mut machine_state, "machine_state")?;
     }
 
-    let machine_state = raw_payload[..state_len].to_vec();
+    // Reuse `dram` in-place when lengths match; otherwise drop excess allocation first so we
+    // never hold two full RAM buffers simultaneously under tight `RLIMIT_AS`.
+    if dram.len() == ram_len {
+        dram.fill(0);
+    } else {
+        dram.clear();
+        dram.shrink_to_fit();
+        dram.resize(ram_len, 0);
+    }
 
-    let ram_len = usize::try_from(header.ram_bytes)
-        .map_err(|_| StorageError::CorruptImage("ram_bytes overflows usize".into()))?;
-    let mut ram = vec![0u8; ram_len];
-    let total_pages = header.ram_bytes.div_ceil(PAGE_SIZE as u64);
+    let total_pages = header.ram_bytes / (PAGE_SIZE as u64);
+    let nonzero_pages = header.ram_nonzero_pages as usize;
+    let mut page_idx_buf = [0u8; 4];
+    let mut page_buf = [0u8; PAGE_SIZE];
 
-    for i in 0..nonzero_pages {
-        let rec_off = state_len + i * record_size;
-        let page_idx =
-            u32::from_le_bytes(raw_payload[rec_off..rec_off + 4].try_into().unwrap()) as u64;
+    for _ in 0..nonzero_pages {
+        read_exact_or_corrupt(&mut capped, &mut page_idx_buf, "page index")?;
+        read_exact_or_corrupt(&mut capped, &mut page_buf, "page data")?;
+        let page_idx = u32::from_le_bytes(page_idx_buf) as u64;
         if page_idx >= total_pages {
             return Err(StorageError::CorruptImage(format!(
                 "page index {page_idx} out of range (total pages {total_pages})"
             )));
         }
         let dst_start = (page_idx as usize) * PAGE_SIZE;
-        let copy_len = PAGE_SIZE.min(ram_len - dst_start);
-        let src_start = rec_off + 4;
-        ram[dst_start..dst_start + copy_len]
-            .copy_from_slice(&raw_payload[src_start..src_start + copy_len]);
+        dram[dst_start..dst_start + PAGE_SIZE].copy_from_slice(&page_buf);
     }
 
-    Ok(SnapshotData {
-        ram_bytes: header.ram_bytes,
-        disk_ref: header.disk_ref,
-        machine_state,
-        ram,
-    })
+    // Probe for any extra trailing decompressed byte (catches zstd decompression bombs and
+    // payload length mismatches without decoding past `expected_raw_len + 1`).
+    let mut extra = [0u8; 1];
+    match capped.read(&mut extra) {
+        Ok(0) => {}
+        Ok(_) => {
+            return Err(StorageError::CorruptImage(format!(
+                "decompressed payload exceeds expected length ({expected_raw_len} bytes)"
+            )));
+        }
+        Err(err) => {
+            return Err(StorageError::CorruptImage(format!(
+                "zstd decode error at end of payload: {err}"
+            )));
+        }
+    }
+
+    Ok((header, machine_state))
 }
 
 fn read_and_validate_header<R: Read>(file: &mut R) -> Result<SnapshotHeader, StorageError> {
@@ -523,5 +944,133 @@ mod tests {
             save_snapshot(tmp.path(), &bad),
             Err(StorageError::InvalidSize(_))
         ));
+    }
+
+    fn craft_snapshot_bytes(header: &SnapshotHeader, compressed_payload: &[u8]) -> Vec<u8> {
+        let mut h = header.clone();
+        h.payload_crc32 = crc32fast::hash(compressed_payload);
+        let (preamble, header_bytes) = serialize_checked_header(&h).unwrap();
+        let mut out = Vec::with_capacity(preamble.len() + header_bytes.len() + compressed_payload.len());
+        out.extend_from_slice(&preamble);
+        out.extend_from_slice(&header_bytes);
+        out.extend_from_slice(compressed_payload);
+        out
+    }
+
+    #[test]
+    fn snapshot_zero_copy_slice_save_and_in_place_load_reuses_ram_buffer() {
+        let tmp = TempSnap::new("inplace_reuse");
+        let ram_bytes = 256 * 1024;
+        let mut src_ram = vec![0u8; ram_bytes];
+        src_ram[PAGE_SIZE * 2 + 17] = 0xAB;
+        src_ram[PAGE_SIZE * 31 + 4095] = 0xCD;
+        let state = b"deterministic-cpu-state-v1".to_vec();
+
+        let stats = save_snapshot_from_slice(tmp.path(), &src_ram, &state).unwrap();
+        assert_eq!(stats.nonzero_pages, 2);
+        assert_eq!(stats.total_pages, (ram_bytes / PAGE_SIZE) as u64);
+
+        // Pre-fill a dirty RAM buffer of the same size and record its backing pointer.
+        let mut dram = vec![0xFFu8; ram_bytes];
+        let ptr_before = dram.as_ptr();
+        let loaded_state = load_snapshot_into_ram(tmp.path(), &mut dram).unwrap();
+        assert_eq!(
+            dram.as_ptr(),
+            ptr_before,
+            "load_snapshot_into_ram must reuse existing dram buffer in-place when length matches"
+        );
+        assert_eq!(loaded_state, state);
+        assert_eq!(dram, src_ram);
+
+        // Also verify in-memory slice helpers and resizing from a different-sized buffer.
+        let (vec_bytes, vec_stats) = save_snapshot_to_vec_from_slice(&src_ram, &state).unwrap();
+        assert_eq!(vec_stats.nonzero_pages, 2);
+        let mut other_dram = vec![0xEEu8; PAGE_SIZE * 4];
+        let loaded_state2 = load_snapshot_from_bytes_into_ram(&vec_bytes, &mut other_dram).unwrap();
+        assert_eq!(loaded_state2, state);
+        assert_eq!(other_dram, src_ram);
+    }
+
+    #[test]
+    fn snapshot_rejects_oversized_or_unaligned_header_fields_before_allocation() {
+        let empty_zstd = ruzstd::encoding::compress_to_vec(
+            &[][..],
+            ruzstd::encoding::CompressionLevel::Fastest,
+        );
+
+        let base_hdr = SnapshotHeader {
+            magic: ISOSNAP_MAGIC,
+            version: ISOSNAP_VERSION,
+            ram_bytes: PAGE_SIZE as u64,
+            disk_ref: None,
+            timestamp_unix: 0,
+            state_len: 0,
+            ram_nonzero_pages: 0,
+            payload_crc32: 0,
+        };
+
+        // 1. ram_bytes > 32 GiB
+        let mut too_big_ram = base_hdr.clone();
+        too_big_ram.ram_bytes = MAX_SNAPSHOT_RAM_BYTES + PAGE_SIZE as u64;
+        let bytes = craft_snapshot_bytes(&too_big_ram, &empty_zstd);
+        assert!(matches!(
+            load_snapshot_from_bytes(&bytes),
+            Err(StorageError::CorruptImage(_))
+        ));
+
+        // 2. ram_bytes not a multiple of PAGE_SIZE
+        let mut unaligned_ram = base_hdr.clone();
+        unaligned_ram.ram_bytes = PAGE_SIZE as u64 + 1;
+        let bytes = craft_snapshot_bytes(&unaligned_ram, &empty_zstd);
+        assert!(matches!(
+            load_snapshot_from_bytes(&bytes),
+            Err(StorageError::CorruptImage(_))
+        ));
+
+        // 3. ram_nonzero_pages > ram_bytes / PAGE_SIZE
+        let mut too_many_pages = base_hdr.clone();
+        too_many_pages.ram_nonzero_pages = 2;
+        let bytes = craft_snapshot_bytes(&too_many_pages, &empty_zstd);
+        assert!(matches!(
+            load_snapshot_from_bytes(&bytes),
+            Err(StorageError::CorruptImage(_))
+        ));
+
+        // 4. state_len > 64 MiB
+        let mut too_big_state = base_hdr;
+        too_big_state.state_len = MAX_SNAPSHOT_STATE_BYTES + 1;
+        let bytes = craft_snapshot_bytes(&too_big_state, &empty_zstd);
+        assert!(matches!(
+            load_snapshot_from_bytes(&bytes),
+            Err(StorageError::CorruptImage(_))
+        ));
+    }
+
+    #[test]
+    fn snapshot_rejects_zstd_decompression_bomb() {
+        // Compress 4 MiB of zeros (highly compressible), while claiming expected_raw_len == 0.
+        let bomb_raw = vec![0u8; 4 * 1024 * 1024];
+        let bomb_compressed = ruzstd::encoding::compress_to_vec(
+            bomb_raw.as_slice(),
+            ruzstd::encoding::CompressionLevel::Fastest,
+        );
+        assert!(bomb_compressed.len() < 32 * 1024);
+
+        let hdr = SnapshotHeader {
+            magic: ISOSNAP_MAGIC,
+            version: ISOSNAP_VERSION,
+            ram_bytes: PAGE_SIZE as u64,
+            disk_ref: None,
+            timestamp_unix: 0,
+            state_len: 0,
+            ram_nonzero_pages: 0,
+            payload_crc32: 0,
+        };
+        let bytes = craft_snapshot_bytes(&hdr, &bomb_compressed);
+        let err = load_snapshot_from_bytes(&bytes).expect_err("zstd bomb must be rejected");
+        assert!(
+            matches!(err, StorageError::CorruptImage(_)),
+            "expected CorruptImage for zstd decompression bomb, got {err:?}"
+        );
     }
 }

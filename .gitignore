@@ -20,6 +20,10 @@ test-assets/
 *.cpio
 *.cpio.gz
 
+# Downloaded portable emulators, cores, ROMs, BIOS, and saves
+emulators/
+portable/emulators/
+
 # Editor & OS files
 .DS_Store
 Thumbs.db
