@@ -15,7 +15,8 @@ pub use keymap::winit_keycode_to_linux;
 pub use screenshot::{encode_png_0rgb, save_png_0rgb};
 pub use serial::{RawTerminalGuard, SerialEscapeDecoder, SerialEscapeOutput};
 pub use window::{
-    run_window, ToolbarAction, ToolbarButtonRect, ViewportRect, TOOLBAR_HEIGHT,
+    run_window, ToolbarAction, ToolbarButtonRect, UiTheme, ViewportRect, STATUSBAR_HEIGHT,
+    TOOLBAR_HEIGHT,
 };
 
 /// Errors returned by the host UI subsystem.

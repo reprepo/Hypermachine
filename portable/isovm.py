@@ -6563,6 +6563,13 @@ Vierasosoite (QEMU NAT): <code>{html_mod.escape(urls["guest_url"])}</code></p>
                 return
 
             if path == "/api/x86/reset":
+                try:
+                    self._read_json_body()
+                except _HttpError as exc:
+                    self._send_json(exc.status, {"ok": False, "error": exc.message})
+                    return
+                except Exception:
+                    pass
                 ok, out = state.x86.reset()
                 self._send_json(200 if ok else 500, {"ok": ok, "output": out, "active_x86": state.x86.status_dict()})
                 return
@@ -6617,6 +6624,13 @@ Vierasosoite (QEMU NAT): <code>{html_mod.escape(urls["guest_url"])}</code></p>
                 return
 
             if path == "/api/x86/snapshot/save":
+                try:
+                    self._read_json_body()
+                except _HttpError as exc:
+                    self._send_json(exc.status, {"ok": False, "error": exc.message})
+                    return
+                except Exception:
+                    pass
                 ok, out = state.x86.send_hmp("savevm snap_latest", timeout=20.0)
                 if ok and ("Error" in out or "does not support snapshots" in out):
                     self._send_json(500, {"ok": False, "error": out})
@@ -6625,6 +6639,13 @@ Vierasosoite (QEMU NAT): <code>{html_mod.escape(urls["guest_url"])}</code></p>
                 return
 
             if path == "/api/x86/snapshot/load":
+                try:
+                    self._read_json_body()
+                except _HttpError as exc:
+                    self._send_json(exc.status, {"ok": False, "error": exc.message})
+                    return
+                except Exception:
+                    pass
                 ok, out = state.x86.send_hmp("loadvm snap_latest", timeout=20.0)
                 if ok and ("Error" in out or "Could not find" in out or "does not support snapshots" in out):
                     self._send_json(500, {"ok": False, "error": out})

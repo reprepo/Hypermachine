@@ -1,7 +1,9 @@
 //! 2D host display window built on `winit 0.30` and `softbuffer 0.4`.
 //!
-//! Renders a 28px top control toolbar using a zero-dependency built-in 5x7 bitmap font
-//! and blits the guest `virtio-gpu` framebuffer below it with 1:1 or nearest-neighbor scaling.
+//! Renders a classic 2020 desktop top control toolbar (32px, vertical beveled gradient buttons,
+//! 7x7 bitmap icons, grooved group separators), an optional classic bottom status bar (22px),
+//! Light/Dark theme switching, and blits the guest `virtio-gpu` framebuffer with 1:1 or
+//! nearest-neighbor scaling.
 
 use std::num::NonZeroU32;
 use std::path::PathBuf;
@@ -25,44 +27,220 @@ use crate::{
 };
 
 /// Height of the top control toolbar in pixels.
-pub const TOOLBAR_HEIGHT: u32 = 28;
+pub const TOOLBAR_HEIGHT: u32 = 32;
+
+/// Height of the classic bottom status bar in pixels (windowed mode).
+pub const STATUSBAR_HEIGHT: u32 = 22;
 
 /// Top-edge hover trigger zone height (in pixels) that reveals the HUD toolbar in fullscreen.
 const FULLSCREEN_HUD_TRIGGER_PX: f64 = 6.0;
 
-// Toolbar & waiting-screen palette (0x00RRGGBB).
-const COLOR_TOOLBAR_BG: u32 = 0x001E_222A;
-const COLOR_TOOLBAR_BORDER: u32 = 0x003B_4252;
-const COLOR_BTN_BG: u32 = 0x002E_3440;
-const COLOR_BTN_HOVER: u32 = 0x003E_4756;
-const COLOR_BTN_BORDER: u32 = 0x004C_566A;
-const COLOR_BTN_NET_ON_BG: u32 = 0x0023_4D35;
-const COLOR_BTN_NET_ON_HOVER: u32 = 0x002E_6445;
-const COLOR_BTN_NET_ON_BORDER: u32 = 0x0043_9B67;
-const COLOR_BTN_ACTIVE_BG: u32 = 0x001F_3D5A;
-const COLOR_BTN_ACTIVE_HOVER: u32 = 0x0029_5278;
-const COLOR_BTN_ACTIVE_BORDER: u32 = 0x004F_98CA;
-const COLOR_BTN_WARN_BG: u32 = 0x0052_361C;
-const COLOR_BTN_WARN_HOVER: u32 = 0x006B_4724;
-const COLOR_BTN_WARN_BORDER: u32 = 0x00D0_8770;
-const COLOR_TEXT_PRIMARY: u32 = 0x00EC_EFF4;
-const COLOR_TEXT_MUTED: u32 = 0x00A7_B1C2;
-const COLOR_TEXT_ACCENT: u32 = 0x0088_C0D0;
-const COLOR_WAIT_BG: u32 = 0x0012_151C;
-const COLOR_WAIT_CARD_BG: u32 = 0x001B_202B;
-const COLOR_WAIT_CARD_BORDER: u32 = 0x0034_3D4F;
-const COLOR_HUD_BG: u32 = 0x0010_1622;
-const COLOR_HUD_BORDER: u32 = 0x0038_4E6C;
-const COLOR_EMU_PANEL_BG: u32 = 0x0016_1B24;
-const COLOR_EMU_PANEL_BORDER: u32 = 0x003B_4559;
-const COLOR_EMU_ROW_BG: u32 = 0x001E_2430;
-const COLOR_EMU_ROW_HOVER: u32 = 0x0028_3040;
-const COLOR_EMU_ROW_SEL: u32 = 0x0022_4060;
-const COLOR_EMU_BADGE_READY: u32 = 0x0043_A067;
-const COLOR_EMU_BADGE_MISSING: u32 = 0x00D0_8770;
-const COLOR_EMU_STOP_BG: u32 = 0x005A_262E;
-const COLOR_EMU_STOP_HOVER: u32 = 0x0075_323D;
-const COLOR_EMU_STOP_BORDER: u32 = 0x00BF_616A;
+/// Visual theme for the native `vm-ui` desktop window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UiTheme {
+    /// Classic 2020 light gray desktop theme (VirtualBox 6 / VMware 16 / Windows 10 style).
+    #[default]
+    ClassicLight,
+    /// Classic 2020 neutral dark gray desktop theme (VS Code / Windows 10 Dark style).
+    ClassicDark,
+}
+
+impl UiTheme {
+    /// Toggles between [`UiTheme::ClassicLight`] and [`UiTheme::ClassicDark`].
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::ClassicLight => Self::ClassicDark,
+            Self::ClassicDark => Self::ClassicLight,
+        }
+    }
+
+    /// Toolbar button label showing the opposite theme to switch into.
+    pub fn toggle_label(self) -> &'static str {
+        match self {
+            Self::ClassicLight => "Dark",
+            Self::ClassicDark => "Light",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ThemePalette {
+    toolbar_bg: u32,
+    toolbar_border: u32,
+    divider: u32,
+
+    btn_bg: u32,
+    btn_hover: u32,
+    btn_pressed: u32,
+    btn_text: u32,
+
+    btn_net_bg: u32,
+    btn_net_hover: u32,
+    btn_net_text: u32,
+
+    btn_active_bg: u32,
+    btn_active_hover: u32,
+    btn_active_text: u32,
+
+    btn_warn_bg: u32,
+    btn_warn_hover: u32,
+    btn_warn_text: u32,
+
+    btn_stop_bg: u32,
+    btn_stop_hover: u32,
+    btn_stop_text: u32,
+
+    statusbar_bg: u32,
+    statusbar_border: u32,
+
+    text_primary: u32,
+    text_muted: u32,
+    text_accent: u32,
+
+    wait_bg: u32,
+    card_bg: u32,
+    card_border: u32,
+
+    hud_bg: u32,
+    hud_border: u32,
+
+    emu_panel_bg: u32,
+    emu_panel_border: u32,
+    emu_header_bg: u32,
+    emu_row_bg: u32,
+    emu_row_hover: u32,
+    emu_row_sel: u32,
+    emu_row_sel_text: u32,
+    emu_badge_ready: u32,
+    emu_badge_missing: u32,
+}
+
+const PALETTE_LIGHT: ThemePalette = ThemePalette {
+    toolbar_bg: 0x00F6_F7F9,
+    toolbar_border: 0x00D8_DDE4,
+    divider: 0x00D8_DDE4,
+
+    btn_bg: 0x00E2_E6ED,
+    btn_hover: 0x00D4_DBE4,
+    btn_pressed: 0x00C7_D0DC,
+    btn_text: 0x001F_2328,
+
+    btn_net_bg: 0x001F_883D,
+    btn_net_hover: 0x0018_7232,
+    btn_net_text: 0x00FF_FFFF,
+
+    btn_active_bg: 0x000B_66C3,
+    btn_active_hover: 0x0008_55A3,
+    btn_active_text: 0x00FF_FFFF,
+
+    btn_warn_bg: 0x00F0_BE38,
+    btn_warn_hover: 0x00E2_AE24,
+    btn_warn_text: 0x001F_1A06,
+
+    btn_stop_bg: 0x00CF_333A,
+    btn_stop_hover: 0x00B6_282F,
+    btn_stop_text: 0x00FF_FFFF,
+
+    statusbar_bg: 0x00F6_F7F9,
+    statusbar_border: 0x00D8_DDE4,
+
+    text_primary: 0x001F_2328,
+    text_muted: 0x0055_5E6B,
+    text_accent: 0x000B_66C3,
+
+    wait_bg: 0x00F4_F5F7,
+    card_bg: 0x00FF_FFFF,
+    card_border: 0x00D8_DDE4,
+
+    hud_bg: 0x00FF_FFFF,
+    hud_border: 0x00CC_D2DC,
+
+    emu_panel_bg: 0x00FF_FFFF,
+    emu_panel_border: 0x00D4_DAE2,
+    emu_header_bg: 0x00F6_F7F9,
+    emu_row_bg: 0x00FF_FFFF,
+    emu_row_hover: 0x00EC_F0F5,
+    emu_row_sel: 0x00E2_EEFA,
+    emu_row_sel_text: 0x0008_55A3,
+    emu_badge_ready: 0x001F_883D,
+    emu_badge_missing: 0x00A6_6C00,
+};
+
+const PALETTE_DARK: ThemePalette = ThemePalette {
+    toolbar_bg: 0x0022_2225,
+    toolbar_border: 0x0038_383F,
+    divider: 0x0038_383F,
+
+    btn_bg: 0x0036_363D,
+    btn_hover: 0x0044_444D,
+    btn_pressed: 0x0051_515C,
+    btn_text: 0x00E8_EAEE,
+
+    btn_net_bg: 0x0024_8440,
+    btn_net_hover: 0x002B_984B,
+    btn_net_text: 0x00FF_FFFF,
+
+    btn_active_bg: 0x0018_77C9,
+    btn_active_hover: 0x0021_87DF,
+    btn_active_text: 0x00FF_FFFF,
+
+    btn_warn_bg: 0x00D4_A226,
+    btn_warn_hover: 0x00E2_B032,
+    btn_warn_text: 0x0016_1204,
+
+    btn_stop_bg: 0x00C6_3B42,
+    btn_stop_hover: 0x00D8_474E,
+    btn_stop_text: 0x00FF_FFFF,
+
+    statusbar_bg: 0x0022_2225,
+    statusbar_border: 0x0038_383F,
+
+    text_primary: 0x00E4_E6EA,
+    text_muted: 0x00A6_ACB5,
+    text_accent: 0x0066_B3F2,
+
+    wait_bg: 0x001D_1D1F,
+    card_bg: 0x0025_2529,
+    card_border: 0x0038_383F,
+
+    hud_bg: 0x0025_2529,
+    hud_border: 0x0044_444C,
+
+    emu_panel_bg: 0x0025_2529,
+    emu_panel_border: 0x003C_3C44,
+    emu_header_bg: 0x002B_2B30,
+    emu_row_bg: 0x0025_2529,
+    emu_row_hover: 0x0032_3238,
+    emu_row_sel: 0x001C_3347,
+    emu_row_sel_text: 0x0085_C5FA,
+    emu_badge_ready: 0x003E_AD5D,
+    emu_badge_missing: 0x00E2_B032,
+};
+
+fn palette_for(theme: UiTheme) -> &'static ThemePalette {
+    match theme {
+        UiTheme::ClassicLight => &PALETTE_LIGHT,
+        UiTheme::ClassicDark => &PALETTE_DARK,
+    }
+}
+
+// Default (Classic Light) reference constants used by unit tests.
+#[cfg(test)]
+const COLOR_TOOLBAR_BG: u32 = PALETTE_LIGHT.toolbar_bg;
+#[cfg(test)]
+const COLOR_TOOLBAR_BORDER: u32 = PALETTE_LIGHT.toolbar_border;
+#[cfg(test)]
+const COLOR_BTN_NET_ON_BORDER: u32 = PALETTE_LIGHT.btn_net_bg;
+#[cfg(test)]
+const COLOR_TEXT_PRIMARY: u32 = PALETTE_LIGHT.text_primary;
+#[cfg(test)]
+const COLOR_TEXT_ACCENT: u32 = PALETTE_LIGHT.text_accent;
+#[cfg(test)]
+const COLOR_HUD_BORDER: u32 = PALETTE_LIGHT.hud_border;
+#[cfg(test)]
+const COLOR_EMU_BADGE_READY: u32 = PALETTE_LIGHT.emu_badge_ready;
+#[cfg(test)]
+const COLOR_EMU_BADGE_MISSING: u32 = PALETTE_LIGHT.emu_badge_missing;
 
 const FONT_GLYPH_W: u32 = 5;
 const FONT_GLYPH_H: u32 = 7;
@@ -78,6 +256,7 @@ pub enum ToolbarAction {
     ToggleHud,
     ToggleFullscreen,
     ToggleEmulatorsMenu,
+    ToggleTheme,
 }
 
 /// Rectangle and action for a clickable toolbar button.
@@ -114,11 +293,14 @@ pub struct ViewportRect {
 pub struct CanvasRenderOptions {
     pub is_fullscreen: bool,
     pub show_toolbar: bool,
+    pub show_statusbar: bool,
+    pub theme: UiTheme,
     pub scale_mode: ScaleMode,
     pub input_captured: bool,
     pub show_hud: bool,
     pub show_emulators_menu: bool,
     pub emulator_active: bool,
+    pub pressed_action: Option<ToolbarAction>,
     pub fps: f64,
     pub toast_message: Option<String>,
 }
@@ -128,63 +310,64 @@ impl Default for CanvasRenderOptions {
         Self {
             is_fullscreen: false,
             show_toolbar: true,
+            show_statusbar: false,
+            theme: UiTheme::ClassicLight,
             scale_mode: ScaleMode::Fit,
             input_captured: false,
             show_hud: false,
             show_emulators_menu: false,
             emulator_active: false,
+            pressed_action: None,
             fps: 0.0,
             toast_message: None,
         }
     }
 }
 
-/// Computes the toolbar button rectangles and labels for the current UI state.
-pub fn compute_toolbar_layout_ex(
+/// Indices after which a thin 1px vertical separator is drawn in the toolbar.
+const TOOLBAR_SEP_AFTER: [usize; 3] = [1, 3, 8];
+const TOOLBAR_SEP_EXTRA: u32 = 7;
+
+/// Computes the toolbar button rectangles and labels for the current UI state (with theme button).
+pub fn compute_toolbar_layout_themed(
     net_enabled: bool,
     scale_mode: ScaleMode,
     input_captured: bool,
     show_hud: bool,
     is_fullscreen: bool,
-) -> [(ToolbarButtonRect, &'static str); 10] {
-    let labels_and_actions: [(&'static str, ToolbarAction); 10] = [
-        ("F5 Snap", ToolbarAction::Vm(ControlAction::SaveSnapshot)),
-        ("F6 Load", ToolbarAction::Vm(ControlAction::LoadSnapshot)),
+    theme: UiTheme,
+) -> [(ToolbarButtonRect, &'static str); 11] {
+    let labels_and_actions: [(&'static str, ToolbarAction); 11] = [
+        ("Snap", ToolbarAction::Vm(ControlAction::SaveSnapshot)),
+        ("Load", ToolbarAction::Vm(ControlAction::LoadSnapshot)),
         (
-            if net_enabled {
-                "F7 Net:ON"
-            } else {
-                "F7 Net:OFF"
-            },
+            if net_enabled { "Net:ON" } else { "Net:OFF" },
             ToolbarAction::Vm(ControlAction::ToggleNetwork),
         ),
-        ("F8 Reset", ToolbarAction::Vm(ControlAction::Reset)),
+        ("Reset", ToolbarAction::Vm(ControlAction::Reset)),
         (scale_mode.label(), ToolbarAction::CycleScaleMode),
         (
             if input_captured { "Grab:ON" } else { "Grab" },
             ToolbarAction::ToggleCapture,
         ),
-        ("F12 PNG", ToolbarAction::Screenshot),
+        ("PNG", ToolbarAction::Screenshot),
         (
             if show_hud { "HUD:ON" } else { "HUD" },
             ToolbarAction::ToggleHud,
         ),
         (
-            if is_fullscreen {
-                "F11 Exit"
-            } else {
-                "F11 Full"
-            },
+            if is_fullscreen { "Exit" } else { "Full" },
             ToolbarAction::ToggleFullscreen,
         ),
         ("Emulators", ToolbarAction::ToggleEmulatorsMenu),
+        (theme.toggle_label(), ToolbarAction::ToggleTheme),
     ];
 
-    let mut x: u32 = 6;
-    let y: u32 = 4;
-    let height: u32 = 20;
-    let pad_x: u32 = 5;
-    let gap: u32 = 4;
+    let mut x: u32 = 8;
+    let y: u32 = 5;
+    let height: u32 = 22;
+    let pad_x: u32 = 8;
+    let gap: u32 = 5;
 
     let mut result = [
         (
@@ -197,7 +380,7 @@ pub fn compute_toolbar_layout_ex(
             },
             "",
         );
-        10
+        11
     ];
 
     for (idx, &(label, action)) in labels_and_actions.iter().enumerate() {
@@ -214,14 +397,65 @@ pub fn compute_toolbar_layout_ex(
             label,
         );
         x = x.saturating_add(width + gap);
+        if TOOLBAR_SEP_AFTER.contains(&idx) {
+            x = x.saturating_add(TOOLBAR_SEP_EXTRA);
+        }
     }
 
     result
 }
 
+/// Computes the toolbar button rectangles and labels for the current UI state.
+pub fn compute_toolbar_layout_ex(
+    net_enabled: bool,
+    scale_mode: ScaleMode,
+    input_captured: bool,
+    show_hud: bool,
+    is_fullscreen: bool,
+) -> [(ToolbarButtonRect, &'static str); 11] {
+    compute_toolbar_layout_themed(
+        net_enabled,
+        scale_mode,
+        input_captured,
+        show_hud,
+        is_fullscreen,
+        UiTheme::ClassicLight,
+    )
+}
+
 /// Computes the toolbar button rectangles using default windowed display options.
-pub fn compute_toolbar_layout(net_enabled: bool) -> [(ToolbarButtonRect, &'static str); 10] {
+pub fn compute_toolbar_layout(net_enabled: bool) -> [(ToolbarButtonRect, &'static str); 11] {
     compute_toolbar_layout_ex(net_enabled, ScaleMode::Fit, false, false, false)
+}
+
+/// Hit-tests pixel `(x, y)` against the top control toolbar (including theme toggle).
+pub fn hit_test_toolbar_themed(
+    x: u32,
+    y: u32,
+    net_enabled: bool,
+    scale_mode: ScaleMode,
+    input_captured: bool,
+    show_hud: bool,
+    is_fullscreen: bool,
+    theme: UiTheme,
+) -> Option<ToolbarAction> {
+    if y >= TOOLBAR_HEIGHT {
+        return None;
+    }
+    let layout = compute_toolbar_layout_themed(
+        net_enabled,
+        scale_mode,
+        input_captured,
+        show_hud,
+        is_fullscreen,
+        theme,
+    );
+    for (rect, _) in layout {
+        if rect.contains(x, y) {
+            return Some(rect.action);
+        }
+    }
+    None
 }
 
 /// Hit-tests pixel `(x, y)` against the top control toolbar.
@@ -234,22 +468,16 @@ pub fn hit_test_toolbar_ex(
     show_hud: bool,
     is_fullscreen: bool,
 ) -> Option<ToolbarAction> {
-    if y >= TOOLBAR_HEIGHT {
-        return None;
-    }
-    let layout = compute_toolbar_layout_ex(
+    hit_test_toolbar_themed(
+        x,
+        y,
         net_enabled,
         scale_mode,
         input_captured,
         show_hud,
         is_fullscreen,
-    );
-    for (rect, _) in layout {
-        if rect.contains(x, y) {
-            return Some(rect.action);
-        }
-    }
-    None
+        UiTheme::ClassicLight,
+    )
 }
 
 /// Hit-tests pixel `(x, y)` against the top control toolbar using default windowed options.
@@ -257,19 +485,19 @@ pub fn hit_test_toolbar(x: u32, y: u32, net_enabled: bool) -> Option<ToolbarActi
     hit_test_toolbar_ex(x, y, net_enabled, ScaleMode::Fit, false, false, false)
 }
 
-/// Computes the destination rectangle for the guest framebuffer within the host canvas.
-///
-/// `top_inset` is `TOOLBAR_HEIGHT` in windowed mode and `0` in pure fullscreen mode.
-pub fn compute_viewport_rect(
+/// Computes the destination rectangle for the guest framebuffer within the host canvas,
+/// reserving `top_inset` at the top and `bottom_inset` at the bottom.
+pub fn compute_viewport_rect_ex(
     win_width: u32,
     win_height: u32,
     top_inset: u32,
+    bottom_inset: u32,
     fb_width: u32,
     fb_height: u32,
     scale_mode: ScaleMode,
 ) -> Option<ViewportRect> {
     let avail_w = win_width;
-    let avail_h = win_height.saturating_sub(top_inset);
+    let avail_h = win_height.saturating_sub(top_inset.saturating_add(bottom_inset));
     if avail_w == 0 || avail_h == 0 || fb_width == 0 || fb_height == 0 {
         return None;
     }
@@ -310,9 +538,24 @@ pub fn compute_viewport_rect(
     }
 }
 
+/// Computes the destination rectangle for the guest framebuffer within the host canvas.
+///
+/// `top_inset` is `TOOLBAR_HEIGHT` in windowed mode and `0` in pure fullscreen mode.
+pub fn compute_viewport_rect(
+    win_width: u32,
+    win_height: u32,
+    top_inset: u32,
+    fb_width: u32,
+    fb_height: u32,
+    scale_mode: ScaleMode,
+) -> Option<ViewportRect> {
+    compute_viewport_rect_ex(win_width, win_height, top_inset, 0, fb_width, fb_height, scale_mode)
+}
+
 /// Maps host window physical cursor coordinates to guest framebuffer absolute coordinates,
-/// accounting for fullscreen mode, toolbar visibility, and active [`ScaleMode`].
-pub fn map_cursor_to_guest_ex(
+/// accounting for fullscreen mode, toolbar visibility, optional bottom status bar, and active [`ScaleMode`].
+#[allow(clippy::too_many_arguments)]
+pub fn map_cursor_to_guest_with_insets(
     cursor_x: f64,
     cursor_y: f64,
     win_width: u32,
@@ -321,14 +564,29 @@ pub fn map_cursor_to_guest_ex(
     fb_height: u32,
     is_fullscreen: bool,
     toolbar_visible: bool,
+    statusbar_visible: bool,
     scale_mode: ScaleMode,
 ) -> Option<(u32, u32, u32, u32)> {
     if toolbar_visible && cursor_y < TOOLBAR_HEIGHT as f64 {
         return None;
     }
+    let bottom_inset = if statusbar_visible && !is_fullscreen {
+        STATUSBAR_HEIGHT
+    } else {
+        0
+    };
+    if bottom_inset > 0 && cursor_y >= win_height.saturating_sub(bottom_inset) as f64 {
+        return None;
+    }
     let top_inset = if is_fullscreen { 0 } else { TOOLBAR_HEIGHT };
-    let vp = compute_viewport_rect(
-        win_width, win_height, top_inset, fb_width, fb_height, scale_mode,
+    let vp = compute_viewport_rect_ex(
+        win_width,
+        win_height,
+        top_inset,
+        bottom_inset,
+        fb_width,
+        fb_height,
+        scale_mode,
     )?;
 
     let rel_x = (cursor_x - vp.x as f64).clamp(0.0, (vp.width - 1) as f64);
@@ -354,6 +612,34 @@ pub fn map_cursor_to_guest_ex(
     };
 
     Some((gx, gy, max_x, max_y))
+}
+
+/// Maps host window physical cursor coordinates to guest framebuffer absolute coordinates,
+/// accounting for fullscreen mode, toolbar visibility, and active [`ScaleMode`].
+#[allow(clippy::too_many_arguments)]
+pub fn map_cursor_to_guest_ex(
+    cursor_x: f64,
+    cursor_y: f64,
+    win_width: u32,
+    win_height: u32,
+    fb_width: u32,
+    fb_height: u32,
+    is_fullscreen: bool,
+    toolbar_visible: bool,
+    scale_mode: ScaleMode,
+) -> Option<(u32, u32, u32, u32)> {
+    map_cursor_to_guest_with_insets(
+        cursor_x,
+        cursor_y,
+        win_width,
+        win_height,
+        fb_width,
+        fb_height,
+        is_fullscreen,
+        toolbar_visible,
+        false,
+        scale_mode,
+    )
 }
 
 /// Maps host window physical cursor coordinates to guest framebuffer absolute coordinates
@@ -395,7 +681,11 @@ pub fn render_canvas_ex(
     }
 
     let top_inset = if opts.is_fullscreen { 0 } else { TOOLBAR_HEIGHT };
-    let view_h = height.saturating_sub(top_inset);
+    let show_status = opts.show_statusbar
+        && !opts.is_fullscreen
+        && height > top_inset.saturating_add(STATUSBAR_HEIGHT + 16);
+    let bottom_inset = if show_status { STATUSBAR_HEIGHT } else { 0 };
+    let view_h = height.saturating_sub(top_inset.saturating_add(bottom_inset));
 
     if view_h > 0 {
         match framebuffer {
@@ -405,28 +695,49 @@ pub fn render_canvas_ex(
                     && fb.pixels.len()
                         >= (fb.width as usize).saturating_mul(fb.height as usize) =>
             {
-                blit_guest_framebuffer_ex(canvas, width, height, top_inset, fb, opts.scale_mode);
+                blit_guest_framebuffer_with_insets(
+                    canvas,
+                    width,
+                    height,
+                    top_inset,
+                    bottom_inset,
+                    fb,
+                    opts.scale_mode,
+                );
             }
             _ => {
-                render_waiting_screen_ex(canvas, width, height, top_inset, status);
+                render_waiting_screen_themed(
+                    canvas,
+                    width,
+                    height,
+                    top_inset,
+                    bottom_inset,
+                    status,
+                    opts.theme,
+                );
             }
         }
     }
 
-    // Optional corner Performance HUD overlay (bottom-right so it never clashes with top HUD bar).
+    if show_status {
+        render_statusbar(canvas, width, height, status, opts);
+    }
+
+    // Optional corner Performance HUD overlay (bottom-right above status bar).
     if opts.show_hud {
         let fb_dims = framebuffer.map(|fb| (fb.width, fb.height));
-        render_perf_hud(canvas, width, height, status, fb_dims, opts);
+        render_perf_hud(canvas, width, height, bottom_inset, status, fb_dims, opts);
     }
 
     // In windowed mode the toolbar occupies top `TOOLBAR_HEIGHT`; in fullscreen it overlays on hover.
     if opts.show_toolbar {
         render_toolbar_ex(canvas, width, height, status, hovered_action, opts);
     } else if opts.is_fullscreen {
-        // Subtle 2px accent hint at top-center indicating the auto-hide HUD bar.
-        let pill_w = 64u32.min(width);
+        let pal = palette_for(opts.theme);
+        // Simple flat top-center hint bar indicating the auto-hide fullscreen toolbar.
+        let pill_w = 68u32.min(width);
         let pill_x = width.saturating_sub(pill_w) / 2;
-        fill_rect(canvas, width, height, pill_x, 0, pill_w, 2, COLOR_BTN_ACTIVE_BORDER);
+        fill_rect(canvas, width, height, pill_x, 0, pill_w, 3, pal.btn_active_bg);
     }
 }
 
@@ -442,13 +753,14 @@ pub fn render_canvas(
     let opts = CanvasRenderOptions {
         is_fullscreen: false,
         show_toolbar: true,
+        show_statusbar: false,
         scale_mode: ScaleMode::Fill,
         ..CanvasRenderOptions::default()
     };
     render_canvas_ex(canvas, width, height, framebuffer, status, hovered_action, &opts);
 }
 
-/// Renders the 28px top control toolbar and right-aligned status bar into `canvas`.
+/// Renders the 32px simple flat 2020 top control toolbar into `canvas`.
 pub fn render_toolbar_ex(
     canvas: &mut [u32],
     width: u32,
@@ -457,127 +769,188 @@ pub fn render_toolbar_ex(
     hovered_action: Option<ToolbarAction>,
     opts: &CanvasRenderOptions,
 ) {
+    let pal = palette_for(opts.theme);
     let bar_h = height.min(TOOLBAR_HEIGHT);
-    fill_rect(canvas, width, height, 0, 0, width, bar_h, COLOR_TOOLBAR_BG);
-    if bar_h > 0 {
-        fill_rect(
-            canvas,
-            width,
-            height,
-            0,
-            bar_h - 1,
-            width,
-            1,
-            COLOR_TOOLBAR_BORDER,
-        );
+    if bar_h == 0 {
+        return;
     }
 
-    let layout = compute_toolbar_layout_ex(
+    fill_rect(canvas, width, height, 0, 0, width, bar_h, pal.toolbar_bg);
+    if bar_h >= 2 {
+        fill_rect(canvas, width, height, 0, bar_h - 1, width, 1, pal.toolbar_border);
+    }
+
+    let layout = compute_toolbar_layout_themed(
         status.net_enabled,
         opts.scale_mode,
         opts.input_captured,
         opts.show_hud,
         opts.is_fullscreen,
+        opts.theme,
     );
     let mut buttons_right: u32 = 0;
 
-    for (rect, label) in layout {
+    for (idx, (rect, label)) in layout.iter().enumerate() {
         if rect.x >= width {
             break;
         }
         buttons_right = buttons_right.max(rect.x.saturating_add(rect.width));
         let is_hovered = hovered_action == Some(rect.action);
+        let is_pressed = opts.pressed_action == Some(rect.action);
         let is_net_on =
             rect.action == ToolbarAction::Vm(ControlAction::ToggleNetwork) && status.net_enabled;
         let is_active = (rect.action == ToolbarAction::ToggleFullscreen && opts.is_fullscreen)
             || (rect.action == ToolbarAction::ToggleHud && opts.show_hud)
             || (rect.action == ToolbarAction::ToggleEmulatorsMenu
                 && (opts.show_emulators_menu || opts.emulator_active));
-        let is_warn = rect.action == ToolbarAction::ToggleCapture && opts.input_captured;
+        let is_warn = (rect.action == ToolbarAction::ToggleCapture && opts.input_captured)
+            || rect.action == ToolbarAction::Vm(ControlAction::Reset);
 
-        let (bg, border) = if is_net_on {
+        let (bg, fg) = if is_net_on {
             (
-                if is_hovered {
-                    COLOR_BTN_NET_ON_HOVER
-                } else {
-                    COLOR_BTN_NET_ON_BG
-                },
-                COLOR_BTN_NET_ON_BORDER,
+                if is_hovered { pal.btn_net_hover } else { pal.btn_net_bg },
+                pal.btn_net_text,
             )
         } else if is_warn {
             (
-                if is_hovered {
-                    COLOR_BTN_WARN_HOVER
-                } else {
-                    COLOR_BTN_WARN_BG
-                },
-                COLOR_BTN_WARN_BORDER,
+                if is_hovered { pal.btn_warn_hover } else { pal.btn_warn_bg },
+                pal.btn_warn_text,
             )
         } else if is_active {
             (
-                if is_hovered {
-                    COLOR_BTN_ACTIVE_HOVER
-                } else {
-                    COLOR_BTN_ACTIVE_BG
-                },
-                COLOR_BTN_ACTIVE_BORDER,
+                if is_hovered { pal.btn_active_hover } else { pal.btn_active_bg },
+                pal.btn_active_text,
             )
+        } else if is_pressed {
+            (pal.btn_pressed, pal.btn_text)
         } else {
             (
-                if is_hovered {
-                    COLOR_BTN_HOVER
-                } else {
-                    COLOR_BTN_BG
-                },
-                COLOR_BTN_BORDER,
+                if is_hovered { pal.btn_hover } else { pal.btn_bg },
+                pal.btn_text,
             )
         };
 
-        fill_rect(
-            canvas,
-            width,
-            height,
-            rect.x,
-            rect.y,
-            rect.width,
-            rect.height,
-            bg,
-        );
-        stroke_rect(
-            canvas,
-            width,
-            height,
-            rect.x,
-            rect.y,
-            rect.width,
-            rect.height,
-            border,
-        );
+        draw_flat_button(canvas, width, height, rect.x, rect.y, rect.width, rect.height, bg);
 
         let text_w = measure_text_width(label, 1);
         let tx = rect.x + rect.width.saturating_sub(text_w) / 2;
         let ty = rect.y + rect.height.saturating_sub(FONT_GLYPH_H) / 2;
-        draw_text(canvas, width, height, tx, ty, label, COLOR_TEXT_PRIMARY, 1);
+        draw_text(canvas, width, height, tx, ty, label, fg, 1);
+
+        // Simple thin 1px vertical separator between toolbar groups.
+        if TOOLBAR_SEP_AFTER.contains(&idx) {
+            let sep_x = rect.x.saturating_add(rect.width + 6);
+            if sep_x + 1 < width {
+                fill_rect(canvas, width, height, sep_x, 7, 1, bar_h.saturating_sub(14), pal.divider);
+            }
+        }
     }
 
-    // Right-aligned status text: optional toast message + RAM + MIPS.
-    let status_text = format_status_text(status, opts.toast_message.as_deref());
-    let min_x = buttons_right.saturating_add(10);
-    let right_pad: u32 = 8;
-    if width > min_x + right_pad {
-        let avail_w = width - min_x - right_pad;
-        let max_chars = (avail_w / FONT_CHAR_STEP) as usize;
-        let display = truncate_text(&status_text, max_chars);
-        if !display.is_empty() {
-            let tw = measure_text_width(&display, 1);
-            let tx = width.saturating_sub(right_pad + tw).max(min_x);
-            let ty = bar_h.saturating_sub(FONT_GLYPH_H) / 2;
-            draw_text(canvas, width, height, tx, ty, &display, COLOR_TEXT_MUTED, 1);
+    // Right-aligned compact status text when the bottom status bar is not shown (e.g. fullscreen HUD).
+    if !opts.show_statusbar || opts.is_fullscreen {
+        let status_text = format_status_text(status, opts.toast_message.as_deref());
+        let min_x = buttons_right.saturating_add(10);
+        let right_pad: u32 = 8;
+        if width > min_x + right_pad {
+            let avail_w = width - min_x - right_pad;
+            let max_chars = (avail_w / FONT_CHAR_STEP) as usize;
+            let display = truncate_text(&status_text, max_chars);
+            if !display.is_empty() {
+                let tw = measure_text_width(&display, 1);
+                let tx = width.saturating_sub(right_pad + tw).max(min_x);
+                let ty = bar_h.saturating_sub(FONT_GLYPH_H) / 2;
+                draw_text(canvas, width, height, tx, ty, &display, pal.text_muted, 1);
+            }
         }
     }
 }
 
-/// Renders the 28px top control toolbar using default windowed options.
+/// Renders the simple flat 2020 bottom status bar (22px).
+pub fn render_statusbar(
+    canvas: &mut [u32],
+    width: u32,
+    height: u32,
+    status: &UiStatus,
+    opts: &CanvasRenderOptions,
+) {
+    if height < STATUSBAR_HEIGHT || width < 40 {
+        return;
+    }
+    let pal = palette_for(opts.theme);
+    let y0 = height - STATUSBAR_HEIGHT;
+
+    fill_rect(canvas, width, height, 0, y0, width, STATUSBAR_HEIGHT, pal.statusbar_bg);
+    fill_rect(canvas, width, height, 0, y0, width, 1, pal.statusbar_border);
+
+    let ty = y0 + (STATUSBAR_HEIGHT.saturating_sub(FONT_GLYPH_H)) / 2;
+
+    let c_vm = format!("VM: {}", status.vm_name);
+    let c_ram = format!("RAM: {} MiB", status.ram_mb);
+    let c_cpu = format!("CPU: {}", status.cpu_mode);
+    let c_net = if status.net_enabled { "Net: ON" } else { "Net: Air-gap" };
+    let c_mips = format!("{:.1} MIPS", status.mips);
+    let c_scale = format!("Scale: {}", opts.scale_mode.label());
+
+    let cells: [(&str, u32); 6] = [
+        (&c_vm, pal.text_primary),
+        (&c_ram, pal.text_muted),
+        (&c_cpu, pal.text_muted),
+        (
+            c_net,
+            if status.net_enabled {
+                pal.emu_badge_ready
+            } else {
+                pal.text_muted
+            },
+        ),
+        (&c_mips, pal.text_muted),
+        (&c_scale, pal.text_muted),
+    ];
+
+    let mut cx: u32 = 8;
+    for (text, txt_color) in cells {
+        let tw = measure_text_width(text, 1);
+        if cx + tw + 12 > width {
+            break;
+        }
+        draw_text(canvas, width, height, cx, ty, text, txt_color, 1);
+        cx += tw + 9;
+        if cx + 4 < width {
+            fill_rect(canvas, width, height, cx, y0 + 5, 1, STATUSBAR_HEIGHT - 10, pal.divider);
+            cx += 9;
+        }
+    }
+
+    let right_msg = opts
+        .toast_message
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            if status.last_message.is_empty() {
+                None
+            } else {
+                Some(status.last_message.as_str())
+            }
+        })
+        .unwrap_or("F5 Snap | F6 Load | F7 Net | F11 Full");
+
+    let right_pad = 8u32;
+    if width > cx + right_pad + 24 {
+        let avail = width - cx - right_pad;
+        let max_chars = (avail / FONT_CHAR_STEP) as usize;
+        let disp = truncate_text(right_msg, max_chars);
+        let tw = measure_text_width(&disp, 1);
+        let rx = width.saturating_sub(right_pad + tw).max(cx);
+        let color = if opts.toast_message.is_some() || !status.last_message.is_empty() {
+            pal.text_accent
+        } else {
+            pal.text_muted
+        };
+        draw_text(canvas, width, height, rx, ty, &disp, color, 1);
+    }
+}
+
+/// Renders the 32px top control toolbar using default windowed options.
 pub fn render_toolbar(
     canvas: &mut [u32],
     width: u32,
@@ -622,24 +995,32 @@ fn truncate_text(s: &str, max_chars: usize) -> String {
     out
 }
 
-/// Blits the guest `Framebuffer` into the viewport below `top_inset` respecting `scale_mode`.
-pub fn blit_guest_framebuffer_ex(
+/// Blits the guest `Framebuffer` into the viewport between `top_inset` and `bottom_inset` respecting `scale_mode`.
+pub fn blit_guest_framebuffer_with_insets(
     canvas: &mut [u32],
     width: u32,
     height: u32,
     top_inset: u32,
+    bottom_inset: u32,
     fb: &Framebuffer,
     scale_mode: ScaleMode,
 ) {
-    let Some(vp) = compute_viewport_rect(width, height, top_inset, fb.width, fb.height, scale_mode)
-    else {
+    let Some(vp) = compute_viewport_rect_ex(
+        width,
+        height,
+        top_inset,
+        bottom_inset,
+        fb.width,
+        fb.height,
+        scale_mode,
+    ) else {
         return;
     };
 
-    let avail_h = height.saturating_sub(top_inset);
+    let avail_h = height.saturating_sub(top_inset.saturating_add(bottom_inset));
     if vp.x > 0 || vp.y > top_inset || vp.width < width || vp.height < avail_h {
-        // Fill letterbox / pillarbox area with black.
-        fill_rect(canvas, width, height, 0, top_inset, width, avail_h, 0x0000_0000);
+        // Fill letterbox / pillarbox area with crisp classic dark stage charcoal.
+        fill_rect(canvas, width, height, 0, top_inset, width, avail_h, 0x0014_171C);
     }
 
     let canvas_w = width as usize;
@@ -677,6 +1058,18 @@ pub fn blit_guest_framebuffer_ex(
     }
 }
 
+/// Blits the guest `Framebuffer` into the viewport below `top_inset` respecting `scale_mode`.
+pub fn blit_guest_framebuffer_ex(
+    canvas: &mut [u32],
+    width: u32,
+    height: u32,
+    top_inset: u32,
+    fb: &Framebuffer,
+    scale_mode: ScaleMode,
+) {
+    blit_guest_framebuffer_with_insets(canvas, width, height, top_inset, 0, fb, scale_mode);
+}
+
 /// Blits the guest `Framebuffer` into the area below [`TOOLBAR_HEIGHT`] using stretch fill.
 pub fn blit_guest_framebuffer(canvas: &mut [u32], width: u32, height: u32, fb: &Framebuffer) {
     blit_guest_framebuffer_ex(canvas, width, height, TOOLBAR_HEIGHT, fb, ScaleMode::Fill);
@@ -686,10 +1079,12 @@ fn render_perf_hud(
     canvas: &mut [u32],
     width: u32,
     height: u32,
+    bottom_inset: u32,
     status: &UiStatus,
     fb_dims: Option<(u32, u32)>,
     opts: &CanvasRenderOptions,
 ) {
+    let pal = palette_for(opts.theme);
     let res_str = match fb_dims {
         Some((fw, fh)) => format!("{fw}x{fh}"),
         None => "idle".to_string(),
@@ -708,24 +1103,24 @@ fn render_perf_hud(
     );
 
     let max_text_w = measure_text_width(&line1, 1).max(measure_text_width(&line2, 1));
-    let box_w = max_text_w + 16;
-    let box_h = 30u32;
-    if width < box_w + 16 || height < box_h + TOOLBAR_HEIGHT + 16 {
+    let box_w = max_text_w + 18;
+    let box_h = 32u32;
+    if width < box_w + 16 || height < box_h + TOOLBAR_HEIGHT + bottom_inset + 16 {
         return;
     }
 
     let bx = width - box_w - 10;
-    let by = height - box_h - 10;
-    fill_rect(canvas, width, height, bx, by, box_w, box_h, COLOR_HUD_BG);
-    stroke_rect(canvas, width, height, bx, by, box_w, box_h, COLOR_HUD_BORDER);
+    let by = height - bottom_inset - box_h - 10;
+    fill_rect(canvas, width, height, bx, by, box_w, box_h, pal.hud_bg);
+    stroke_rect(canvas, width, height, bx, by, box_w, box_h, pal.hud_border);
     draw_text(
         canvas,
         width,
         height,
         bx + 8,
-        by + 6,
+        by + 7,
         &line1,
-        COLOR_TEXT_ACCENT,
+        pal.text_accent,
         1,
     );
     draw_text(
@@ -733,16 +1128,24 @@ fn render_perf_hud(
         width,
         height,
         bx + 8,
-        by + 17,
+        by + 18,
         &line2,
-        COLOR_TEXT_MUTED,
+        pal.text_muted,
         1,
     );
 }
 
 /// Renders the idle waiting screen shown before the guest initializes `virtio-gpu`.
 pub fn render_waiting_screen(canvas: &mut [u32], width: u32, height: u32, status: &UiStatus) {
-    render_waiting_screen_ex(canvas, width, height, TOOLBAR_HEIGHT, status);
+    render_waiting_screen_themed(
+        canvas,
+        width,
+        height,
+        TOOLBAR_HEIGHT,
+        0,
+        status,
+        UiTheme::ClassicLight,
+    );
 }
 
 fn render_waiting_screen_ex(
@@ -752,7 +1155,28 @@ fn render_waiting_screen_ex(
     top_inset: u32,
     status: &UiStatus,
 ) {
-    let view_h = height.saturating_sub(top_inset);
+    render_waiting_screen_themed(
+        canvas,
+        width,
+        height,
+        top_inset,
+        0,
+        status,
+        UiTheme::ClassicLight,
+    );
+}
+
+fn render_waiting_screen_themed(
+    canvas: &mut [u32],
+    width: u32,
+    height: u32,
+    top_inset: u32,
+    bottom_inset: u32,
+    status: &UiStatus,
+    theme: UiTheme,
+) {
+    let pal = palette_for(theme);
+    let view_h = height.saturating_sub(top_inset.saturating_add(bottom_inset));
     if width == 0 || view_h == 0 {
         return;
     }
@@ -765,7 +1189,7 @@ fn render_waiting_screen_ex(
         top_inset,
         width,
         view_h,
-        COLOR_WAIT_BG,
+        pal.wait_bg,
     );
 
     let title = "Hypermachine (IsoVM)";
@@ -779,49 +1203,23 @@ fn render_waiting_screen_ex(
     );
     let hints = "F5 Snap  F6 Load  F7 Net  F8 Reset  F11 Fullscreen  F12 PNG  R-Ctrl Grab";
 
-    let card_w = (measure_text_width(subtitle, 1) + 48)
-        .max(measure_text_width(&details, 1) + 48)
+    let card_w = (measure_text_width(subtitle, 1) + 56)
+        .max(measure_text_width(&details, 1) + 56)
         .max(measure_text_width(hints, 1) + 48)
         .min(width.saturating_sub(24));
-    let card_h: u32 = 124.min(view_h.saturating_sub(16));
+    let card_h: u32 = 128.min(view_h.saturating_sub(16));
 
-    if card_w >= 80 && card_h >= 60 {
+    if card_w >= 140 && card_h >= 84 {
         let card_x = width.saturating_sub(card_w) / 2;
         let card_y = top_inset + view_h.saturating_sub(card_h) / 2;
-        fill_rect(
-            canvas,
-            width,
-            height,
-            card_x,
-            card_y,
-            card_w,
-            card_h,
-            COLOR_WAIT_CARD_BG,
-        );
-        stroke_rect(
-            canvas,
-            width,
-            height,
-            card_x,
-            card_y,
-            card_w,
-            card_h,
-            COLOR_WAIT_CARD_BORDER,
-        );
+
+        // Clean flat card with thin 1px border (no drop shadow, no recessed boxes, no gradient titlebar).
+        fill_rect(canvas, width, height, card_x, card_y, card_w, card_h, pal.card_bg);
+        stroke_rect(canvas, width, height, card_x, card_y, card_w, card_h, pal.card_border);
 
         let title_w = measure_text_width(title, 2);
         let title_x = width.saturating_sub(title_w) / 2;
-        let title_y = card_y + 18;
-        draw_text(
-            canvas,
-            width,
-            height,
-            title_x,
-            title_y,
-            title,
-            COLOR_TEXT_ACCENT,
-            2,
-        );
+        draw_text(canvas, width, height, title_x, card_y + 18, title, pal.text_accent, 2);
 
         draw_centered_line(
             canvas,
@@ -829,20 +1227,39 @@ fn render_waiting_screen_ex(
             height,
             card_y + 46,
             subtitle,
-            COLOR_TEXT_PRIMARY,
+            pal.text_primary,
         );
         draw_centered_line(
             canvas,
             width,
             height,
-            card_y + 72,
+            card_y + 68,
             &details,
-            COLOR_TEXT_MUTED,
+            pal.text_muted,
         );
-        draw_centered_line(canvas, width, height, card_y + 96, hints, COLOR_TEXT_MUTED);
+
+        let footer_y = card_y + card_h.saturating_sub(28);
+        fill_rect(
+            canvas,
+            width,
+            height,
+            card_x + 1,
+            footer_y,
+            card_w.saturating_sub(2),
+            1,
+            pal.card_border,
+        );
+        draw_centered_line(
+            canvas,
+            width,
+            height,
+            footer_y + 10,
+            hints,
+            pal.text_muted,
+        );
     } else {
         let cy = top_inset + view_h.saturating_sub(FONT_GLYPH_H) / 2;
-        draw_centered_line(canvas, width, height, cy, subtitle, COLOR_TEXT_PRIMARY);
+        draw_centered_line(canvas, width, height, cy, subtitle, pal.text_primary);
     }
 }
 
@@ -850,6 +1267,21 @@ fn draw_centered_line(canvas: &mut [u32], width: u32, height: u32, y: u32, text:
     let tw = measure_text_width(text, 1);
     let x = width.saturating_sub(tw) / 2;
     draw_text(canvas, width, height, x, y, text, color, 1);
+}
+
+/// Draws a 100% uniform single-color flat button (same color edge to edge, no two-tone border).
+#[allow(clippy::too_many_arguments)]
+fn draw_flat_button(
+    canvas: &mut [u32],
+    canvas_w: u32,
+    canvas_h: u32,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    bg_color: u32,
+) {
+    fill_rect(canvas, canvas_w, canvas_h, x, y, w, h, bg_color);
 }
 
 fn fill_rect(
@@ -1299,27 +1731,36 @@ fn format_size_short(bytes: u64) -> String {
     }
 }
 
-/// Renders the dark-themed in-window Emulators menu overlay directly into the `softbuffer` canvas.
-pub fn render_emulators_menu(
+/// Renders the classic 2020 in-window Emulators desktop dialog into `canvas` using the selected [`UiTheme`].
+pub fn render_emulators_menu_themed(
     canvas: &mut [u32],
     width: u32,
     height: u32,
     top_inset: u32,
+    bottom_inset: u32,
     menu: &EmulatorMenuData,
     ui: &EmulatorsMenuUiState,
+    theme: UiTheme,
 ) {
     let expected = (width as usize).saturating_mul(height as usize);
     if width == 0 || height == 0 || canvas.len() < expected {
         return;
     }
-    let view_h = height.saturating_sub(top_inset);
-    fill_rect(canvas, width, height, 0, top_inset, width, view_h, COLOR_WAIT_BG);
+    let pal = palette_for(theme);
+    let view_h = height.saturating_sub(top_inset.saturating_add(bottom_inset));
+    fill_rect(canvas, width, height, 0, top_inset, width, view_h, pal.wait_bg);
 
-    let Some(layout) = compute_emulators_menu_layout(width, height, top_inset, menu, ui) else {
+    let Some(layout) = compute_emulators_menu_layout(
+        width,
+        height.saturating_sub(bottom_inset),
+        top_inset,
+        menu,
+        ui,
+    ) else {
         return;
     };
 
-    // Main outer card.
+    // Simple flat outer dialog panel (no drop shadow, no gradient titlebar).
     fill_rect(
         canvas,
         width,
@@ -1328,7 +1769,7 @@ pub fn render_emulators_menu(
         layout.panel.y,
         layout.panel.w,
         layout.panel.h,
-        COLOR_EMU_PANEL_BG,
+        pal.emu_panel_bg,
     );
     stroke_rect(
         canvas,
@@ -1338,11 +1779,32 @@ pub fn render_emulators_menu(
         layout.panel.y,
         layout.panel.w,
         layout.panel.h,
-        COLOR_EMU_PANEL_BORDER,
+        pal.emu_panel_border,
     );
 
-    // Header bar.
-    let title = "Hypermachine Portable Emulators (Zero-Extra-Window)";
+    // Clean flat header strip.
+    fill_rect(
+        canvas,
+        width,
+        height,
+        layout.panel.x + 1,
+        layout.panel.y + 1,
+        layout.panel.w.saturating_sub(2),
+        27,
+        pal.emu_header_bg,
+    );
+    fill_rect(
+        canvas,
+        width,
+        height,
+        layout.panel.x + 1,
+        layout.panel.y + 28,
+        layout.panel.w.saturating_sub(2),
+        1,
+        pal.emu_panel_border,
+    );
+
+    let title = "Hypermachine Emulators";
     draw_text(
         canvas,
         width,
@@ -1350,7 +1812,7 @@ pub fn render_emulators_menu(
         layout.panel.x + 12,
         layout.panel.y + 11,
         title,
-        COLOR_TEXT_ACCENT,
+        pal.text_primary,
         1,
     );
     let banner = if menu.installing {
@@ -1376,28 +1838,12 @@ pub fn render_emulators_menu(
             panel_right.saturating_sub(bw),
             layout.panel.y + 11,
             &b_disp,
-            if menu.active_console.is_some() {
-                COLOR_EMU_BADGE_READY
-            } else {
-                COLOR_TEXT_MUTED
-            },
+            pal.text_muted,
             1,
         );
     }
 
-    // Divider line under header.
-    fill_rect(
-        canvas,
-        width,
-        height,
-        layout.panel.x + 1,
-        layout.panel.y + 28,
-        layout.panel.w.saturating_sub(2),
-        1,
-        COLOR_EMU_PANEL_BORDER,
-    );
-
-    // Left column container.
+    // Left column container (flat, thin 1px border).
     fill_rect(
         canvas,
         width,
@@ -1406,7 +1852,7 @@ pub fn render_emulators_menu(
         layout.left_col.y,
         layout.left_col.w,
         layout.left_col.h,
-        COLOR_WAIT_CARD_BG,
+        pal.emu_panel_bg,
     );
     stroke_rect(
         canvas,
@@ -1417,9 +1863,9 @@ pub fn render_emulators_menu(
         layout.left_col.w,
         layout.left_col.h,
         if !ui.focus_roms {
-            COLOR_BTN_ACTIVE_BORDER
+            pal.btn_active_bg
         } else {
-            COLOR_EMU_PANEL_BORDER
+            pal.emu_panel_border
         },
     );
 
@@ -1430,31 +1876,24 @@ pub fn render_emulators_menu(
         let is_sel = *idx == ui.selected_console;
         let is_hov = ui.hovered == Some(EmulatorsMenuHit::ConsoleRow(*idx));
         let bg = if is_sel {
-            COLOR_EMU_ROW_SEL
+            pal.emu_row_sel
         } else if is_hov {
-            COLOR_EMU_ROW_HOVER
+            pal.emu_row_hover
         } else {
-            COLOR_EMU_ROW_BG
+            pal.emu_row_bg
         };
         fill_rect(canvas, width, height, rect.x, rect.y, rect.w, rect.h, bg);
-        if is_sel {
-            stroke_rect(
-                canvas,
-                width,
-                height,
-                rect.x,
-                rect.y,
-                rect.w,
-                rect.h,
-                COLOR_BTN_ACTIVE_BORDER,
-            );
-        }
 
         let badge = if console.installed { "[READY]" } else { "[MISSING]" };
         let badge_color = if console.installed {
-            COLOR_EMU_BADGE_READY
+            pal.emu_badge_ready
         } else {
-            COLOR_EMU_BADGE_MISSING
+            pal.emu_badge_missing
+        };
+        let name_color = if is_sel {
+            pal.emu_row_sel_text
+        } else {
+            pal.text_primary
         };
         let badge_w = measure_text_width(badge, 1);
         let ty = rect.y + rect.h.saturating_sub(FONT_GLYPH_H) / 2;
@@ -1468,7 +1907,7 @@ pub fn render_emulators_menu(
             rect.x + 8,
             ty,
             &name_disp,
-            COLOR_TEXT_PRIMARY,
+            name_color,
             1,
         );
         draw_text(
@@ -1492,7 +1931,7 @@ pub fn render_emulators_menu(
         layout.right_col.y,
         layout.right_col.w,
         layout.right_col.h,
-        COLOR_WAIT_CARD_BG,
+        pal.emu_panel_bg,
     );
     stroke_rect(
         canvas,
@@ -1503,9 +1942,9 @@ pub fn render_emulators_menu(
         layout.right_col.w,
         layout.right_col.h,
         if ui.focus_roms {
-            COLOR_BTN_ACTIVE_BORDER
+            pal.btn_active_bg
         } else {
-            COLOR_EMU_PANEL_BORDER
+            pal.emu_panel_border
         },
     );
 
@@ -1520,13 +1959,13 @@ pub fn render_emulators_menu(
             layout.right_col.x + 10,
             layout.right_col.y + 10,
             &truncate_text(&hdr, max_right_chars),
-            COLOR_TEXT_PRIMARY,
+            pal.text_primary,
             1,
         );
 
         let engine_line = match &console.engine_path {
             Some(p) => format!("Engine: {p}"),
-            None => format!("Engine: Missing (click Install Selected or Install All)"),
+            None => "Engine: Missing (click Install Selected or Install All)".to_string(),
         };
         draw_text(
             canvas,
@@ -1535,7 +1974,7 @@ pub fn render_emulators_menu(
             layout.right_col.x + 10,
             layout.right_col.y + 24,
             &truncate_text(&engine_line, max_right_chars),
-            COLOR_TEXT_MUTED,
+            pal.text_muted,
             1,
         );
 
@@ -1556,37 +1995,36 @@ pub fn render_emulators_menu(
             layout.right_col.y + 38,
             &truncate_text(&bios_line, max_right_chars),
             if console.bios_required && !console.bios_found {
-                COLOR_EMU_BADGE_MISSING
+                pal.emu_badge_missing
             } else {
-                COLOR_TEXT_MUTED
+                pal.text_muted
             },
             1,
         );
     }
 
-    // Action buttons.
+    // 100% uniform single-color flat action buttons (border == fill).
     for (rect, label, hit) in &layout.action_buttons {
         let is_hov = ui.hovered == Some(*hit);
-        let (bg, border) = match hit {
+        let (bg, fg) = match hit {
             EmulatorsMenuHit::StopEmulator if menu.active_console.is_some() => (
-                if is_hov { COLOR_EMU_STOP_HOVER } else { COLOR_EMU_STOP_BG },
-                COLOR_EMU_STOP_BORDER,
+                if is_hov { pal.btn_stop_hover } else { pal.btn_stop_bg },
+                pal.btn_stop_text,
             ),
             EmulatorsMenuHit::InstallAll | EmulatorsMenuHit::InstallSelected => (
-                if is_hov { COLOR_BTN_ACTIVE_HOVER } else { COLOR_BTN_ACTIVE_BG },
-                COLOR_BTN_ACTIVE_BORDER,
+                if is_hov { pal.btn_active_hover } else { pal.btn_active_bg },
+                pal.btn_active_text,
             ),
             _ => (
-                if is_hov { COLOR_BTN_HOVER } else { COLOR_BTN_BG },
-                COLOR_BTN_BORDER,
+                if is_hov { pal.btn_hover } else { pal.btn_bg },
+                pal.btn_text,
             ),
         };
-        fill_rect(canvas, width, height, rect.x, rect.y, rect.w, rect.h, bg);
-        stroke_rect(canvas, width, height, rect.x, rect.y, rect.w, rect.h, border);
+        draw_flat_button(canvas, width, height, rect.x, rect.y, rect.w, rect.h, bg);
         let tw = measure_text_width(label, 1);
         let tx = rect.x + rect.w.saturating_sub(tw) / 2;
         let ty = rect.y + rect.h.saturating_sub(FONT_GLYPH_H) / 2;
-        draw_text(canvas, width, height, tx, ty, label, COLOR_TEXT_PRIMARY, 1);
+        draw_text(canvas, width, height, tx, ty, label, fg, 1);
     }
 
     // ROM list header + rows.
@@ -1607,7 +2045,7 @@ pub fn render_emulators_menu(
             layout.right_col.x + 10,
             list_hdr_y,
             &truncate_text(&rom_hdr, max_right_chars),
-            COLOR_TEXT_ACCENT,
+            pal.text_accent,
             1,
         );
 
@@ -1625,7 +2063,7 @@ pub fn render_emulators_menu(
                 layout.right_col.x + 10,
                 empty_y,
                 &truncate_text(&msg1, max_right_chars),
-                COLOR_TEXT_MUTED,
+                pal.text_muted,
                 1,
             );
             draw_text(
@@ -1635,7 +2073,7 @@ pub fn render_emulators_menu(
                 layout.right_col.x + 10,
                 empty_y + 14,
                 &truncate_text(msg2, max_right_chars),
-                COLOR_TEXT_MUTED,
+                pal.text_muted,
                 1,
             );
         } else {
@@ -1646,41 +2084,44 @@ pub fn render_emulators_menu(
                 let is_sel = ui.focus_roms && *rom_idx == ui.selected_rom;
                 let is_hov = ui.hovered == Some(EmulatorsMenuHit::RomRow(*rom_idx));
                 let bg = if is_sel {
-                    COLOR_EMU_ROW_SEL
+                    pal.emu_row_sel
                 } else if is_hov {
-                    COLOR_EMU_ROW_HOVER
+                    pal.emu_row_hover
                 } else {
-                    COLOR_EMU_ROW_BG
+                    pal.emu_row_bg
                 };
                 fill_rect(canvas, width, height, rect.x, rect.y, rect.w, rect.h, bg);
-                if is_sel {
-                    stroke_rect(
-                        canvas,
-                        width,
-                        height,
-                        rect.x,
-                        rect.y,
-                        rect.w,
-                        rect.h,
-                        COLOR_BTN_ACTIVE_BORDER,
-                    );
-                }
+                stroke_rect(
+                    canvas,
+                    width,
+                    height,
+                    rect.x,
+                    rect.y,
+                    rect.w,
+                    rect.h,
+                    if is_sel {
+                        pal.btn_active_bg
+                    } else {
+                        pal.emu_panel_border
+                    },
+                );
 
                 let size_str = format_size_short(rom.size_bytes);
                 let size_w = measure_text_width(&size_str, 1);
                 let name_max = ((rect.w.saturating_sub(size_w + 20)) / FONT_CHAR_STEP) as usize;
                 let name_disp = truncate_text(&rom.name, name_max);
                 let ty = rect.y + rect.h.saturating_sub(FONT_GLYPH_H) / 2;
-                draw_text(
-                    canvas,
-                    width,
-                    height,
-                    rect.x + 8,
-                    ty,
-                    &name_disp,
-                    COLOR_TEXT_PRIMARY,
-                    1,
-                );
+                let name_fg = if is_sel {
+                    pal.emu_row_sel_text
+                } else {
+                    pal.text_primary
+                };
+                let size_fg = if is_sel {
+                    pal.emu_row_sel_text
+                } else {
+                    pal.text_muted
+                };
+                draw_text(canvas, width, height, rect.x + 8, ty, &name_disp, name_fg, 1);
                 draw_text(
                     canvas,
                     width,
@@ -1688,14 +2129,25 @@ pub fn render_emulators_menu(
                     rect.x + rect.w.saturating_sub(size_w + 8),
                     ty,
                     &size_str,
-                    COLOR_TEXT_MUTED,
+                    size_fg,
                     1,
                 );
             }
         }
     }
 
-    // Footer keyboard hints.
+    // Classic footer keyboard hints strip.
+    let footer_bar_y = layout.panel.y + layout.panel.h.saturating_sub(20);
+    fill_rect(
+        canvas,
+        width,
+        height,
+        layout.panel.x + 1,
+        footer_bar_y,
+        layout.panel.w.saturating_sub(2),
+        1,
+        pal.emu_panel_border,
+    );
     let footer = "Up/Down: Select  |  Tab/Left/Right: Switch Pane  |  Enter: Launch  |  F5/F6: Save/Load State  |  Esc: Close";
     let footer_max = (layout.panel.w.saturating_sub(24) / FONT_CHAR_STEP) as usize;
     draw_text(
@@ -1703,10 +2155,31 @@ pub fn render_emulators_menu(
         width,
         height,
         layout.panel.x + 12,
-        layout.panel.y + layout.panel.h.saturating_sub(14),
+        footer_bar_y + 6,
         &truncate_text(footer, footer_max),
-        COLOR_TEXT_MUTED,
+        pal.text_muted,
         1,
+    );
+}
+
+/// Renders the in-window Emulators menu overlay using the default classic light desktop theme.
+pub fn render_emulators_menu(
+    canvas: &mut [u32],
+    width: u32,
+    height: u32,
+    top_inset: u32,
+    menu: &EmulatorMenuData,
+    ui: &EmulatorsMenuUiState,
+) {
+    render_emulators_menu_themed(
+        canvas,
+        width,
+        height,
+        top_inset,
+        0,
+        menu,
+        ui,
+        UiTheme::ClassicLight,
     );
 }
 
@@ -1742,6 +2215,8 @@ struct VmWindowApp {
     last_emu_menu_gen: u64,
     cursor_pos: (f64, f64),
     hovered_action: Option<ToolbarAction>,
+    pressed_action: Option<ToolbarAction>,
+    theme: UiTheme,
     is_fullscreen: bool,
     fullscreen_hud_visible: bool,
     scale_mode: ScaleMode,
@@ -1778,6 +2253,8 @@ impl VmWindowApp {
             last_emu_menu_gen,
             cursor_pos: (0.0, 0.0),
             hovered_action: None,
+            pressed_action: None,
+            theme: UiTheme::ClassicLight,
             is_fullscreen,
             fullscreen_hud_visible: false,
             scale_mode,
@@ -1798,9 +2275,21 @@ impl VmWindowApp {
         !self.is_fullscreen || self.fullscreen_hud_visible || self.show_emulators_menu
     }
 
+    fn is_statusbar_visible(&self) -> bool {
+        !self.is_fullscreen
+    }
+
     fn emulators_menu_top_inset(&self) -> u32 {
         if self.is_toolbar_visible() {
             TOOLBAR_HEIGHT
+        } else {
+            0
+        }
+    }
+
+    fn emulators_menu_bottom_inset(&self) -> u32 {
+        if self.is_statusbar_visible() {
+            STATUSBAR_HEIGHT
         } else {
             0
         }
@@ -1813,12 +2302,20 @@ impl VmWindowApp {
         let (parent_x11_window, parent_win32_hwnd) = extract_native_window_handle(&ws.window);
         let sz = ws.window.inner_size();
         let top_inset = if self.is_fullscreen { 0 } else { TOOLBAR_HEIGHT };
+        let bottom_inset = if self.is_statusbar_visible() {
+            STATUSBAR_HEIGHT
+        } else {
+            0
+        };
         // When the Emulators menu overlay is open, report 0x0 so any reparented native 3D
         // emulator window temporarily hides behind the menu overlay.
         let (w, h) = if self.show_emulators_menu {
             (0, 0)
         } else {
-            (sz.width, sz.height.saturating_sub(top_inset))
+            (
+                sz.width,
+                sz.height.saturating_sub(top_inset.saturating_add(bottom_inset)),
+            )
         };
         let _ = self.host.send_control(ControlAction::WindowGeometry {
             parent_x11_window,
@@ -2124,6 +2621,17 @@ impl VmWindowApp {
         }
     }
 
+    fn toggle_theme(&mut self) {
+        self.theme = self.theme.toggle();
+        self.set_toast(match self.theme {
+            UiTheme::ClassicLight => "Theme: Classic Light (2020)",
+            UiTheme::ClassicDark => "Theme: Classic Dark (2020)",
+        });
+        if let Some(ws) = &self.state {
+            ws.window.request_redraw();
+        }
+    }
+
     fn execute_toolbar_action(&mut self, action: ToolbarAction) {
         match action {
             ToolbarAction::Vm(vm_action) => {
@@ -2135,6 +2643,7 @@ impl VmWindowApp {
             ToolbarAction::ToggleHud => self.toggle_hud(),
             ToolbarAction::ToggleFullscreen => self.toggle_fullscreen(),
             ToolbarAction::ToggleEmulatorsMenu => self.toggle_emulators_menu(),
+            ToolbarAction::ToggleTheme => self.toggle_theme(),
         }
     }
 
@@ -2185,11 +2694,14 @@ impl VmWindowApp {
         let opts = CanvasRenderOptions {
             is_fullscreen: self.is_fullscreen,
             show_toolbar: self.is_toolbar_visible(),
+            show_statusbar: self.is_statusbar_visible(),
+            theme: self.theme,
             scale_mode: self.scale_mode,
             input_captured: self.input_captured,
             show_hud: self.show_hud,
             show_emulators_menu: self.show_emulators_menu,
             emulator_active: self.emulator_menu.active_console.is_some(),
+            pressed_action: self.pressed_action,
             fps: self.current_fps,
             toast_message: toast,
         };
@@ -2227,14 +2739,24 @@ impl VmWindowApp {
 
         if self.show_emulators_menu {
             let top_inset = if opts.show_toolbar { TOOLBAR_HEIGHT } else { 0 };
-            render_emulators_menu(
+            let bottom_inset = if opts.show_statusbar && !opts.is_fullscreen {
+                STATUSBAR_HEIGHT
+            } else {
+                0
+            };
+            render_emulators_menu_themed(
                 &mut buffer,
                 size.width,
                 size.height,
                 top_inset,
+                bottom_inset,
                 &self.emulator_menu,
                 &self.emu_ui,
+                self.theme,
             );
+            if opts.show_statusbar && !opts.is_fullscreen {
+                render_statusbar(&mut buffer, size.width, size.height, &self.status, &opts);
+            }
             if opts.show_toolbar {
                 render_toolbar_ex(
                     &mut buffer,
@@ -2276,7 +2798,11 @@ impl ApplicationHandler for VmWindowApp {
         }
 
         let init_w = self.config.width.max(320);
-        let init_h = self.config.height.max(200).saturating_add(TOOLBAR_HEIGHT);
+        let init_h = self
+            .config
+            .height
+            .max(200)
+            .saturating_add(TOOLBAR_HEIGHT + STATUSBAR_HEIGHT);
         let mut attrs = Window::default_attributes()
             .with_title(self.config.title.clone())
             .with_inner_size(LogicalSize::new(init_w as f64, init_h as f64));
@@ -2364,10 +2890,11 @@ impl ApplicationHandler for VmWindowApp {
                 }
 
                 let toolbar_vis = self.is_toolbar_visible();
+                let statusbar_vis = self.is_statusbar_visible();
                 let in_toolbar =
                     toolbar_vis && position.y >= 0.0 && (position.y as u32) < TOOLBAR_HEIGHT;
                 let new_hover = if in_toolbar && position.x >= 0.0 {
-                    hit_test_toolbar_ex(
+                    hit_test_toolbar_themed(
                         position.x as u32,
                         position.y as u32,
                         self.status.net_enabled,
@@ -2375,6 +2902,7 @@ impl ApplicationHandler for VmWindowApp {
                         self.input_captured,
                         self.show_hud,
                         self.is_fullscreen,
+                        self.theme,
                     )
                 } else {
                     None
@@ -2386,11 +2914,12 @@ impl ApplicationHandler for VmWindowApp {
                     if let Some(ws) = &self.state {
                         let sz = ws.window.inner_size();
                         let top_inset = if toolbar_vis { TOOLBAR_HEIGHT } else { 0 };
+                        let bottom_inset = self.emulators_menu_bottom_inset();
                         let hit = hit_test_emulators_menu(
                             position.x as u32,
                             position.y as u32,
                             sz.width,
-                            sz.height,
+                            sz.height.saturating_sub(bottom_inset),
                             top_inset,
                             &self.emulator_menu,
                             &self.emu_ui,
@@ -2413,7 +2942,7 @@ impl ApplicationHandler for VmWindowApp {
                     if let Some(ws) = &self.state {
                         let sz = ws.window.inner_size();
                         let (fb_w, fb_h) = self.guest_fb_dimensions();
-                        if let Some((gx, gy, max_x, max_y)) = map_cursor_to_guest_ex(
+                        if let Some((gx, gy, max_x, max_y)) = map_cursor_to_guest_with_insets(
                             position.x,
                             position.y,
                             sz.width,
@@ -2422,6 +2951,7 @@ impl ApplicationHandler for VmWindowApp {
                             fb_h,
                             self.is_fullscreen,
                             toolbar_vis,
+                            statusbar_vis,
                             self.scale_mode,
                         ) {
                             let _ = self.host.send_input(InputEvent::MouseMoveAbs {
@@ -2438,9 +2968,15 @@ impl ApplicationHandler for VmWindowApp {
                 let pressed = state == ElementState::Pressed;
                 let (cx, cy) = self.cursor_pos;
                 let toolbar_vis = self.is_toolbar_visible();
+                if !pressed && self.pressed_action.is_some() {
+                    self.pressed_action = None;
+                    if let Some(ws) = &self.state {
+                        ws.window.request_redraw();
+                    }
+                }
                 if toolbar_vis && cy >= 0.0 && (cy as u32) < TOOLBAR_HEIGHT {
                     if pressed && button == WinitMouseButton::Left && cx >= 0.0 {
-                        if let Some(action) = hit_test_toolbar_ex(
+                        if let Some(action) = hit_test_toolbar_themed(
                             cx as u32,
                             cy as u32,
                             self.status.net_enabled,
@@ -2448,7 +2984,9 @@ impl ApplicationHandler for VmWindowApp {
                             self.input_captured,
                             self.show_hud,
                             self.is_fullscreen,
+                            self.theme,
                         ) {
+                            self.pressed_action = Some(action);
                             self.execute_toolbar_action(action);
                             if let Some(ws) = &self.state {
                                 ws.window.request_redraw();
@@ -2457,6 +2995,7 @@ impl ApplicationHandler for VmWindowApp {
                     }
                 } else if self.show_emulators_menu {
                     if pressed && button == WinitMouseButton::Left && cx >= 0.0 && cy >= 0.0 {
+                        let bottom_inset = self.emulators_menu_bottom_inset();
                         let hit = self.state.as_ref().and_then(|ws| {
                             let sz = ws.window.inner_size();
                             let top_inset = if toolbar_vis { TOOLBAR_HEIGHT } else { 0 };
@@ -2464,7 +3003,7 @@ impl ApplicationHandler for VmWindowApp {
                                 cx as u32,
                                 cy as u32,
                                 sz.width,
-                                sz.height,
+                                sz.height.saturating_sub(bottom_inset),
                                 top_inset,
                                 &self.emulator_menu,
                                 &self.emu_ui,
@@ -2561,6 +3100,14 @@ impl ApplicationHandler for VmWindowApp {
                         return;
                     }
 
+                    // Ctrl+Shift+T toggles Classic Light / Classic Dark 2020 theme.
+                    if ctrl_shift && code == KeyCode::KeyT {
+                        if pressed && !event.repeat {
+                            self.toggle_theme();
+                        }
+                        return;
+                    }
+
                     // When keyboard capture is OFF, host hotkeys (F5..F8, F11, F12) control IsoVM.
                     // When keyboard capture is ON, F11 and function keys pass straight to the guest.
                     if !self.input_captured {
@@ -2641,7 +3188,7 @@ mod tests {
     fn toolbar_layout_non_overlapping_and_hit_test() {
         for net_enabled in [false, true] {
             let layout = compute_toolbar_layout(net_enabled);
-            assert_eq!(layout.len(), 10);
+            assert_eq!(layout.len(), 11);
 
             // Buttons must fit within TOOLBAR_HEIGHT and never overlap horizontally.
             let mut prev_right = 0u32;
@@ -2686,12 +3233,26 @@ mod tests {
         assert_eq!(layout[7].0.action, ToolbarAction::ToggleHud);
         assert_eq!(layout[8].0.action, ToolbarAction::ToggleFullscreen);
         assert_eq!(layout[9].0.action, ToolbarAction::ToggleEmulatorsMenu);
+        assert_eq!(layout[10].0.action, ToolbarAction::ToggleTheme);
         assert_eq!(layout[9].1, "Emulators");
-        assert_eq!(layout[2].1, "F7 Net:OFF");
-        assert_eq!(compute_toolbar_layout(true)[2].1, "F7 Net:ON");
+        assert_eq!(layout[10].1, "Dark");
+        assert_eq!(layout[2].1, "Net:OFF");
+        assert_eq!(compute_toolbar_layout(true)[2].1, "Net:ON");
         assert_eq!(
             compute_toolbar_layout_ex(false, ScaleMode::Fit, false, false, true)[8].1,
-            "F11 Exit"
+            "Exit"
+        );
+        assert_eq!(
+            compute_toolbar_layout_themed(
+                false,
+                ScaleMode::Fit,
+                false,
+                false,
+                false,
+                UiTheme::ClassicDark
+            )[10]
+            .1,
+            "Light"
         );
     }
 
@@ -3015,5 +3576,136 @@ mod tests {
         app.show_emulators_menu = true;
         assert!(app.is_toolbar_visible());
         assert_eq!(app.emulators_menu_top_inset(), TOOLBAR_HEIGHT);
+    }
+
+    #[test]
+    fn classic_2020_light_and_dark_themes_with_statusbar() {
+        use crate::{EmulatorConsoleItem, EmulatorRomItem};
+
+        let w = 1024u32;
+        let h = 640u32;
+        let status = UiStatus {
+            vm_name: "alpine-rv64".to_string(),
+            ram_mb: 1024,
+            cpu_mode: "block-cache".to_string(),
+            net_enabled: true,
+            mips: 142.8,
+            last_message: "Snapshot ready".to_string(),
+        };
+        let menu = EmulatorMenuData {
+            consoles: vec![
+                EmulatorConsoleItem {
+                    id: "nes".to_string(),
+                    name: "NES".to_string(),
+                    engine_label: "Libretro In-Window".to_string(),
+                    installed: true,
+                    engine_path: Some("/emulators/cores/fceumm_libretro.so".to_string()),
+                    bios_required: false,
+                    bios_found: false,
+                    bios_hint: "No BIOS required".to_string(),
+                    roms: vec![
+                        EmulatorRomItem {
+                            name: "Super Mario Bros.nes".to_string(),
+                            path: "/roms/nes/Super Mario Bros.nes".to_string(),
+                            size_bytes: 40_976,
+                        },
+                        EmulatorRomItem {
+                            name: "The Legend of Zelda.nes".to_string(),
+                            path: "/roms/nes/The Legend of Zelda.nes".to_string(),
+                            size_bytes: 131_088,
+                        },
+                    ],
+                },
+                EmulatorConsoleItem {
+                    id: "snes".to_string(),
+                    name: "SNES".to_string(),
+                    engine_label: "Libretro In-Window".to_string(),
+                    installed: true,
+                    engine_path: Some("/emulators/cores/snes9x_libretro.so".to_string()),
+                    bios_required: false,
+                    bios_found: false,
+                    bios_hint: "No BIOS required".to_string(),
+                    roms: Vec::new(),
+                },
+                EmulatorConsoleItem {
+                    id: "ps2".to_string(),
+                    name: "PS2".to_string(),
+                    engine_label: "PCSX2 (Embedded)".to_string(),
+                    installed: false,
+                    engine_path: None,
+                    bios_required: true,
+                    bios_found: false,
+                    bios_hint: "SCPH-39001.bin".to_string(),
+                    roms: Vec::new(),
+                },
+            ],
+            active_console: None,
+            active_rom: None,
+            status_banner: "2/3 Consoles Ready".to_string(),
+            installing: false,
+            muted: false,
+        };
+        let emu_ui = EmulatorsMenuUiState::default();
+
+        let preview_dir = std::env::var_os("ISOVM_PREVIEW_DIR").map(PathBuf::from);
+        for (theme, tag) in [(UiTheme::ClassicLight, "light"), (UiTheme::ClassicDark, "dark")] {
+            let pal = palette_for(theme);
+            let mut canvas = vec![0u32; (w * h) as usize];
+            let opts = CanvasRenderOptions {
+                is_fullscreen: false,
+                show_toolbar: true,
+                show_statusbar: true,
+                theme,
+                scale_mode: ScaleMode::Fit,
+                input_captured: false,
+                show_hud: true,
+                show_emulators_menu: false,
+                emulator_active: false,
+                pressed_action: None,
+                fps: 60.0,
+                toast_message: None,
+            };
+            render_canvas_ex(
+                &mut canvas,
+                w,
+                h,
+                None,
+                &status,
+                Some(ToolbarAction::Vm(ControlAction::SaveSnapshot)),
+                &opts,
+            );
+            assert_eq!(canvas[0], pal.toolbar_bg);
+            assert_eq!(
+                canvas[((h - STATUSBAR_HEIGHT) * w) as usize],
+                pal.statusbar_border
+            );
+            if let Some(dir) = &preview_dir {
+                save_png_0rgb(&dir.join(format!("native-vm-{tag}.png")), w, h, &canvas)
+                    .expect("save native preview png");
+            }
+
+            let mut emu_canvas = vec![0u32; (w * h) as usize];
+            let emu_opts = CanvasRenderOptions {
+                show_emulators_menu: true,
+                show_hud: false,
+                ..opts
+            };
+            render_emulators_menu_themed(
+                &mut emu_canvas,
+                w,
+                h,
+                TOOLBAR_HEIGHT,
+                STATUSBAR_HEIGHT,
+                &menu,
+                &emu_ui,
+                theme,
+            );
+            render_statusbar(&mut emu_canvas, w, h, &status, &emu_opts);
+            render_toolbar_ex(&mut emu_canvas, w, h, &status, None, &emu_opts);
+            if let Some(dir) = &preview_dir {
+                save_png_0rgb(&dir.join(format!("native-emu-{tag}.png")), w, h, &emu_canvas)
+                    .expect("save native emu preview png");
+            }
+        }
     }
 }

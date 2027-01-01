@@ -1,36 +1,145 @@
 <!DOCTYPE html>
-<html lang="fi">
+<html lang="fi" data-theme="light">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Hypermachine (IsoVM) — Multi-OS Web VM &amp; Portable Emulators</title>
 <style>
-  :root {
-    --bg: #0a0e17;
-    --bg-panel: #111827;
-    --bg-elev: #192234;
-    --bg-hover: #223049;
-    --bg-term: #06090f;
-    --border: #243046;
-    --border-strong: #334563;
-    --text: #e6eef9;
-    --text-muted: #8fa1bc;
-    --text-dim: #64748b;
-    --accent: #38bdf8;
-    --accent-bg: rgba(56, 189, 248, 0.14);
-    --emu-accent: #a855f7;
-    --emu-accent-bg: rgba(168, 85, 247, 0.18);
-    --emu-accent-border: rgba(168, 85, 247, 0.5);
-    --green: #22c55e;
-    --green-bg: rgba(34, 197, 94, 0.14);
-    --amber: #f59e0b;
-    --amber-bg: rgba(245, 158, 11, 0.14);
-    --red: #ef4444;
-    --red-bg: rgba(239, 68, 68, 0.15);
-    --radius: 8px;
-    --radius-sm: 6px;
-    --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-    --font-mono: "Cascadia Code", "JetBrains Mono", "Fira Code", Consolas, "Liberation Mono", Menlo, monospace;
+  /* =========================================================================
+   * Simple Flat 2020 Desktop Theme
+   * Clean solid surfaces, thin 1px borders, single-color flat buttons,
+   * zero gradients, zero 3D bevels, zero shadows, one calm blue accent.
+   * ========================================================================= */
+  :root,
+  html[data-theme="light"] {
+    --bg: #f4f5f7;
+    --bg-panel: #f7f8fa;
+    --bg-elev: #ffffff;
+    --bg-hover: #eaedf2;
+    --bg-active: #dfe4ec;
+    --bg-term: #12151a;
+    --bg-stage: #1a1d23;
+    --bg-input: #ffffff;
+    --bg-drawer: #f4f5f7;
+    --bg-statusbar: #f4f5f7;
+    --bg-modal-head: #f4f5f7;
+    --bg-menu: #ffffff;
+    --bg-hud: #ffffff;
+    --bg-hud-text: #1f2328;
+
+    --border: #d8dde4;
+    --border-strong: #c2c8d2;
+    --text: #1f2328;
+    --text-muted: #555e6b;
+    --text-dim: #707a88;
+
+    --accent: #0b66c3;
+    --accent-hover: #0855a3;
+    --accent-bg: #e8f1fb;
+    --accent-text: #0855a3;
+
+    --emu-accent: #0b66c3;
+    --emu-accent-hover: #0855a3;
+    --emu-accent-bg: #e8f1fb;
+    --emu-accent-border: #0b66c3;
+    --emu-accent-text: #0855a3;
+
+    --green: #1f883d;
+    --green-hover: #187232;
+    --green-bg: #1f883d;
+    --green-text: #ffffff;
+
+    --yellow: #f0be38;
+    --yellow-hover: #e2ae24;
+    --yellow-text: #1f1a06;
+
+    --amber: #f0be38;
+    --amber-bg: #f0be38;
+    --amber-text: #1f1a06;
+
+    --red: #cf333a;
+    --red-hover: #b6282f;
+    --red-bg: #cf333a;
+    --red-text: #ffffff;
+
+    /* Uniform single-color solid buttons (fill == border) on light background */
+    --btn-bg: #e2e6ed;
+    --btn-bg-hover: #d4dbe4;
+    --btn-bg-active: #c7d0dc;
+    --btn-text: #1f2328;
+
+    --banner-bg: #f6e7be;
+    --banner-border: #f6e7be;
+    --banner-text: #3d2c05;
+    --banner-code-bg: #ebd69d;
+
+    --radius: 3px;
+    --font-ui: "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, "Helvetica Neue", Arial, sans-serif;
+    --font-mono: Consolas, "DejaVu Sans Mono", "Liberation Mono", Menlo, monospace;
+  }
+
+  /* Simple Flat 2020 Dark Gray Theme */
+  html[data-theme="dark"] {
+    --bg: #1d1d1f;
+    --bg-panel: #232326;
+    --bg-elev: #28282c;
+    --bg-hover: #35353b;
+    --bg-active: #42424a;
+    --bg-term: #101215;
+    --bg-stage: #15171a;
+    --bg-input: #1b1b1e;
+    --bg-drawer: #212124;
+    --bg-statusbar: #232326;
+    --bg-modal-head: #2a2a2e;
+    --bg-menu: #252529;
+    --bg-hud: #252529;
+    --bg-hud-text: #e2e4e8;
+
+    --border: #38383f;
+    --border-strong: #4a4a53;
+    --text: #e4e6ea;
+    --text-muted: #a6acb5;
+    --text-dim: #7f8690;
+
+    --accent: #1877c9;
+    --accent-hover: #2187df;
+    --accent-bg: #1877c9;
+    --accent-text: #ffffff;
+
+    --emu-accent: #1877c9;
+    --emu-accent-hover: #2187df;
+    --emu-accent-bg: #1877c9;
+    --emu-accent-border: #1877c9;
+    --emu-accent-text: #ffffff;
+
+    --green: #248440;
+    --green-hover: #2b984b;
+    --green-bg: #248440;
+    --green-text: #ffffff;
+
+    --yellow: #d4a226;
+    --yellow-hover: #e2b032;
+    --yellow-text: #161204;
+
+    --amber: #d4a226;
+    --amber-bg: #d4a226;
+    --amber-text: #161204;
+
+    --red: #c63b42;
+    --red-hover: #d8474e;
+    --red-bg: #c63b42;
+    --red-text: #ffffff;
+
+    /* Uniform single-color solid buttons (fill == border) on dark background */
+    --btn-bg: #36363d;
+    --btn-bg-hover: #44444d;
+    --btn-bg-active: #51515c;
+    --btn-text: #e8eaee;
+
+    --banner-bg: #3c3118;
+    --banner-border: #3c3118;
+    --banner-text: #f3d79b;
+    --banner-code-bg: #2b2311;
   }
 
   * { box-sizing: border-box; }
@@ -45,7 +154,7 @@
     color: var(--text);
     font-family: var(--font-ui);
     font-size: 13px;
-    line-height: 1.4;
+    line-height: 1.38;
     -webkit-font-smoothing: antialiased;
   }
 
@@ -57,14 +166,14 @@
     overflow: hidden;
   }
 
-  /* Header */
+  /* Flat Clean Header */
   .header {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
-    padding: 8px 14px;
-    background: var(--bg-panel);
+    gap: 10px;
+    padding: 7px 12px;
+    background: var(--bg-elev);
     border-bottom: 1px solid var(--border);
     flex-shrink: 0;
   }
@@ -72,27 +181,26 @@
   .brand {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 8px;
     min-width: 0;
   }
 
   .brand-logo {
-    width: 28px;
-    height: 28px;
-    border-radius: 7px;
-    background: linear-gradient(135deg, #0ea5e9, #2563eb);
+    width: 24px;
+    height: 24px;
+    border-radius: var(--radius);
+    background: var(--accent);
     display: flex;
     align-items: center;
     justify-content: center;
     flex-shrink: 0;
-    box-shadow: 0 2px 8px rgba(14, 165, 233, 0.3);
   }
 
   .brand-title {
-    font-weight: 700;
-    font-size: 14px;
-    letter-spacing: 0.01em;
+    font-weight: 600;
+    font-size: 13.5px;
     white-space: nowrap;
+    color: var(--text);
   }
 
   .brand-sub {
@@ -110,76 +218,64 @@
   .header-right {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
   }
 
+  /* Uniform Solid Status Badges (No dots, border == fill) */
   .badge {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    padding: 3px 9px;
-    border-radius: 999px;
-    font-size: 11px;
-    font-weight: 600;
-    border: 1px solid var(--border);
-    background: var(--bg-elev);
-    color: var(--text-muted);
+    padding: 4px 8px;
+    border-radius: var(--radius);
+    font-size: 11.5px;
+    font-weight: 500;
+    border: none;
+    background: var(--btn-bg);
+    color: var(--btn-text);
     white-space: nowrap;
   }
 
   .badge .dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: var(--text-dim);
+    display: none;
   }
 
-  .badge.running { color: var(--green); border-color: rgba(34, 197, 94, 0.35); background: var(--green-bg); }
-  .badge.running .dot { background: var(--green); box-shadow: 0 0 6px var(--green); }
-  .badge.paused { color: var(--amber); border-color: rgba(245, 158, 11, 0.35); background: var(--amber-bg); }
-  .badge.paused .dot { background: var(--amber); }
-  .badge.booting { color: var(--accent); border-color: rgba(56, 189, 248, 0.35); background: var(--accent-bg); }
-  .badge.booting .dot { background: var(--accent); }
-  .badge.error { color: var(--red); border-color: rgba(239, 68, 68, 0.35); background: var(--red-bg); }
-  .badge.error .dot { background: var(--red); }
+  .badge.running { color: var(--green-text); background: var(--green); }
+  .badge.paused { color: var(--yellow-text); background: var(--yellow); }
+  .badge.booting { color: #ffffff; background: var(--accent); }
+  .badge.error { color: var(--red-text); background: var(--red); }
 
-  /* Segmented view control */
+  /* Uniform Solid Segmented View Switcher */
   .seg {
     display: inline-flex;
-    background: var(--bg);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    padding: 2px;
     gap: 2px;
   }
 
   .seg button {
     border: none;
-    background: transparent;
-    color: var(--text-muted);
-    padding: 4px 10px;
-    border-radius: 4px;
+    border-radius: var(--radius);
+    background: var(--btn-bg);
+    color: var(--btn-text);
+    padding: 4px 9px;
+    font-family: var(--font-ui);
     font-size: 12px;
     font-weight: 500;
     cursor: pointer;
-    transition: background 0.12s, color 0.12s;
   }
 
-  .seg button:hover { color: var(--text); background: var(--bg-elev); }
+  .seg button:hover { background: var(--btn-bg-hover); }
   .seg button.active {
-    background: var(--accent-bg);
-    color: var(--accent);
-    font-weight: 600;
+    background: var(--accent);
+    color: #ffffff;
   }
 
-  /* Toolbar */
+  /* Clean Single-Row Flat Toolbar */
   .toolbar {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     gap: 6px 10px;
-    padding: 7px 14px;
-    background: #0d1320;
+    padding: 6px 12px;
+    background: var(--bg-panel);
     border-bottom: 1px solid var(--border);
     flex-shrink: 0;
   }
@@ -198,99 +294,122 @@
   }
 
   .tb-label {
-    font-size: 11px;
-    color: var(--text-dim);
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
-    font-weight: 600;
-    margin-right: 2px;
+    font-size: 11.5px;
+    color: var(--text-muted);
+    font-weight: 500;
+    margin-right: 1px;
   }
 
+  /* 100% Uniform Single-Color Solid Flat Buttons (border == fill, state changes whole button) */
   .btn {
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    padding: 5px 9px;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border);
-    background: var(--bg-elev);
-    color: var(--text);
+    padding: 5px 10px;
+    border-radius: var(--radius);
+    border: none;
+    background: var(--btn-bg);
+    color: var(--btn-text);
     font-family: var(--font-ui);
     font-size: 12px;
     font-weight: 500;
     cursor: pointer;
     white-space: nowrap;
-    transition: background 0.12s, border-color 0.12s, color 0.12s;
   }
 
   .btn:hover:not(:disabled) {
-    background: var(--bg-hover);
-    border-color: var(--border-strong);
+    background: var(--btn-bg-hover);
   }
 
-  .btn:active:not(:disabled) { transform: translateY(0.5px); }
+  .btn:active:not(:disabled) {
+    background: var(--btn-bg-active);
+  }
+
+  .btn:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+
   .btn:disabled { opacity: 0.45; cursor: not-allowed; }
 
   .btn-primary {
-    background: #0284c7;
-    border-color: #0ea5e9;
-    color: #fff;
-    font-weight: 600;
+    background: var(--accent);
+    color: #ffffff;
   }
-  .btn-primary:hover:not(:disabled) { background: #0369a1; border-color: #38bdf8; }
+  .btn-primary:hover:not(:disabled) {
+    background: var(--accent-hover);
+    color: #ffffff;
+  }
 
   .btn-success {
-    background: rgba(34, 197, 94, 0.16);
-    border-color: rgba(34, 197, 94, 0.4);
-    color: #86efac;
+    background: var(--green);
+    color: var(--green-text);
   }
-  .btn-success:hover:not(:disabled) { background: rgba(34, 197, 94, 0.25); }
+  .btn-success:hover:not(:disabled) {
+    background: var(--green-hover);
+    color: var(--green-text);
+  }
 
   .btn-warn {
-    background: rgba(245, 158, 11, 0.15);
-    border-color: rgba(245, 158, 11, 0.4);
-    color: #fcd34d;
+    background: var(--yellow);
+    color: var(--yellow-text);
   }
-  .btn-warn:hover:not(:disabled) { background: rgba(245, 158, 11, 0.24); }
+  .btn-warn:hover:not(:disabled) {
+    background: var(--yellow-hover);
+    color: var(--yellow-text);
+  }
 
   .btn-danger {
-    background: rgba(239, 68, 68, 0.14);
-    border-color: rgba(239, 68, 68, 0.35);
-    color: #fca5a5;
+    background: var(--red);
+    color: var(--red-text);
   }
-  .btn-danger:hover:not(:disabled) { background: rgba(239, 68, 68, 0.24); }
+  .btn-danger:hover:not(:disabled) {
+    background: var(--red-hover);
+    color: var(--red-text);
+  }
 
-  .btn-sm { padding: 3px 7px; font-size: 11px; }
+  .btn-emu {
+    background: var(--accent);
+    color: #ffffff;
+  }
+  .btn-emu:hover:not(:disabled) {
+    background: var(--accent-hover);
+    color: #ffffff;
+  }
 
+  .btn-sm { padding: 4px 8px; font-size: 11.5px; }
+
+  /* Plain subtle shortcut hint (hidden on buttons for clean look; plain text inside dropdowns) */
   .kbd {
     font-family: var(--font-mono);
-    font-size: 10px;
-    padding: 1px 4px;
-    border-radius: 3px;
-    background: rgba(0, 0, 0, 0.35);
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    color: var(--text-muted);
+    font-size: 10.5px;
+    color: var(--text-dim);
+  }
+  .header .kbd,
+  .toolbar .kbd {
+    display: none;
   }
 
   select.ctrl-select {
     padding: 4px 8px;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border);
-    background: var(--bg-elev);
-    color: var(--text);
+    border-radius: var(--radius);
+    border: none;
+    background: var(--btn-bg);
+    color: var(--btn-text);
     font-family: var(--font-ui);
     font-size: 12px;
     cursor: pointer;
     outline: none;
   }
-  select.ctrl-select:focus { border-color: var(--accent); }
+  select.ctrl-select:hover { background: var(--btn-bg-hover); }
+  select.ctrl-select:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
 
-  /* Collapsible Custom Images Drawer */
+  /* Collapsible Settings & Images Drawer */
   .drawer {
     display: none;
-    background: #0f1625;
-    border-bottom: 1px solid var(--border-strong);
-    padding: 12px 14px;
+    background: var(--bg-drawer);
+    border-bottom: 1px solid var(--border);
+    padding: 10px 12px;
     flex-shrink: 0;
   }
   .drawer.open { display: block; }
@@ -299,7 +418,9 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    margin-bottom: 10px;
+    margin-bottom: 9px;
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--border);
     gap: 10px;
   }
 
@@ -317,13 +438,13 @@
   .drawer-grid {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-    gap: 10px;
+    gap: 8px;
   }
 
   .img-card {
-    background: var(--bg-panel);
+    background: var(--bg-elev);
     border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
+    border-radius: var(--radius);
     padding: 9px 10px;
     display: flex;
     flex-direction: column;
@@ -335,12 +456,16 @@
     align-items: center;
     justify-content: space-between;
     gap: 6px;
+    padding-bottom: 4px;
+    border-bottom: 1px solid var(--border);
   }
 
-  .img-card-name { font-weight: 600; font-size: 12px; }
-  .img-status { font-size: 11px; color: var(--text-muted); }
+  .img-card-name { font-weight: 600; font-size: 12px; color: var(--text); }
+  .img-status { font-size: 11px; font-weight: 600; color: var(--text-muted); }
   .img-status.ok { color: var(--green); }
-  .img-status.missing { color: var(--amber); }
+  .img-status.missing { color: #a66c00; }
+  html[data-theme="dark"] .img-status.missing { color: #e2b032; }
+  .img-status.err { color: var(--red); }
 
   .img-card input[type="file"] {
     font-size: 11px;
@@ -349,7 +474,9 @@
   }
 
   .drawer-actions {
-    margin-top: 10px;
+    margin-top: 9px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -361,20 +488,20 @@
   .progress-bar-wrap {
     display: none;
     align-items: center;
-    gap: 12px;
-    padding: 7px 14px;
-    background: rgba(14, 165, 233, 0.12);
-    border-bottom: 1px solid rgba(56, 189, 248, 0.3);
+    gap: 10px;
+    padding: 6px 12px;
+    background: var(--accent-bg);
+    border-bottom: 1px solid var(--border);
     font-size: 12px;
-    color: #bae6fd;
+    color: var(--accent-text);
     flex-shrink: 0;
   }
   .progress-bar-wrap.visible { display: flex; }
 
   .spinner {
-    width: 14px;
-    height: 14px;
-    border: 2px solid rgba(56, 189, 248, 0.3);
+    width: 13px;
+    height: 13px;
+    border: 2px solid var(--border-strong);
     border-top-color: var(--accent);
     border-radius: 50%;
     animation: spin 0.75s linear infinite;
@@ -382,7 +509,7 @@
   }
   @keyframes spin { to { transform: rotate(360deg); } }
 
-  /* Main workspace */
+  /* Main Workspace */
   .workspace {
     flex: 1 1 auto;
     min-height: 0;
@@ -410,7 +537,7 @@
     flex-direction: column;
     min-height: 0;
     min-width: 0;
-    background: var(--bg);
+    background: var(--bg-panel);
     overflow: hidden;
   }
 
@@ -419,7 +546,7 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding: 6px 10px;
+    padding: 5px 10px;
     background: var(--bg-panel);
     border-bottom: 1px solid var(--border);
     flex-shrink: 0;
@@ -428,7 +555,7 @@
   .pane-title {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 7px;
     font-weight: 600;
     font-size: 12px;
     color: var(--text);
@@ -438,13 +565,14 @@
   .pane-meta {
     font-size: 11px;
     color: var(--text-muted);
+    font-family: var(--font-mono);
     font-weight: 400;
   }
 
   .pane-tools {
     display: flex;
     align-items: center;
-    gap: 5px;
+    gap: 4px;
     flex-wrap: wrap;
   }
 
@@ -452,7 +580,7 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    font-size: 11px;
+    font-size: 11.5px;
     color: var(--text-muted);
     cursor: pointer;
     user-select: none;
@@ -473,22 +601,21 @@
     min-height: 0;
     overflow-y: auto;
     overflow-x: auto;
-    padding: 10px 12px;
+    padding: 9px 11px;
     font-family: var(--font-mono);
-    font-size: 13px;
+    font-size: 12.5px;
     line-height: 1.38;
-    color: #dbe7f6;
+    color: #d8dee9;
     outline: none;
     white-space: pre;
     word-break: normal;
     tab-size: 8;
     cursor: text;
     border: 2px solid transparent;
-    transition: border-color 0.15s;
   }
 
   .term-output:focus {
-    border-color: rgba(56, 189, 248, 0.55);
+    border-color: var(--accent);
   }
 
   .term-line {
@@ -498,13 +625,13 @@
 
   .term-cursor {
     display: inline-block;
-    background: #38bdf8;
-    color: #06090f;
+    background: #d8dee9;
+    color: #12151a;
     min-width: 0.6em;
     animation: blink 1.1s step-end infinite;
   }
   .term-output:not(:focus) .term-cursor {
-    background: rgba(56, 189, 248, 0.35);
+    background: rgba(216, 222, 233, 0.35);
     color: inherit;
     animation: none;
   }
@@ -514,8 +641,8 @@
     display: flex;
     align-items: center;
     gap: 6px;
-    padding: 6px 8px;
-    background: #0c111c;
+    padding: 5px 8px;
+    background: var(--bg-panel);
     border-top: 1px solid var(--border);
     flex-shrink: 0;
   }
@@ -523,21 +650,22 @@
   .term-prompt-tag {
     font-family: var(--font-mono);
     font-size: 12px;
-    color: var(--accent);
-    padding-left: 4px;
+    font-weight: 600;
+    color: var(--text-muted);
+    padding-left: 3px;
     user-select: none;
   }
 
   .term-cmd-input {
     flex: 1 1 auto;
     min-width: 0;
-    background: var(--bg-term);
+    background: var(--bg-input);
     border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
+    border-radius: var(--radius);
     color: var(--text);
     font-family: var(--font-mono);
     font-size: 12px;
-    padding: 5px 8px;
+    padding: 4px 8px;
     outline: none;
   }
   .term-cmd-input:focus { border-color: var(--accent); }
@@ -546,7 +674,7 @@
   .gpu-stage {
     flex: 1 1 auto;
     min-height: 0;
-    background: #05070c;
+    background: var(--bg-stage);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -561,18 +689,14 @@
     width: auto;
     height: auto;
     background: #000;
-    border: 2px solid var(--border);
-    border-radius: 4px;
+    border: 1px solid #353942;
     outline: none;
     image-rendering: pixelated;
     cursor: crosshair;
-    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.55);
-    transition: border-color 0.15s;
   }
 
   #gpu-canvas:focus {
     border-color: var(--accent);
-    box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.2), 0 8px 28px rgba(0, 0, 0, 0.55);
   }
 
   .gpu-overlay {
@@ -585,49 +709,50 @@
     text-align: center;
     pointer-events: none;
     padding: 20px;
-    background: rgba(6, 9, 15, 0.78);
-    border-radius: 6px;
+    background: rgba(20, 23, 28, 0.9);
+    border: 1px solid #343840;
+    border-radius: var(--radius);
   }
   .gpu-overlay.hidden { display: none; }
 
   .gpu-overlay h3 {
     margin: 0 0 6px 0;
     font-size: 14px;
-    color: var(--text);
+    font-weight: 600;
+    color: #eef1f5;
   }
 
   .gpu-overlay p {
     margin: 0;
-    max-width: 380px;
+    max-width: 390px;
     font-size: 12px;
-    color: var(--text-muted);
+    color: #aeb6c2;
   }
 
   .focus-pill {
     font-size: 11px;
-    padding: 2px 7px;
-    border-radius: 999px;
-    border: 1px solid var(--border);
-    color: var(--text-muted);
-    background: var(--bg-elev);
+    padding: 3px 7px;
+    border-radius: var(--radius);
+    border: none;
+    color: var(--btn-text);
+    background: var(--btn-bg);
   }
   .focus-pill.active {
-    color: var(--accent);
-    border-color: rgba(56, 189, 248, 0.45);
-    background: var(--accent-bg);
+    color: #ffffff;
+    background: var(--accent);
   }
 
-  /* Footer status bar */
+  /* Clean Flat Bottom Status Bar */
   .statusbar {
     display: flex;
     align-items: center;
     justify-content: space-between;
     flex-wrap: wrap;
-    gap: 8px 16px;
-    padding: 5px 14px;
-    background: var(--bg-panel);
+    gap: 4px 12px;
+    padding: 4px 12px;
+    background: var(--bg-statusbar);
     border-top: 1px solid var(--border);
-    font-size: 11px;
+    font-size: 11.5px;
     color: var(--text-muted);
     flex-shrink: 0;
   }
@@ -636,7 +761,7 @@
     display: flex;
     align-items: center;
     flex-wrap: wrap;
-    gap: 6px 14px;
+    gap: 4px 0;
   }
 
   .stat-item {
@@ -644,52 +769,55 @@
     align-items: center;
     gap: 4px;
     white-space: nowrap;
+    padding-right: 10px;
+    margin-right: 10px;
+    border-right: 1px solid var(--border);
+  }
+  .stat-item:last-child {
+    border-right: none;
+    margin-right: 0;
+    padding-right: 0;
   }
 
   .stat-val {
     font-family: var(--font-mono);
+    font-size: 11px;
     color: var(--text);
     font-weight: 600;
   }
 
   .hotkeys-hint {
     color: var(--text-dim);
+    font-size: 11px;
     white-space: nowrap;
   }
 
-  /* Toast notifications */
+  /* Simple Flat Toasts */
   .toast-stack {
     position: fixed;
-    right: 16px;
-    bottom: 38px;
+    right: 12px;
+    bottom: 32px;
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 6px;
     z-index: 1000;
     pointer-events: none;
-    max-width: 380px;
+    max-width: 360px;
   }
 
   .toast {
-    background: #162033;
+    background: var(--bg-elev);
     border: 1px solid var(--border-strong);
     border-left: 3px solid var(--accent);
     color: var(--text);
-    padding: 9px 12px;
-    border-radius: var(--radius-sm);
+    padding: 7px 11px;
+    border-radius: var(--radius);
     font-size: 12px;
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
     pointer-events: auto;
-    animation: toastIn 0.16s ease-out;
   }
   .toast.ok { border-left-color: var(--green); }
   .toast.warn { border-left-color: var(--amber); }
   .toast.err { border-left-color: var(--red); }
-
-  @keyframes toastIn {
-    from { opacity: 0; transform: translateY(8px); }
-    to { opacity: 1; transform: translateY(0); }
-  }
 
   .sr-only {
     position: absolute;
@@ -704,92 +832,55 @@
     display: none !important;
   }
 
-  /* Multi-OS Switcher */
+  /* Uniform Solid Multi-OS Tabs (No dots! Gray = unselected, Yellow = selected & stopped, Green = running) */
   .os-switcher {
     display: inline-flex;
     align-items: center;
-    background: var(--bg);
-    border: 1px solid var(--border-strong);
-    border-radius: var(--radius);
-    padding: 3px;
     gap: 3px;
   }
 
   .os-tab {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    border: 1px solid transparent;
-    background: transparent;
-    color: var(--text-muted);
-    padding: 4px 10px;
-    border-radius: 5px;
+    border: none;
+    background: var(--btn-bg);
+    color: var(--btn-text);
+    padding: 5px 10px;
+    border-radius: var(--radius);
     font-family: var(--font-ui);
     font-size: 12px;
-    font-weight: 600;
+    font-weight: 500;
     cursor: pointer;
     white-space: nowrap;
-    transition: background 0.14s, color 0.14s, border-color 0.14s;
   }
 
   .os-tab:hover {
-    color: var(--text);
-    background: var(--bg-elev);
+    background: var(--btn-bg-hover);
   }
 
   .os-tab .os-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: var(--text-dim);
-    flex-shrink: 0;
+    display: none;
   }
 
-  .os-tab[data-os="alpine"].active {
-    background: rgba(56, 189, 248, 0.16);
-    border-color: rgba(56, 189, 248, 0.45);
-    color: #7dd3fc;
+  .os-tab.active {
+    background: var(--yellow);
+    color: var(--yellow-text);
   }
-  .os-tab[data-os="ubuntu"].active {
-    background: rgba(249, 115, 22, 0.18);
-    border-color: rgba(249, 115, 22, 0.5);
-    color: #fdba74;
+  .os-tab.active:hover {
+    background: var(--yellow-hover);
   }
-  .os-tab[data-os="windows"].active {
-    background: rgba(14, 165, 233, 0.22);
-    border-color: rgba(56, 189, 248, 0.55);
-    color: #bae6fd;
-  }
-  .os-tab[data-os="emulators"].active {
-    background: var(--emu-accent-bg);
-    border-color: var(--emu-accent-border);
-    color: #e9d5ff;
-  }
-  .os-tab[data-os="emulators"] .os-dot {
-    background: #a855f7;
-    opacity: 0.7;
-  }
-  .os-tab[data-os="emulators"].active .os-dot,
-  .os-tab[data-os="emulators"].is-running .os-dot {
-    opacity: 1;
-  }
-  .os-tab.is-running .os-dot {
+
+  .os-tab.is-running,
+  .os-tab.active.is-running {
     background: var(--green);
-    box-shadow: 0 0 6px var(--green);
+    color: var(--green-text);
+  }
+  .os-tab.is-running:hover,
+  .os-tab.active.is-running:hover {
+    background: var(--green-hover);
   }
 
-  .btn-emu {
-    background: #7e22ce;
-    border-color: var(--emu-accent);
-    color: #fff;
-    font-weight: 600;
-  }
-  .btn-emu:hover:not(:disabled) {
-    background: #6b21a8;
-    border-color: #c084fc;
-  }
-
-  /* Emulators In-Window Host & Launcher UI */
+  /* Emulators In-Window Host & Simple Flat Launcher UI */
   .emu-wasm-host {
     position: absolute;
     inset: 0;
@@ -811,9 +902,10 @@
   }
   .gpu-overlay.emu-launcher-mode {
     inset: 0;
-    padding: 16px;
+    padding: 14px;
     border-radius: 0;
-    background: radial-gradient(circle at top, rgba(168, 85, 247, 0.14), rgba(6, 9, 15, 0.96) 55%);
+    border: none;
+    background: var(--bg);
     pointer-events: auto;
     justify-content: flex-start;
     align-items: center;
@@ -823,14 +915,14 @@
   .emu-launcher-card {
     width: min(1040px, 100%);
     margin: auto 0;
-    background: rgba(15, 22, 37, 0.95);
-    border: 1px solid var(--emu-accent-border);
-    border-radius: 10px;
-    padding: 14px 16px;
-    box-shadow: 0 18px 46px rgba(0, 0, 0, 0.65);
+    background: var(--bg-panel);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 12px 14px;
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 10px;
+    color: var(--text);
   }
   #drawer-emu-panel {
     max-height: 68vh;
@@ -840,7 +932,7 @@
   .emu-panel-wrap {
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 9px;
   }
   .emu-installer-bar {
     display: flex;
@@ -848,22 +940,22 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px 12px;
-    padding: 9px 12px;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--emu-accent-border);
-    background: rgba(168, 85, 247, 0.1);
+    padding: 8px 10px;
+    border-radius: var(--radius);
+    border: 1px solid var(--border);
+    background: var(--bg-elev);
   }
   .emu-installer-meta {
     display: flex;
     flex-direction: column;
-    gap: 3px;
+    gap: 2px;
     min-width: 220px;
     flex: 1 1 280px;
   }
   .emu-installer-title {
     font-weight: 600;
-    font-size: 12px;
-    color: #f3e8ff;
+    font-size: 12.5px;
+    color: var(--text);
   }
   .emu-installer-sub {
     font-size: 11px;
@@ -876,44 +968,50 @@
   .emu-progress-track {
     width: 100%;
     height: 6px;
-    border-radius: 999px;
-    background: rgba(0, 0, 0, 0.45);
+    border-radius: 2px;
+    border: 1px solid var(--border);
+    background: var(--bg-panel);
     overflow: hidden;
     margin-top: 3px;
   }
   .emu-progress-fill {
     height: 100%;
     width: 0%;
-    background: linear-gradient(90deg, #9333ea, #c084fc);
-    transition: width 0.25s ease;
+    background: var(--accent);
+    transition: width 0.2s ease;
   }
   .emu-console-grid {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
-    gap: 8px;
+    gap: 7px;
   }
   .emu-console-card {
     text-align: left;
-    background: var(--bg-panel);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
+    background: var(--btn-bg);
+    border: none;
+    border-radius: var(--radius);
     padding: 8px 10px;
     cursor: pointer;
-    color: var(--text);
+    color: var(--btn-text);
     font-family: var(--font-ui);
     display: flex;
     flex-direction: column;
     gap: 4px;
-    transition: border-color 0.14s, background 0.14s, transform 0.1s;
   }
   .emu-console-card:hover {
-    background: var(--bg-elev);
-    border-color: var(--border-strong);
+    background: var(--btn-bg-hover);
   }
   .emu-console-card.selected {
-    background: rgba(168, 85, 247, 0.15);
-    border-color: var(--emu-accent);
-    box-shadow: 0 0 0 1px rgba(168, 85, 247, 0.35);
+    background: var(--accent);
+    color: #ffffff;
+  }
+  .emu-console-card.selected .emu-console-name,
+  .emu-console-card.selected .emu-console-meta {
+    color: #ffffff;
+  }
+  .emu-console-card.selected .emu-engine-tag {
+    background: rgba(255, 255, 255, 0.18);
+    color: #ffffff;
   }
   .emu-console-top {
     display: flex;
@@ -922,35 +1020,26 @@
     gap: 6px;
   }
   .emu-console-name {
-    font-weight: 700;
+    font-weight: 600;
     font-size: 13px;
-    color: #fff;
+    color: var(--btn-text);
   }
   .emu-status-dot {
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    background: var(--amber);
-    flex-shrink: 0;
-  }
-  .emu-status-dot.installed {
-    background: var(--green);
-    box-shadow: 0 0 6px rgba(34, 197, 94, 0.7);
+    display: none;
   }
   .emu-engine-tag {
-    font-size: 10px;
-    padding: 1px 6px;
-    border-radius: 999px;
+    font-size: 10.5px;
+    padding: 2px 5px;
+    border-radius: 2px;
     display: inline-block;
     width: fit-content;
-    border: 1px solid var(--border);
-    color: #d8b4fe;
-    background: rgba(168, 85, 247, 0.12);
+    border: none;
+    color: var(--text-muted);
+    background: var(--bg-elev);
   }
   .emu-engine-tag.native {
-    color: #bae6fd;
-    background: rgba(56, 189, 248, 0.12);
-    border-color: rgba(56, 189, 248, 0.35);
+    color: var(--accent-text);
+    background: var(--bg-elev);
   }
   .emu-console-meta {
     font-size: 11px;
@@ -962,7 +1051,7 @@
   .emu-detail-grid {
     display: grid;
     grid-template-columns: 1.55fr 1fr;
-    gap: 10px;
+    gap: 8px;
   }
   @media (max-width: 820px) {
     .emu-detail-grid {
@@ -972,7 +1061,7 @@
   .emu-rom-list {
     display: flex;
     flex-direction: column;
-    gap: 5px;
+    gap: 4px;
     max-height: 190px;
     overflow-y: auto;
   }
@@ -981,14 +1070,15 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding: 5px 8px;
-    border-radius: var(--radius-sm);
-    background: var(--bg-elev);
+    padding: 4px 8px;
+    border-radius: 2px;
+    background: var(--bg-panel);
     border: 1px solid var(--border);
     font-size: 12px;
   }
   .emu-rom-row:hover {
-    border-color: var(--emu-accent-border);
+    border-color: var(--accent);
+    background: var(--bg-hover);
   }
   .emu-rom-name {
     min-width: 0;
@@ -1015,23 +1105,23 @@
     align-items: center;
     justify-content: space-between;
     gap: 6px 12px;
-    padding: 7px 10px;
-    border-radius: var(--radius-sm);
-    background: rgba(6, 9, 15, 0.72);
+    padding: 6px 10px;
+    border-radius: var(--radius);
+    background: var(--bg-elev);
     border: 1px solid var(--border);
     font-size: 11px;
     color: var(--text-muted);
   }
   .emu-controls-bar strong {
-    color: #e9d5ff;
+    color: var(--text);
   }
 
   /* x86_64 OS Settings Drawer */
   .caps-row {
     display: flex;
     flex-wrap: wrap;
-    gap: 6px;
-    margin-bottom: 10px;
+    gap: 5px;
+    margin-bottom: 9px;
   }
 
   .cap-pill {
@@ -1039,50 +1129,48 @@
     align-items: center;
     gap: 5px;
     font-size: 11px;
-    padding: 2px 8px;
-    border-radius: 999px;
-    border: 1px solid var(--border);
-    background: var(--bg-panel);
-    color: var(--text-muted);
+    font-weight: 500;
+    padding: 3px 8px;
+    border-radius: var(--radius);
+    border: none;
+    background: var(--btn-bg);
+    color: var(--btn-text);
   }
   .cap-pill.ok {
-    color: #86efac;
-    border-color: rgba(34, 197, 94, 0.35);
-    background: var(--green-bg);
+    color: var(--green-text);
+    background: var(--green);
   }
   .cap-pill.warn {
-    color: #fcd34d;
-    border-color: rgba(245, 158, 11, 0.35);
-    background: var(--amber-bg);
+    color: var(--yellow-text);
+    background: var(--yellow);
   }
   .cap-pill.err {
-    color: #fca5a5;
-    border-color: rgba(239, 68, 68, 0.35);
-    background: var(--red-bg);
+    color: var(--red-text);
+    background: var(--red);
   }
 
   .x86-banner {
-    padding: 9px 12px;
-    margin-bottom: 10px;
-    border-radius: var(--radius-sm);
-    border: 1px solid rgba(245, 158, 11, 0.4);
-    background: rgba(245, 158, 11, 0.1);
-    color: #fde68a;
+    padding: 8px 10px;
+    margin-bottom: 9px;
+    border-radius: var(--radius);
+    border: 1px solid var(--banner-border);
+    background: var(--banner-bg);
+    color: var(--banner-text);
     font-size: 12px;
     line-height: 1.45;
   }
   .x86-banner code {
     font-family: var(--font-mono);
-    background: rgba(0, 0, 0, 0.35);
-    padding: 1px 5px;
-    border-radius: 3px;
-    color: #fff;
+    background: var(--banner-code-bg);
+    padding: 1px 4px;
+    border-radius: 2px;
+    color: var(--text);
   }
 
   .x86-grid {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
-    gap: 10px;
+    gap: 8px;
   }
 
   .field-row {
@@ -1095,13 +1183,13 @@
   .text-input {
     flex: 1 1 160px;
     min-width: 0;
-    padding: 5px 8px;
-    border-radius: var(--radius-sm);
+    padding: 4px 8px;
+    border-radius: var(--radius);
     border: 1px solid var(--border);
-    background: var(--bg-term);
+    background: var(--bg-input);
     color: var(--text);
     font-family: var(--font-mono);
-    font-size: 11px;
+    font-size: 11.5px;
     outline: none;
   }
   .text-input:focus { border-color: var(--accent); }
@@ -1120,6 +1208,7 @@
 
   .hw-field label {
     font-size: 11px;
+    font-weight: 500;
     color: var(--text-muted);
   }
 
@@ -1162,18 +1251,16 @@
   }
   .app.is-fullscreen #gpu-canvas {
     border: none;
-    border-radius: 0;
-    box-shadow: none;
   }
 
-  /* Auto-hide Floating Fullscreen Top HUD */
+  /* Simple Fullscreen Pull-Down Bar */
   .fs-hud-trigger {
     display: none;
     position: fixed;
     top: 0;
     left: 0;
     right: 0;
-    height: 12px;
+    height: 10px;
     z-index: 940;
     pointer-events: auto;
   }
@@ -1182,19 +1269,12 @@
   }
   .fs-hud-pill {
     position: absolute;
-    top: 2px;
+    top: 0;
     left: 50%;
     transform: translateX(-50%);
     width: 72px;
     height: 4px;
-    border-radius: 999px;
-    background: rgba(56, 189, 248, 0.45);
-    box-shadow: 0 0 8px rgba(56, 189, 248, 0.4);
-    transition: opacity 0.2s, width 0.2s;
-  }
-  .fs-hud-trigger:hover .fs-hud-pill {
-    width: 110px;
-    background: rgba(56, 189, 248, 0.85);
+    background: var(--accent);
   }
 
   .fs-hud {
@@ -1205,19 +1285,16 @@
     transform: translate(-50%, -105%);
     z-index: 950;
     max-width: calc(100vw - 24px);
-    padding: 6px 10px;
-    border-radius: 0 0 10px 10px;
-    background: rgba(15, 23, 42, 0.92);
-    border: 1px solid rgba(56, 189, 248, 0.35);
+    padding: 5px 8px;
+    border-radius: 0 0 3px 3px;
+    background: var(--bg-panel);
+    border: 1px solid var(--border-strong);
     border-top: none;
-    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.65);
-    backdrop-filter: blur(10px);
-    -webkit-backdrop-filter: blur(10px);
     align-items: center;
-    gap: 6px;
+    gap: 5px;
     flex-wrap: wrap;
     justify-content: center;
-    transition: transform 0.18s cubic-bezier(0.2, 0.8, 0.2, 1), opacity 0.18s;
+    transition: transform 0.15s ease-out, opacity 0.15s;
     opacity: 0;
   }
   .app.is-fullscreen .fs-hud {
@@ -1231,31 +1308,28 @@
   .fs-hud-sep {
     width: 1px;
     height: 18px;
-    background: var(--border-strong);
+    background: var(--border);
     margin: 0 2px;
   }
 
-  /* Corner Performance HUD Overlay */
+  /* Simple Corner Performance HUD Overlay */
   .perf-hud {
     position: fixed;
-    right: 12px;
-    bottom: 34px;
+    right: 10px;
+    bottom: 32px;
     z-index: 920;
-    background: rgba(10, 14, 23, 0.82);
-    border: 1px solid rgba(56, 189, 248, 0.35);
-    border-radius: 7px;
-    padding: 6px 10px;
+    background: var(--bg-hud);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius);
+    padding: 5px 9px;
     font-family: var(--font-mono);
     font-size: 11px;
     line-height: 1.45;
-    color: #dbe7f6;
+    color: var(--bg-hud-text);
     pointer-events: none;
-    backdrop-filter: blur(6px);
-    -webkit-backdrop-filter: blur(6px);
-    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
   }
   .app.is-fullscreen .perf-hud {
-    bottom: 12px;
+    bottom: 10px;
   }
   .perf-hud-row {
     display: flex;
@@ -1264,10 +1338,10 @@
   }
   .perf-hud-accent {
     color: var(--accent);
-    font-weight: 700;
+    font-weight: 600;
   }
 
-  /* Dropdown Menu (Key Combos) */
+  /* Clean Flat Dropdown Menus (Työkalut & Näppäimet) */
   .dropdown-wrap {
     position: relative;
     display: inline-flex;
@@ -1275,15 +1349,14 @@
   .dropdown-menu {
     position: fixed;
     z-index: 980;
-    min-width: 190px;
-    background: #131c2e;
+    min-width: 205px;
+    background: var(--bg-menu);
     border: 1px solid var(--border-strong);
     border-radius: var(--radius);
-    padding: 5px;
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.65);
+    padding: 4px;
     display: flex;
     flex-direction: column;
-    gap: 2px;
+    gap: 1px;
   }
   .dropdown-menu button {
     display: flex;
@@ -1296,37 +1369,59 @@
     background: transparent;
     color: var(--text);
     padding: 6px 9px;
-    border-radius: 5px;
+    border-radius: 2px;
     font-family: var(--font-ui);
     font-size: 12px;
+    font-weight: 500;
     cursor: pointer;
   }
-  .dropdown-menu button:hover {
-    background: var(--bg-hover);
-    color: #fff;
+  .dropdown-menu button:hover:not(:disabled) {
+    background: var(--accent);
+    color: #ffffff;
+  }
+  .dropdown-menu button:hover:not(:disabled) .kbd {
+    color: #dcebfa;
+  }
+  .dropdown-menu button:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+  .dropdown-sep {
+    height: 1px;
+    background: var(--border);
+    margin: 4px 2px;
+  }
+  .dropdown-section {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--text-dim);
+    padding: 4px 9px 2px;
+  }
+  .dropdown-group {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
   }
 
-  /* Modal Dialogs (Clipboard Sync & Shared Files) */
+  /* Simple Flat Modal Dialogs */
   .modal-backdrop {
     position: fixed;
     inset: 0;
     z-index: 970;
-    background: rgba(5, 8, 15, 0.72);
-    backdrop-filter: blur(4px);
+    background: rgba(0, 0, 0, 0.42);
     display: flex;
     align-items: center;
     justify-content: center;
     padding: 16px;
   }
   .modal-card {
-    width: min(560px, 100%);
+    width: min(540px, 100%);
     max-height: 85vh;
     overflow-y: auto;
-    background: var(--bg-panel);
+    background: var(--bg-elev);
     border: 1px solid var(--border-strong);
-    border-radius: 10px;
-    padding: 14px 16px;
-    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.7);
+    border-radius: var(--radius);
+    padding: 0 14px 14px;
     display: flex;
     flex-direction: column;
     gap: 10px;
@@ -1336,31 +1431,34 @@
     align-items: center;
     justify-content: space-between;
     gap: 10px;
+    margin: 0 -14px;
+    padding: 9px 14px;
+    background: var(--bg-modal-head);
+    border-bottom: 1px solid var(--border);
   }
   .modal-title {
-    font-weight: 700;
-    font-size: 14px;
+    font-weight: 600;
+    font-size: 13px;
+    color: var(--text);
   }
   .modal-textarea {
     width: 100%;
     min-height: 110px;
     resize: vertical;
-    background: var(--bg-term);
+    background: var(--bg-input);
     border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
+    border-radius: var(--radius);
     color: var(--text);
     font-family: var(--font-mono);
     font-size: 12px;
-    padding: 8px 10px;
+    padding: 7px 9px;
     outline: none;
   }
-  .modal-textarea:focus {
-    border-color: var(--accent);
-  }
+  .modal-textarea:focus { border-color: var(--accent); }
   .shared-list {
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 5px;
     max-height: 240px;
     overflow-y: auto;
   }
@@ -1369,9 +1467,9 @@
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding: 6px 9px;
-    border-radius: var(--radius-sm);
-    background: var(--bg-elev);
+    padding: 5px 9px;
+    border-radius: 2px;
+    background: var(--bg-panel);
     border: 1px solid var(--border);
     font-size: 12px;
   }
@@ -1388,8 +1486,8 @@
     position: fixed;
     inset: 0;
     z-index: 990;
-    background: rgba(8, 15, 29, 0.86);
-    border: 3px dashed var(--accent);
+    background: rgba(18, 24, 34, 0.88);
+    border: 2px dashed var(--accent);
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -1400,14 +1498,14 @@
   }
   .drop-overlay h2 {
     margin: 0 0 8px;
-    font-size: 20px;
-    color: #fff;
+    font-size: 18px;
+    color: #ffffff;
   }
   .drop-overlay p {
     margin: 0;
     max-width: 520px;
     font-size: 13px;
-    color: #bae6fd;
+    color: #d6e4f2;
   }
 </style>
 </head>
@@ -1455,17 +1553,18 @@
     <div class="header-right">
       <span id="api-badge" class="badge" title="Tallennustila">Offline-tiedosto</span>
       <span id="status-badge" class="badge booting"><span class="dot"></span><span id="status-text">Alustetaan</span></span>
-      <button id="btn-fullscreen" class="btn btn-sm btn-primary" type="button" title="Avaa virtuaaliympäristö koko näytölle (F11)">⛶ Koko näyttö <span class="kbd">F11</span></button>
-      <button id="btn-drawer" class="btn btn-sm" type="button">OS &amp; Asetukset</button>
+      <button id="btn-theme-toggle" class="btn btn-sm" type="button" title="Vaihda vaalea / tumma teema">Tumma</button>
+      <button id="btn-fullscreen" class="btn btn-sm btn-primary" type="button" title="Avaa virtuaaliympäristö koko näytölle (F11)">Koko näyttö</button>
+      <button id="btn-drawer" class="btn btn-sm" type="button">Asetukset</button>
     </div>
   </header>
 
-  <!-- Control Toolbar -->
+  <!-- Control Toolbar (Single clean row + Työkalut dropdown) -->
   <div class="toolbar">
     <div class="tb-group">
-      <button id="btn-boot" class="btn btn-primary" type="button">Käynnistä VM</button>
+      <button id="btn-boot" class="btn btn-primary" type="button">Käynnistä</button>
       <button id="btn-pause" class="btn" type="button" disabled>Tauko</button>
-      <button id="btn-reset" class="btn btn-warn" type="button" disabled>Reset <span class="kbd">F8</span></button>
+      <button id="btn-reset" class="btn btn-warn" type="button" disabled title="Käynnistä uudelleen (F8)">Reset</button>
       <button id="btn-stop-x86" class="btn btn-danger hidden" type="button" disabled title="Sammuta x86_64 virtuaalikone">Sammuta</button>
     </div>
 
@@ -1528,8 +1627,8 @@
         <option value="ps2">PS2 (PCSX2)</option>
         <option value="ps3">PS3 (RPCS3)</option>
       </select>
-      <button id="btn-emu-menu" class="btn btn-emu" type="button" title="Avaa tai sulje Emulators-kirjasto ja BIOS/asennushallinta">Emulators-valikko</button>
-      <button id="btn-emu-stop" class="btn btn-danger" type="button" disabled title="Lopeta käynnissä oleva peli">Lopeta peli</button>
+      <button id="btn-emu-menu" class="btn btn-emu" type="button" title="Avaa tai sulje Emulators-kirjasto ja BIOS/asennushallinta">Kirjasto</button>
+      <button id="btn-emu-stop" class="btn btn-danger" type="button" disabled title="Lopeta käynnissä oleva peli">Lopeta</button>
       <span class="tb-label">Paikka</span>
       <select id="sel-emu-slot" class="ctrl-select" aria-label="Tallennustilan paikka (Save State slot)" title="Save State -paikka (F5 / F6)">
         <option value="0" selected>0</option>
@@ -1547,37 +1646,19 @@
     </div>
 
     <div id="tb-net-group" class="tb-group">
-      <button id="btn-net" class="btn" type="button" disabled>Verkko: Air-gap <span class="kbd">F7</span></button>
+      <button id="btn-net" class="btn" type="button" disabled title="Vaihda verkkotila (F7)">Verkko: Air-gap</button>
     </div>
 
     <div class="tb-group">
       <span id="tb-snap-label" class="tb-label">Snapshot</span>
-      <button id="btn-snap-save" class="btn" type="button" disabled>Tallenna <span class="kbd">F5</span></button>
-      <button id="btn-snap-load" class="btn" type="button" disabled>Palauta <span class="kbd">F6</span></button>
-      <button id="btn-snap-dl" class="btn" type="button" disabled>Lataa .isosnap</button>
-      <button id="btn-snap-up" class="btn" type="button" disabled>Tuo .isosnap</button>
+      <button id="btn-snap-save" class="btn" type="button" disabled title="Tallenna snapshot (F5)">Tallenna</button>
+      <button id="btn-snap-load" class="btn" type="button" disabled title="Palauta snapshot (F6)">Palauta</button>
       <input id="file-snap-up" type="file" accept=".isosnap" class="sr-only">
-    </div>
-
-    <div id="tb-wasm-disk" class="tb-group">
-      <span class="tb-label">Levy</span>
-      <button id="btn-disk-save" class="btn" type="button" disabled>Tallenna levy</button>
-      <button id="btn-disk-export" class="btn" type="button" disabled>Vie .isodisk</button>
-      <button id="btn-disk-import" class="btn" type="button">Tuo .isodisk</button>
       <input id="file-disk-up" type="file" accept=".isodisk" class="sr-only">
     </div>
 
-    <div id="tb-x86-media" class="tb-group hidden">
-      <button id="btn-open-x86-media" class="btn" type="button">ISO &amp; Levyasetukset</button>
-    </div>
-
     <div class="tb-group">
-      <button id="btn-keys-menu" class="btn" type="button" title="Lähetä erikoisnäppäinyhdistelmä vieraalle">Näppäimet ▾</button>
-      <button id="btn-clipboard" class="btn" type="button" title="Synkronoi tai liitä leikepöytä vieraskoneeseen">Leikepöytä</button>
-      <button id="btn-shared" class="btn" type="button" title="Jaetut tiedostot & Drag & Drop -siirto">Tiedostot</button>
-      <button id="btn-screenshot" class="btn" type="button" title="Tallenna kuvakaappaus PNG-tiedostona (F12)">Kuva <span class="kbd">F12</span></button>
-      <button id="btn-hud-toggle" class="btn" type="button" title="Näytä/piilota suorituskyky-HUD (Ctrl+Shift+H)">HUD</button>
-      <button id="btn-audio-mute" class="btn hidden" type="button" title="Mykistä tai avaa selaimen VM-ääni">Ääni: Päällä</button>
+      <button id="btn-tools-menu" class="btn" type="button" title="Levy, kuvakaappaus, leikepöytä, tiedostot, HUD ja erikoisnäppäimet">Työkalut ▾</button>
     </div>
   </div>
 
@@ -1896,7 +1977,32 @@
     <button id="fs-btn-reset" class="btn btn-sm btn-warn" type="button" title="Reset (F8)">F8</button>
     <span class="fs-hud-sep"></span>
     <button id="fs-btn-pin" class="btn btn-sm" type="button" title="Kiinnitä pikapalkki näkyviin">Kiinnitä</button>
-    <button id="fs-btn-exit" class="btn btn-sm btn-primary" type="button" title="Poistu koko näytöltä (F11)">Poistu <span class="kbd">F11</span></button>
+    <button id="fs-btn-theme" class="btn btn-sm" type="button" title="Vaihda vaalea / tumma teema">Tumma</button>
+    <button id="fs-btn-exit" class="btn btn-sm btn-primary" type="button" title="Poistu koko näytöltä (F11)">Poistu</button>
+  </div>
+
+  <!-- Secondary Tools Dropdown Menu -->
+  <div id="tools-dropdown" class="dropdown-menu hidden" role="menu" aria-label="Lisätyökalut">
+    <div id="tb-wasm-disk" class="dropdown-group">
+      <div class="dropdown-section">Levy &amp; Snapshot</div>
+      <button id="btn-disk-save" type="button" disabled><span>Tallenna levy</span></button>
+      <button id="btn-disk-export" type="button" disabled><span>Vie .isodisk</span></button>
+      <button id="btn-disk-import" type="button"><span>Tuo .isodisk</span></button>
+      <button id="btn-snap-dl" type="button" disabled><span>Lataa .isosnap</span></button>
+      <button id="btn-snap-up" type="button" disabled><span>Tuo .isosnap</span></button>
+      <div class="dropdown-sep"></div>
+    </div>
+    <div id="tb-x86-media" class="dropdown-group hidden">
+      <button id="btn-open-x86-media" type="button"><span>ISO &amp; Levyasetukset</span></button>
+      <div class="dropdown-sep"></div>
+    </div>
+    <div class="dropdown-section">Työkalut</div>
+    <button id="btn-keys-menu" type="button" title="Lähetä erikoisnäppäinyhdistelmä vieraalle"><span>Erikoisnäppäimet</span><span class="kbd">▸</span></button>
+    <button id="btn-clipboard" type="button" title="Synkronoi tai liitä leikepöytä vieraskoneeseen"><span>Leikepöytä</span></button>
+    <button id="btn-shared" type="button" title="Jaetut tiedostot &amp; Drag &amp; Drop -siirto"><span>Jaetut tiedostot</span></button>
+    <button id="btn-screenshot" type="button" title="Tallenna kuvakaappaus PNG-tiedostona (F12)"><span>Kuvakaappaus (PNG)</span><span class="kbd">F12</span></button>
+    <button id="btn-hud-toggle" type="button" title="Näytä/piilota suorituskyky-HUD (Ctrl+Shift+H)"><span>Suorituskyky-HUD</span></button>
+    <button id="btn-audio-mute" class="hidden" type="button" title="Mykistä tai avaa selaimen VM-ääni"><span>Ääni: Päällä</span></button>
   </div>
 
   <!-- Corner Performance HUD Overlay -->
@@ -2083,6 +2189,8 @@
     apiBadge: $('api-badge'),
     statusBadge: $('status-badge'),
     statusText: $('status-text'),
+    btnThemeToggle: $('btn-theme-toggle'),
+    fsBtnTheme: $('fs-btn-theme'),
     btnFullscreen: $('btn-fullscreen'),
     btnDrawer: $('btn-drawer'),
     btnDrawerClose: $('btn-drawer-close'),
@@ -2141,6 +2249,8 @@
     btnClearSavedDisk: $('btn-clear-saved-disk'),
 
     btnKeysMenu: $('btn-keys-menu'),
+    btnToolsMenu: $('btn-tools-menu'),
+    toolsDropdown: $('tools-dropdown'),
     btnClipboard: $('btn-clipboard'),
     btnShared: $('btn-shared'),
     btnScreenshot: $('btn-screenshot'),
@@ -2714,7 +2824,7 @@
     }
     try {
       const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-      const timer = ctrl ? setTimeout(() => ctrl.abort(), 1500) : null;
+      const timer = ctrl ? setTimeout(() => ctrl.abort(), 5000) : null;
       const res = await fetch('/api/status', {
         method: 'GET',
         cache: 'no-store',
@@ -3829,6 +3939,9 @@
           this.curRect = { x, y, w, h, enc };
           if (enc === -223) {
             this._resizeCanvas(w, h);
+            this._finishRect();
+          } else if (enc === -259) {
+            // QEMU Audio pseudo-encoding acknowledgement (0-byte payload)
             this._finishRect();
           } else if (enc === -308) {
             this.state = 'ext_desktop_header';
@@ -5508,7 +5621,7 @@
       biosBadgeHtml = `<span class="img-status ok">BIOS / Firmware OK (${biosList.length})</span>`;
     } else if (sel.bios_required) {
       const warnTxt = selId === 'ps3' ? 'PS3 PS3UPDAT.PUP vaaditaan' : 'PS2 BIOS vaaditaan';
-      biosBadgeHtml = `<span class="img-status missing" style="color:#fca5a5;">${warnTxt}</span>`;
+      biosBadgeHtml = `<span class="img-status err">${warnTxt}</span>`;
     } else if (sel.bios_recommended) {
       biosBadgeHtml = `<span class="img-status missing">${escapeHtmlAttr(sel.name)} BIOS suositeltu</span>`;
     }
@@ -5874,9 +5987,7 @@
     if (isX86Mode()) {
       const prof = currentProfile();
       const enabled = x86State.running ? Boolean(x86State.net_enabled) : Boolean(prof.net_enabled !== false);
-      dom.btnNet.innerHTML = enabled
-        ? 'Internet: Päällä (NAT) <span class="kbd">F7</span>'
-        : 'Verkko: Air-gap <span class="kbd">F7</span>';
+      dom.btnNet.textContent = enabled ? 'Internet: Päällä' : 'Verkko: Air-gap';
       dom.btnNet.className = enabled ? 'btn btn-success' : 'btn';
       dom.statNet.textContent = enabled ? 'Internet (NAT)' : 'Air-gap';
       if (dom.x86NetPill) {
@@ -5886,9 +5997,7 @@
       return;
     }
     const enabled = wasmExports && vmInitialized ? (wasmExports.isovm_is_network_enabled() >>> 0) !== 0 : false;
-    dom.btnNet.innerHTML = enabled
-      ? 'Verkko: LAN <span class="kbd">F7</span>'
-      : 'Verkko: Air-gap <span class="kbd">F7</span>';
+    dom.btnNet.textContent = enabled ? 'Verkko: LAN' : 'Verkko: Air-gap';
     dom.btnNet.className = enabled ? 'btn btn-success' : 'btn';
     dom.statNet.textContent = enabled ? 'Virtuaali-LAN' : 'Air-gap';
   }
@@ -7418,7 +7527,7 @@
     dom.btnPtrLock.className = pointerLocked ? 'btn btn-sm btn-primary' : 'btn btn-sm';
     dom.btnPtrLock.textContent = pointerLocked ? 'Lukittu ✓' : 'Hiirilukko';
 
-    dom.btnHudToggle.className = displayPrefs.showHud ? 'btn btn-primary' : 'btn';
+    dom.btnHudToggle.textContent = displayPrefs.showHud ? 'Suorituskyky-HUD: Päällä' : 'Suorituskyky-HUD';
     dom.perfHud.classList.toggle('hidden', !displayPrefs.showHud);
 
     const fsLabel = isFullscreen ? '⛶ Poistu <span class="kbd">F11</span>' : '⛶ Koko näyttö <span class="kbd">F11</span>';
@@ -7438,30 +7547,29 @@
     dom.fsBtnPin.className = fsHudPinned ? 'btn btn-sm btn-primary' : 'btn btn-sm';
     dom.fsBtnPin.textContent = fsHudPinned ? 'Kiinnitetty' : 'Kiinnitä';
 
+    const showAudio = isX86Mode() || isEmuMode();
     if (isEmuMode()) {
       dom.btnAudioMute.textContent = displayPrefs.audioMuted ? 'Ääni: Mykistetty' : 'Ääni: Päällä';
-      dom.btnAudioMute.className = displayPrefs.audioMuted ? 'btn btn-warn' : 'btn btn-success';
       dom.fsBtnAudio.textContent = displayPrefs.audioMuted ? 'Mykistetty' : 'Ääni';
       dom.fsBtnAudio.className = displayPrefs.audioMuted ? 'btn btn-sm btn-warn' : 'btn btn-sm btn-success';
     } else {
       const audioMode = (x86State.running && x86State.audio_mode) || currentProfile().audio_mode || 'browser';
       if (audioMode === 'off') {
         dom.btnAudioMute.textContent = 'Ääni: Pois';
-        dom.btnAudioMute.className = 'btn';
         dom.fsBtnAudio.textContent = 'Ääni: Pois';
         dom.fsBtnAudio.className = 'btn btn-sm';
       } else if (audioMode === 'host') {
         dom.btnAudioMute.textContent = 'Ääni: Isäntä';
-        dom.btnAudioMute.className = 'btn btn-success';
         dom.fsBtnAudio.textContent = 'Ääni: Host';
         dom.fsBtnAudio.className = 'btn btn-sm btn-success';
       } else {
         dom.btnAudioMute.textContent = displayPrefs.audioMuted ? 'Ääni: Mykistetty' : 'Ääni: Selain';
-        dom.btnAudioMute.className = displayPrefs.audioMuted ? 'btn btn-warn' : 'btn btn-success';
         dom.fsBtnAudio.textContent = displayPrefs.audioMuted ? 'Mykistetty' : 'Ääni';
         dom.fsBtnAudio.className = displayPrefs.audioMuted ? 'btn btn-sm btn-warn' : 'btn btn-sm btn-success';
       }
     }
+    dom.btnAudioMute.className = showAudio ? '' : 'hidden';
+    dom.fsBtnAudio.classList.toggle('hidden', !showAudio);
 
     const netEnabled = isX86Mode()
       ? (x86State.running ? Boolean(x86State.net_enabled) : Boolean(currentProfile().net_enabled !== false))
@@ -7672,6 +7780,23 @@
       }
     }, 60);
     showToast(`Lähetetty: ${combo}`, 'info', 1800);
+  }
+
+  function openToolsDropdown(anchorEl) {
+    const menu = dom.toolsDropdown;
+    if (!menu) return;
+    if (!menu.classList.contains('hidden')) {
+      menu.classList.add('hidden');
+      return;
+    }
+    dom.keysDropdown.classList.add('hidden');
+    const rect = anchorEl.getBoundingClientRect();
+    menu.classList.remove('hidden');
+    const mw = menu.offsetWidth || 215;
+    const left = Math.max(8, Math.min(window.innerWidth - mw - 8, rect.left));
+    const top = Math.min(window.innerHeight - 320, rect.bottom + 4);
+    menu.style.left = left + 'px';
+    menu.style.top = Math.max(8, top) + 'px';
   }
 
   function openKeysDropdown(anchorEl) {
@@ -8079,6 +8204,19 @@
   dom.btnPtrLock.addEventListener('click', togglePointerLock);
   dom.fsBtnPtrLock.addEventListener('click', togglePointerLock);
 
+  if (dom.btnToolsMenu && dom.toolsDropdown) {
+    dom.btnToolsMenu.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openToolsDropdown(dom.btnToolsMenu);
+    });
+    dom.toolsDropdown.addEventListener('click', (e) => {
+      const btn = e.target.closest('button');
+      if (btn && btn.id !== 'btn-keys-menu') {
+        dom.toolsDropdown.classList.add('hidden');
+      }
+    });
+  }
+
   dom.btnKeysMenu.addEventListener('click', (e) => {
     e.stopPropagation();
     openKeysDropdown(dom.btnKeysMenu);
@@ -8089,11 +8227,17 @@
   });
   dom.keysDropdown.addEventListener('click', (e) => {
     const btn = e.target.closest('button[data-combo]');
-    if (btn) sendKeyCombo(btn.getAttribute('data-combo'));
+    if (btn) {
+      sendKeyCombo(btn.getAttribute('data-combo'));
+      if (dom.toolsDropdown) dom.toolsDropdown.classList.add('hidden');
+    }
   });
   document.addEventListener('click', (e) => {
     if (!dom.keysDropdown.classList.contains('hidden') && !dom.keysDropdown.contains(e.target)) {
       dom.keysDropdown.classList.add('hidden');
+    }
+    if (dom.toolsDropdown && !dom.toolsDropdown.classList.contains('hidden') && !dom.toolsDropdown.contains(e.target)) {
+      dom.toolsDropdown.classList.add('hidden');
     }
   });
 
@@ -8436,22 +8580,56 @@
   // NEVER gunzip initrd (initramfs.cpio.gz must remain gzipped for Linux)
   dom.pickInitrd.addEventListener('change', (e) => handleCustomImagePick(e.target.files[0], 'initrd', false));
 
+  // Classic 2020 Light / Dark Theme Toggle (default: classic light gray desktop)
+  function applyUiTheme(theme, persist = true) {
+    const t = theme === 'dark' ? 'dark' : 'light';
+    document.documentElement.dataset.theme = t;
+    const label = t === 'dark' ? 'Vaalea' : 'Tumma';
+    if (dom.btnThemeToggle) dom.btnThemeToggle.textContent = label;
+    if (dom.fsBtnTheme) dom.fsBtnTheme.textContent = label;
+    if (persist) {
+      try { localStorage.setItem('isovm_theme', t); } catch (_) {}
+    }
+  }
+
+  function initUiTheme() {
+    let initial = 'light';
+    try {
+      const qs = new URLSearchParams(window.location.search);
+      const qTheme = qs.get('theme');
+      if (qTheme === 'dark' || qTheme === 'light') {
+        initial = qTheme;
+      } else {
+        const saved = localStorage.getItem('isovm_theme');
+        if (saved === 'dark' || saved === 'light') initial = saved;
+      }
+    } catch (_) {}
+    applyUiTheme(initial, false);
+    const toggle = () => {
+      const cur = document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
+      applyUiTheme(cur === 'dark' ? 'light' : 'dark', true);
+    };
+    if (dom.btnThemeToggle) dom.btnThemeToggle.addEventListener('click', toggle);
+    if (dom.fsBtnTheme) dom.fsBtnTheme.addEventListener('click', toggle);
+  }
+
   /* =========================================================================
    * 12. Startup Sequence
    * ========================================================================= */
   async function startup() {
+    initUiTheme();
     requestAnimationFrame(animationLoop);
     updateUiControls();
 
     try {
       setStatus('booting', 'Ladataan');
-      const [apiOk, hasEmbedded] = await Promise.all([
-        probePythonApi(),
-        loadEmbeddedPayloads()
-      ]);
+      // Probe local Python API BEFORE decoding ~19 MiB of embedded base64 payloads on the main thread,
+      // otherwise synchronous atob() can outlast the fetch timeout and falsely report offline mode.
+      const apiOk = await probePythonApi();
       if (!apiOk) {
         applyHostRamDefaults(null, null, null);
       }
+      const hasEmbedded = await loadEmbeddedPayloads();
 
       // Auto-load persisted .isodisk from Python local server (if available) or IndexedDB
       setProgress('Tarkistetaan tallennettua virtuaalilevyä...');
