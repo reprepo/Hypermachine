@@ -98,20 +98,48 @@ def default_data_dir() -> Path:
     return Path.home() / ".local" / "share" / "isovm"
 
 
-def detect_host_ram_mb() -> Optional[int]:
-    """Detect total physical host RAM in MiB using Python stdlib only."""
+def detect_host_memory_info() -> Dict[str, Optional[int]]:
+    """Detect host total, available physical, and available commit RAM in MiB (stdlib only)."""
+    info: Dict[str, Optional[int]] = {
+        "total_mb": None,
+        "avail_phys_mb": None,
+        "avail_commit_mb": None,
+    }
+
     # Linux: /proc/meminfo
     try:
         if os.path.isfile("/proc/meminfo"):
+            meminfo: Dict[str, int] = {}
             with open("/proc/meminfo", "r", encoding="utf-8", errors="ignore") as fh:
                 for line in fh:
-                    if line.startswith("MemTotal:"):
-                        parts = line.split()
-                        if len(parts) >= 2:
-                            kb = int(parts[1])
-                            mb = kb // 1024
-                            if mb > 0:
-                                return mb
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[0].endswith(":"):
+                        try:
+                            meminfo[parts[0][:-1]] = int(parts[1])
+                        except ValueError:
+                            pass
+            total_kb = meminfo.get("MemTotal", 0)
+            if total_kb > 0:
+                info["total_mb"] = total_kb // 1024
+            avail_kb = meminfo.get("MemAvailable", meminfo.get("MemFree", 0))
+            if avail_kb > 0:
+                info["avail_phys_mb"] = avail_kb // 1024
+            swap_free_kb = meminfo.get("SwapFree", 0)
+            commit_kb = avail_kb + max(0, swap_free_kb)
+            # If Linux strict overcommit (vm.overcommit_memory == 2) is enabled, respect CommitLimit.
+            try:
+                with open("/proc/sys/vm/overcommit_memory", "r", encoding="ascii") as oc_fh:
+                    if oc_fh.read().strip() == "2":
+                        cl = meminfo.get("CommitLimit", 0)
+                        ca = meminfo.get("Committed_AS", 0)
+                        if cl > 0:
+                            commit_kb = max(0, cl - ca)
+            except OSError:
+                pass
+            if commit_kb > 0:
+                info["avail_commit_mb"] = commit_kb // 1024
+            if info["total_mb"] is not None:
+                return info
     except OSError:
         pass
 
@@ -134,9 +162,17 @@ def detect_host_ram_mb() -> Optional[int]:
             st = _MemoryStatusEx()
             st.dwLength = ctypes.sizeof(_MemoryStatusEx)
             if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
-                mb = int(st.ullTotalPhys // (1024 * 1024))
-                if mb > 0:
-                    return mb
+                total_mb = int(st.ullTotalPhys // (1024 * 1024))
+                avail_phys_mb = int(st.ullAvailPhys // (1024 * 1024))
+                avail_commit_mb = int(st.ullAvailPageFile // (1024 * 1024))
+                if total_mb > 0:
+                    info["total_mb"] = total_mb
+                if avail_phys_mb >= 0:
+                    info["avail_phys_mb"] = avail_phys_mb
+                if avail_commit_mb >= 0:
+                    info["avail_commit_mb"] = avail_commit_mb
+                if info["total_mb"] is not None:
+                    return info
         except Exception:
             pass
 
@@ -146,7 +182,8 @@ def detect_host_ram_mb() -> Optional[int]:
             out = subprocess.check_output(["sysctl", "-n", "hw.memsize"], timeout=2)
             mb = int(out.decode("ascii").strip()) // (1024 * 1024)
             if mb > 0:
-                return mb
+                info["total_mb"] = mb
+                return info
         except Exception:
             pass
 
@@ -158,11 +195,92 @@ def detect_host_ram_mb() -> Optional[int]:
             if isinstance(pages, int) and isinstance(page_size, int) and pages > 0 and page_size > 0:
                 mb = (pages * page_size) // (1024 * 1024)
                 if mb > 0:
-                    return mb
+                    info["total_mb"] = mb
+                    return info
     except Exception:
         pass
 
-    return None
+    return info
+
+
+def detect_host_ram_mb() -> Optional[int]:
+    """Detect total physical host RAM in MiB using Python stdlib only."""
+    return detect_host_memory_info().get("total_mb")
+
+
+def is_pe_32bit(exe_path: Optional[Path]) -> bool:
+    """Return True if exe_path is a 32-bit Windows PE (x86) executable."""
+    if exe_path is None or not exe_path.is_file():
+        return False
+    try:
+        with exe_path.open("rb") as fh:
+            dos = fh.read(64)
+            if len(dos) < 64 or dos[:2] != b"MZ":
+                return False
+            pe_offset = struct.unpack_from("<I", dos, 60)[0]
+            fh.seek(pe_offset)
+            pe_hdr = fh.read(6)
+            if len(pe_hdr) < 6 or pe_hdr[:4] != b"PE\x00\x00":
+                return False
+            machine = struct.unpack_from("<H", pe_hdr, 4)[0]
+            return machine == 0x014C  # IMAGE_FILE_MACHINE_I386
+    except OSError:
+        return False
+
+
+def compute_max_safe_x86_ram_mb(
+    mem_info: Optional[Dict[str, Optional[int]]] = None,
+    *,
+    qemu_is_32bit: bool = False,
+) -> Optional[int]:
+    """Compute a conservative upper bound (MiB) for QEMU guest RAM that fits host memory."""
+    info = mem_info if mem_info is not None else detect_host_memory_info()
+    total_mb = info.get("total_mb")
+    avail_commit_mb = info.get("avail_commit_mb")
+
+    limits: List[int] = []
+    if qemu_is_32bit:
+        # 32-bit Windows processes cannot allocate >= 2 GiB contiguous guest RAM safely.
+        limits.append(1536)
+    if total_mb is not None and total_mb > 0:
+        # Leave at least 1536 MiB or 25% of physical RAM for host OS and browser.
+        limits.append(max(512, min(int(total_mb * 0.75), total_mb - 1536)))
+    if avail_commit_mb is not None and avail_commit_mb > 0:
+        # QEMU commits the entire pc.ram upfront on Windows (VirtualAlloc MEM_COMMIT).
+        # Reserve headroom for QEMU itself + host stability.
+        headroom = max(512, min(1536, avail_commit_mb // 6))
+        limits.append(max(512, avail_commit_mb - headroom))
+
+    if not limits:
+        return None
+    # Round down to 256 MiB boundary (minimum 512 MiB).
+    raw_cap = min(limits)
+    return max(512, (raw_cap // 256) * 256)
+
+
+def _is_qemu_ram_alloc_error(err_text: str) -> bool:
+    low = (err_text or "").lower()
+    if "guest memory" in low and ("pc.ram" in low or "cannot set up" in low or "cannot allocate" in low):
+        return True
+    if "cannot set up" in low and "memory" in low:
+        return True
+    if "cannot allocate memory" in low:
+        return True
+    return False
+
+
+def _build_x86_ram_fallback_steps(requested_mb: int, min_mb: int = 512) -> List[int]:
+    """Build descending fallback RAM sizes strictly smaller than requested_mb."""
+    standard_steps = [16384, 12288, 8192, 6144, 4096, 3072, 2048, 1536, 1024, 512]
+    steps = [s for s in standard_steps if min_mb <= s < requested_mb]
+    if not steps and requested_mb > min_mb:
+        steps = [min_mb]
+    return steps
+
+
+def _escape_qemu_opt(val: object) -> str:
+    """Escape commas for QEMU comma-separated option values (e.g. -drive file=...)."""
+    return str(val).replace(",", ",,")
 
 
 def default_host_half_ram_mb(
@@ -747,6 +865,27 @@ def find_x86_tool(base_name: str, data_dir: Path) -> Optional[Path]:
     return Path(found) if found else None
 
 
+def _find_sibling_ovmf_vars(code_path: Path, primary_vars: Optional[Path]) -> Optional[Path]:
+    if primary_vars is not None and primary_vars.is_file():
+        return primary_vars
+    parent = code_path.parent
+    name = code_path.name
+    lower = name.lower()
+    sibling_names: List[str] = []
+    if "edk2-x86_64" in lower:
+        sibling_names.extend(["edk2-i386-vars.fd", "edk2-x86_64-vars.fd"])
+    if "4m" in lower:
+        sibling_names.extend(["OVMF_VARS_4M.fd", "OVMF_VARS.4m.fd"])
+    if "CODE" in name:
+        sibling_names.append(name.replace("CODE", "VARS"))
+    sibling_names.extend(["OVMF_VARS.fd", "OVMF_VARS_4M.fd", "edk2-i386-vars.fd", "edk2-x86_64-vars.fd"])
+    for cand_name in sibling_names:
+        cand = parent / cand_name
+        if cand.is_file() and cand != code_path:
+            return cand
+    return None
+
+
 def find_ovmf_pair(qemu_bin: Optional[Path], data_dir: Path) -> Tuple[Optional[Path], Optional[Path]]:
     candidates: List[Tuple[Path, Optional[Path]]] = []
     if qemu_bin is not None:
@@ -788,7 +927,7 @@ def find_ovmf_pair(qemu_bin: Optional[Path], data_dir: Path) -> Tuple[Optional[P
         ])
     for code, vars_p in candidates:
         if code.is_file():
-            valid_vars = vars_p if (vars_p is not None and vars_p.is_file()) else None
+            valid_vars = _find_sibling_ovmf_vars(code, vars_p)
             return code, valid_vars
     return None, None
 
@@ -809,6 +948,9 @@ def probe_x86_capabilities(data_dir: Path) -> Dict[str, object]:
     swtpm = find_x86_tool("swtpm", data_dir)
     ovmf_code, ovmf_vars = find_ovmf_pair(qemu_bin, data_dir)
     kvm_ok = is_kvm_available()
+    mem_info = detect_host_memory_info()
+    qemu_32bit = is_pe_32bit(qemu_bin) if os.name == "nt" else False
+    max_safe_ram = compute_max_safe_x86_ram_mb(mem_info, qemu_is_32bit=qemu_32bit)
 
     if sys.platform.startswith("linux"):
         accel = "kvm" if kvm_ok else "tcg"
@@ -828,6 +970,11 @@ def probe_x86_capabilities(data_dir: Path) -> Dict[str, object]:
         "ovmf_vars": str(ovmf_vars) if ovmf_vars else None,
         "kvm_available": kvm_ok,
         "recommended_accel": accel,
+        "qemu_is_32bit": qemu_32bit,
+        "host_ram_mb": mem_info.get("total_mb"),
+        "host_avail_ram_mb": mem_info.get("avail_phys_mb"),
+        "host_avail_commit_mb": mem_info.get("avail_commit_mb"),
+        "max_safe_ram_mb": max_safe_ram,
     }
 
 
@@ -875,8 +1022,13 @@ def _alloc_free_tcp_port(start: int = 0, end: int = 0) -> int:
 def default_os_profiles(data_dir: Path) -> Dict[str, Dict[str, object]]:
     profiles_root = data_dir / "profiles"
     wasm_ram_mb = default_wasm_ram_mb()
-    ubuntu_ram_mb = default_host_half_ram_mb(min_mb=512, max_mb=32768, fallback_mb=2048)
-    windows_ram_mb = default_host_half_ram_mb(min_mb=1024, max_mb=32768, fallback_mb=4096)
+    # Cap automatic x86_64 defaults to 4096 MiB (and safe host headroom) so Windows commit limits
+    # are not exceeded out of the box on 8-16 GiB machines.
+    safe_cap = compute_max_safe_x86_ram_mb()
+    ubuntu_cap = min(4096, safe_cap) if safe_cap is not None else 4096
+    windows_cap = min(4096, safe_cap) if safe_cap is not None else 4096
+    ubuntu_ram_mb = default_host_half_ram_mb(min_mb=512, max_mb=max(512, ubuntu_cap), fallback_mb=2048)
+    windows_ram_mb = default_host_half_ram_mb(min_mb=1024, max_mb=max(1024, windows_cap), fallback_mb=4096)
     return {
         "alpine": {
             "id": "alpine",
@@ -1022,6 +1174,8 @@ class QemuX86Manager:
         self.accel_used: str = "tcg"
         self.audio_mode_used: str = "browser"
         self.vga_model_used: str = "std"
+        self.ram_mb_used: int = 0
+        self.ram_adjusted_from_mb: Optional[int] = None
         self.last_error: str = ""
         self._serial_sock: Optional[socket.socket] = None
         self._log_buf = bytearray()
@@ -1094,6 +1248,8 @@ class QemuX86Manager:
                 "accel": self.accel_used if running else None,
                 "audio_mode": self.audio_mode_used if running else None,
                 "vga_model": self.vga_model_used if running else None,
+                "ram_mb": self.ram_mb_used if running else None,
+                "ram_adjusted_from_mb": self.ram_adjusted_from_mb if running else None,
                 "pid": self.proc.pid if (running and self.proc) else None,
                 "uptime_sec": round(time.time() - self.started_at, 1) if running else 0.0,
                 "disk_path": disk_path_str,
@@ -1295,7 +1451,9 @@ class QemuX86Manager:
                 raise FileNotFoundError(msg)
 
             is_windows = str(profile.get("guest_os") or "linux").lower() == "windows"
-            ram_mb = max(256, int(profile.get("ram_mb") or (4096 if is_windows else 2048)))
+            requested_ram_mb = max(256, int(profile.get("ram_mb") or (4096 if is_windows else 2048)))
+            ram_mb = requested_ram_mb
+            ram_adjusted_from_mb: Optional[int] = None
             cpus = max(1, min(32, int(profile.get("cpus") or 2)))
             firmware = str(profile.get("firmware") or "uefi").lower()
             disk_bus = str(profile.get("disk_bus") or ("sata" if is_windows else "virtio")).lower()
@@ -1305,48 +1463,44 @@ class QemuX86Manager:
             boot_order = str(profile.get("boot_order") or "auto").lower()
             accel_req = str(profile.get("accel") or "auto").lower()
 
+            qemu_32bit = bool(caps.get("qemu_is_32bit"))
+            max_safe_ram = caps.get("max_safe_ram_mb")
+            avail_commit_mb = caps.get("host_avail_commit_mb")
+
+            if qemu_32bit and ram_mb > 1536:
+                ram_adjusted_from_mb = requested_ram_mb
+                ram_mb = 1536
+                self.append_log_line(
+                    f"[IsoVM x86_64] Varoitus: 32-bittinen QEMU havaittu — rajataan RAM "
+                    f"{requested_ram_mb} MiB -> {ram_mb} MiB."
+                )
+            elif (
+                isinstance(avail_commit_mb, int)
+                and avail_commit_mb > 0
+                and ram_mb > max(512, avail_commit_mb - 256)
+            ):
+                clamped = max_safe_ram if isinstance(max_safe_ram, int) else max(512, ((avail_commit_mb - 512) // 256) * 256)
+                clamped = max(512, min(ram_mb, clamped))
+                if clamped < ram_mb:
+                    ram_adjusted_from_mb = requested_ram_mb
+                    ram_mb = clamped
+                    self.append_log_line(
+                        f"[IsoVM x86_64] Varoitus: Isäntäkoneen vapaa commit-muisti (~{avail_commit_mb} MiB) "
+                        f"ei riitä {requested_ram_mb} MiB RAM-muistille — pienennetään automaattisesti {ram_mb} MiB:iin."
+                    )
+
             rec_accel = str(caps.get("recommended_accel") or "tcg")
             effective_accel = rec_accel if accel_req == "auto" else accel_req
 
-            vnc_port = _alloc_free_tcp_port(5910, 5999)
-            vnc_disp = vnc_port - 5900
-            mon_port = _alloc_free_tcp_port()
-            ser_port = _alloc_free_tcp_port()
+            audio_mode = str(profile.get("audio_mode") or "browser").lower()
+            if audio_mode not in ("browser", "host", "off"):
+                audio_mode = "browser"
+            vga_model = str(profile.get("vga_model") or ("std" if is_windows else "virtio")).lower()
+            if vga_model not in ("std", "virtio", "qxl"):
+                vga_model = "std"
 
-            args: List[str] = [str(qemu_bin)]
-
-            # 1. Accelerator with safe TCG fallback
-            if effective_accel == "kvm":
-                args += ["-accel", "kvm", "-accel", "tcg"]
-            elif effective_accel == "whpx":
-                args += ["-accel", "whpx,kernel-irqchip=off", "-accel", "tcg"]
-            elif effective_accel == "hvf":
-                args += ["-accel", "hvf", "-accel", "tcg"]
-            else:
-                effective_accel = "tcg"
-                args += ["-accel", "tcg"]
-
-            # 2. Machine, RAM, CPU, RTC
-            args += ["-machine", "q35", "-m", f"{ram_mb}M"]
-            if cpus > 1:
-                args += ["-smp", f"{cpus},sockets=1,cores={cpus},threads=1"]
-
-            if is_windows:
-                if effective_accel == "kvm":
-                    args += [
-                        "-cpu",
-                        "host,hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time,hv_vpindex,hv_synic,hv_stimer",
-                    ]
-                else:
-                    args += ["-cpu", "max,hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time"]
-                args += ["-rtc", "base=localtime,clock=host"]
-            else:
-                args += ["-cpu", "host" if effective_accel == "kvm" else "max"]
-                args += ["-rtc", "base=utc,clock=host"]
-
-            args += ["-boot", "menu=on"]
-
-            # 3. Firmware (UEFI OVMF or SeaBIOS)
+            # Prepare persistent OVMF_VARS once before launch attempts
+            fw_pflash_args: List[str] = []
             if firmware == "uefi" and ovmf_code is not None:
                 if ovmf_vars_tpl is not None:
                     vars_qcow2 = profile_dir / "OVMF_VARS.qcow2"
@@ -1368,20 +1522,28 @@ class QemuX86Manager:
                             vars_path = vars_qcow2
                     if vars_fmt == "raw" and not vars_raw.is_file():
                         shutil.copyfile(ovmf_vars_tpl, vars_raw)
-                    args += [
+                    fw_pflash_args = [
                         "-drive",
-                        f"if=pflash,format=raw,readonly=on,file={ovmf_code}",
+                        f"if=pflash,format=raw,readonly=on,file={_escape_qemu_opt(ovmf_code)}",
                         "-drive",
-                        f"if=pflash,format={vars_fmt},file={vars_path}",
+                        f"if=pflash,format={vars_fmt},file={_escape_qemu_opt(vars_path)}",
                     ]
                 else:
-                    args += ["-bios", str(ovmf_code)]
+                    # Modern split EDK2/OVMF code images (e.g. edk2-x86_64-code.fd, 3.6 MiB)
+                    # MUST be loaded via pflash, NOT `-bios` (which fails with "could not load PC BIOS").
+                    fw_pflash_args = [
+                        "-drive",
+                        f"if=pflash,format=raw,readonly=on,file={_escape_qemu_opt(ovmf_code)}",
+                    ]
+                    self.append_log_line(
+                        "[IsoVM x86_64] Huom: OVMF_VARS-pohjaa ei löytynyt — käynnistetään UEFI readonly-pflash-tilassa."
+                    )
             elif firmware == "uefi":
                 self.append_log_line(
                     "[IsoVM x86_64] Varoitus: OVMF UEFI -firmwarea ei löytynyt, käytetään SeaBIOSia."
                 )
 
-            # 4. Boot priority indices
+            # Boot priority indices
             if iso_path is not None:
                 if boot_order == "disk":
                     disk_boot_idx, cd_boot_idx = 1, 2
@@ -1391,120 +1553,237 @@ class QemuX86Manager:
             else:
                 disk_boot_idx, cd_boot_idx = 1, 2
 
-            # 5. Primary virtual disk
-            args += ["-drive", f"id=disk0,if=none,format={disk_fmt},file={disk_path}"]
-            if disk_bus == "virtio":
-                args += ["-device", f"virtio-blk-pci,drive=disk0,bootindex={disk_boot_idx}"]
-            else:
-                args += ["-device", f"ide-hd,drive=disk0,bus=ide.0,bootindex={disk_boot_idx}"]
+            def _build_args(attempt_ram_mb: int, vnc_disp: int, mon_port: int, ser_port: int, tpm_sock: Optional[Path]) -> List[str]:
+                cmd: List[str] = [str(qemu_bin)]
 
-            # 6. Installation ISO & optional drivers ISO
-            if iso_path is not None:
-                args += [
-                    "-drive",
-                    f"id=cd0,if=none,media=cdrom,readonly=on,file={iso_path}",
-                    "-device",
-                    f"ide-cd,drive=cd0,bus=ide.1,bootindex={cd_boot_idx}",
-                ]
-            if drv_path is not None:
-                args += [
-                    "-drive",
-                    f"id=cd1,if=none,media=cdrom,readonly=on,file={drv_path}",
-                    "-device",
-                    "ide-cd,drive=cd1,bus=ide.2",
-                ]
-
-            # 7. Networking — SLIRP user-mode NAT for real internet (0 admin rights)
-            # Always attach NIC so F7 Air-gap toggle works live via `set_link nic0 on|off`.
-            args += ["-netdev", "user,id=net0"]
-            if nic_model == "virtio":
-                args += ["-device", "virtio-net-pci,netdev=net0,id=nic0"]
-            else:
-                args += ["-device", "e1000e,netdev=net0,id=nic0"]
-
-            # 8. Graphics (VNC loopback) + Audio (WebAudio via VNC or Host native) + USB input
-            audio_mode = str(profile.get("audio_mode") or "browser").lower()
-            if audio_mode not in ("browser", "host", "off"):
-                audio_mode = "browser"
-            vga_model = str(profile.get("vga_model") or ("std" if is_windows else "virtio")).lower()
-            if vga_model not in ("std", "virtio", "qxl"):
-                vga_model = "std"
-
-            if vga_model == "virtio":
-                args += ["-device", "virtio-vga"]
-            elif vga_model == "qxl":
-                args += ["-device", "qxl-vga"]
-            else:
-                args += ["-vga", "std"]
-
-            args += [
-                "-device", "qemu-xhci",
-                "-device", "usb-tablet",
-                "-device", "usb-kbd",
-            ]
-
-            vnc_target = f"127.0.0.1:{vnc_disp}"
-            if audio_mode == "browser":
-                args += [
-                    "-audiodev", "none,id=snd0",
-                    "-device", "ich9-intel-hda",
-                    "-device", "hda-duplex,audiodev=snd0",
-                ]
-                vnc_target = f"127.0.0.1:{vnc_disp},audiodev=snd0"
-            elif audio_mode == "host":
-                host_drv = detect_host_audio_driver()
-                args += [
-                    "-audiodev", f"{host_drv},id=snd0",
-                    "-device", "ich9-intel-hda",
-                    "-device", "hda-duplex,audiodev=snd0",
-                ]
-
-            args += [
-                "-vnc", vnc_target,
-                "-monitor", f"tcp:127.0.0.1:{mon_port},server=on,wait=off",
-                "-serial", f"tcp:127.0.0.1:{ser_port},server=on,wait=off",
-            ]
-
-            # 9. Optional software TPM 2.0 (for Windows 11)
-            if tpm_req:
-                if swtpm_bin is not None and os.name != "nt":
-                    tpm_sock = self._start_swtpm(profile_dir, swtpm_bin)
-                    if tpm_sock is not None:
-                        args += [
-                            "-chardev", f"socket,id=chrtpm,path={tpm_sock}",
-                            "-tpmdev", "emulator,id=tpm0,chardev=chrtpm",
-                            "-device", "tpm-tis,tpmdev=tpm0",
-                        ]
+                # 1. Accelerator with safe TCG fallback
+                if effective_accel == "kvm":
+                    cmd += ["-accel", "kvm", "-accel", "tcg"]
+                elif effective_accel == "whpx":
+                    cmd += ["-accel", "whpx,kernel-irqchip=off", "-accel", "tcg"]
+                elif effective_accel == "hvf":
+                    cmd += ["-accel", "hvf", "-accel", "tcg"]
                 else:
-                    self.append_log_line(
-                        "[IsoVM x86_64] Varoitus: swtpm (TPM 2.0) ei saatavilla, käynnistetään ilman TPM:ää."
-                    )
+                    cmd += ["-accel", "tcg"]
 
-            self.append_log_line(
-                f"[IsoVM x86_64] Käynnistetään {profile.get('name', profile_id)} "
-                f"({ram_mb} MiB RAM · {cpus} vCPU · {effective_accel.upper()} · "
-                f"Internet: {'Päällä (NAT)' if net_enabled else 'Air-gap'})"
-            )
-            if iso_path is not None:
-                self.append_log_line(f"[IsoVM x86_64] ISO: {iso_path}")
-            self.append_log_line(f"[IsoVM x86_64] Levy: {disk_path} ({disk_fmt}, {disk_gb} GiB)")
+                # 2. Machine, RAM, CPU, RTC
+                cmd += ["-machine", "q35", "-m", f"{attempt_ram_mb}M"]
+                if cpus > 1:
+                    cmd += ["-smp", f"{cpus},sockets=1,cores={cpus},threads=1"]
 
-            try:
-                proc = subprocess.Popen(
-                    args,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.PIPE,
+                if is_windows:
+                    if effective_accel == "kvm":
+                        cmd += [
+                            "-cpu",
+                            "host,hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time,hv_vpindex,hv_synic,hv_stimer",
+                        ]
+                    else:
+                        cmd += ["-cpu", "max,hv_relaxed,hv_vapic,hv_spinlocks=0x1fff,hv_time"]
+                    cmd += ["-rtc", "base=localtime,clock=host"]
+                else:
+                    cmd += ["-cpu", "host" if effective_accel == "kvm" else "max"]
+                    cmd += ["-rtc", "base=utc,clock=host"]
+
+                cmd += ["-boot", "menu=on"]
+
+                # 3. Firmware (UEFI OVMF via pflash or default SeaBIOS)
+                if fw_pflash_args:
+                    cmd += fw_pflash_args
+
+                # 5. Primary virtual disk
+                cmd += ["-drive", f"id=disk0,if=none,format={disk_fmt},file={_escape_qemu_opt(disk_path)}"]
+                if disk_bus == "virtio":
+                    cmd += ["-device", f"virtio-blk-pci,drive=disk0,bootindex={disk_boot_idx}"]
+                else:
+                    cmd += ["-device", f"ide-hd,drive=disk0,bus=ide.0,bootindex={disk_boot_idx}"]
+
+                # 6. Installation ISO & optional drivers ISO
+                if iso_path is not None:
+                    cmd += [
+                        "-drive",
+                        f"id=cd0,if=none,media=cdrom,readonly=on,file={_escape_qemu_opt(iso_path)}",
+                        "-device",
+                        f"ide-cd,drive=cd0,bus=ide.1,bootindex={cd_boot_idx}",
+                    ]
+                if drv_path is not None:
+                    cmd += [
+                        "-drive",
+                        f"id=cd1,if=none,media=cdrom,readonly=on,file={_escape_qemu_opt(drv_path)}",
+                        "-device",
+                        "ide-cd,drive=cd1,bus=ide.2",
+                    ]
+
+                # 7. Networking — SLIRP user-mode NAT for real internet (0 admin rights)
+                cmd += ["-netdev", "user,id=net0"]
+                if nic_model == "virtio":
+                    cmd += ["-device", "virtio-net-pci,netdev=net0,id=nic0"]
+                else:
+                    cmd += ["-device", "e1000e,netdev=net0,id=nic0"]
+
+                # 8. Graphics (VNC loopback) + Audio + USB input
+                if vga_model == "virtio":
+                    cmd += ["-device", "virtio-vga"]
+                elif vga_model == "qxl":
+                    cmd += ["-device", "qxl-vga"]
+                else:
+                    cmd += ["-vga", "std"]
+
+                cmd += [
+                    "-device", "qemu-xhci",
+                    "-device", "usb-tablet",
+                    "-device", "usb-kbd",
+                ]
+
+                vnc_target = f"127.0.0.1:{vnc_disp}"
+                if audio_mode == "browser":
+                    cmd += [
+                        "-audiodev", "none,id=snd0",
+                        "-device", "ich9-intel-hda",
+                        "-device", "hda-duplex,audiodev=snd0",
+                    ]
+                    vnc_target = f"127.0.0.1:{vnc_disp},audiodev=snd0"
+                elif audio_mode == "host":
+                    host_drv = detect_host_audio_driver()
+                    cmd += [
+                        "-audiodev", f"{host_drv},id=snd0",
+                        "-device", "ich9-intel-hda",
+                        "-device", "hda-duplex,audiodev=snd0",
+                    ]
+
+                cmd += [
+                    "-vnc", vnc_target,
+                    "-monitor", f"tcp:127.0.0.1:{mon_port},server=on,wait=off",
+                    "-serial", f"tcp:127.0.0.1:{ser_port},server=on,wait=off",
+                ]
+
+                # 9. Optional software TPM 2.0 (for Windows 11)
+                if tpm_sock is not None:
+                    cmd += [
+                        "-chardev", f"socket,id=chrtpm,path={_escape_qemu_opt(tpm_sock)}",
+                        "-tpmdev", "emulator,id=tpm0,chardev=chrtpm",
+                        "-device", "tpm-tis,tpmdev=tpm0",
+                    ]
+                return cmd
+
+            if effective_accel not in ("kvm", "whpx", "hvf"):
+                effective_accel = "tcg"
+
+            ram_attempts = [ram_mb] + _build_x86_ram_fallback_steps(ram_mb, min_mb=512)
+            ram_attempts = ram_attempts[:5]
+
+            proc: Optional[subprocess.Popen] = None
+            vnc_port = 0
+            mon_port = 0
+            ser_port = 0
+            vnc_ready = False
+            final_ram_mb = ram_mb
+
+            for idx, attempt_ram_mb in enumerate(ram_attempts):
+                vnc_port = _alloc_free_tcp_port(5910, 5999)
+                vnc_disp = vnc_port - 5900
+                mon_port = _alloc_free_tcp_port()
+                ser_port = _alloc_free_tcp_port()
+
+                tpm_sock: Optional[Path] = None
+                if tpm_req:
+                    if swtpm_bin is not None and os.name != "nt":
+                        tpm_sock = self._start_swtpm(profile_dir, swtpm_bin)
+                    elif idx == 0:
+                        self.append_log_line(
+                            "[IsoVM x86_64] Varoitus: swtpm (TPM 2.0) ei saatavilla, käynnistetään ilman TPM:ää."
+                        )
+
+                args = _build_args(attempt_ram_mb, vnc_disp, mon_port, ser_port, tpm_sock)
+
+                self.append_log_line(
+                    f"[IsoVM x86_64] Käynnistetään {profile.get('name', profile_id)} "
+                    f"({attempt_ram_mb} MiB RAM · {cpus} vCPU · {effective_accel.upper()} · "
+                    f"Internet: {'Päällä (NAT)' if net_enabled else 'Air-gap'})"
                 )
-            except OSError as exc:
-                self._cleanup_helpers()
-                self.last_error = f"QEMU käynnistys epäonnistui: {exc}"
-                raise RuntimeError(self.last_error) from exc
+                if idx == 0:
+                    if iso_path is not None:
+                        self.append_log_line(f"[IsoVM x86_64] ISO: {iso_path}")
+                    self.append_log_line(f"[IsoVM x86_64] Levy: {disk_path} ({disk_fmt}, {disk_gb} GiB)")
 
+                try:
+                    proc = subprocess.Popen(
+                        args,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.PIPE,
+                    )
+                except OSError as exc:
+                    self._cleanup_helpers()
+                    self.last_error = f"QEMU käynnistys epäonnistui: {exc}"
+                    raise RuntimeError(self.last_error) from exc
+
+                # Wait for VNC socket or early exit (up to 5s to catch slower Windows VirtualAlloc failures)
+                deadline = time.monotonic() + 5.0
+                vnc_ready = False
+                early_err: Optional[str] = None
+                while time.monotonic() < deadline:
+                    if proc.poll() is not None:
+                        err_text = ""
+                        if proc.stderr is not None:
+                            try:
+                                err_text = proc.stderr.read().decode("utf-8", errors="replace").strip()
+                            except Exception:
+                                pass
+                        early_err = err_text or f"QEMU pysähtyi heti (exit {proc.returncode})"
+                        break
+                    try:
+                        with socket.create_connection(("127.0.0.1", vnc_port), timeout=0.15):
+                            vnc_ready = True
+                            break
+                    except OSError:
+                        time.sleep(0.08)
+
+                # Brief post-VNC liveness check in case QEMU failed right after binding VNC
+                if early_err is None and vnc_ready:
+                    time.sleep(0.15)
+                    if proc.poll() is not None:
+                        err_text = ""
+                        if proc.stderr is not None:
+                            try:
+                                err_text = proc.stderr.read().decode("utf-8", errors="replace").strip()
+                            except Exception:
+                                pass
+                        early_err = err_text or f"QEMU pysähtyi heti (exit {proc.returncode})"
+                        vnc_ready = False
+
+                if early_err is not None:
+                    self._cleanup_helpers()
+                    proc = None
+                    if _is_qemu_ram_alloc_error(early_err) and idx + 1 < len(ram_attempts):
+                        next_ram = ram_attempts[idx + 1]
+                        if ram_adjusted_from_mb is None:
+                            ram_adjusted_from_mb = requested_ram_mb
+                        self.append_log_line(
+                            f"[IsoVM x86_64] Varoitus: {attempt_ram_mb} MiB RAM-muistin varaus epäonnistui (pc.ram). "
+                            f"Yritetään uudelleen {next_ram} MiB RAM:lla..."
+                        )
+                        continue
+                    if _is_qemu_ram_alloc_error(early_err):
+                        early_err = (
+                            f"{early_err}\n"
+                            "Vinkki: Isäntäkoneen vapaa muisti tai Windowsin sivutustiedosto (Commit Limit) ei riittänyt. "
+                            "Pienennä RAM-asetusta (esim. 2 GiB) tai sulje raskaita ohjelmia."
+                        )
+                    self.last_error = early_err
+                    self.append_log_line(f"[IsoVM x86_64 virhe] {self.last_error}")
+                    raise RuntimeError(self.last_error)
+
+                final_ram_mb = attempt_ram_mb
+                if final_ram_mb != requested_ram_mb and ram_adjusted_from_mb is None:
+                    ram_adjusted_from_mb = requested_ram_mb
+                break
+
+            assert proc is not None
             self.proc = proc
             self.active_profile_id = profile_id
             self.active_profile = dict(profile)
             self.active_profile["disk_path"] = str(disk_path)
+            self.active_profile["ram_mb"] = final_ram_mb
             self.vnc_port = vnc_port
             self.monitor_port = mon_port
             self.serial_port = ser_port
@@ -1514,30 +1793,9 @@ class QemuX86Manager:
             self.accel_used = effective_accel
             self.audio_mode_used = audio_mode
             self.vga_model_used = vga_model
+            self.ram_mb_used = final_ram_mb
+            self.ram_adjusted_from_mb = ram_adjusted_from_mb
             self._stop_threads.clear()
-
-            # Wait briefly to detect immediate QEMU startup errors
-            deadline = time.monotonic() + 2.5
-            vnc_ready = False
-            while time.monotonic() < deadline:
-                if proc.poll() is not None:
-                    err_text = ""
-                    if proc.stderr is not None:
-                        try:
-                            err_text = proc.stderr.read().decode("utf-8", errors="replace").strip()
-                        except Exception:
-                            pass
-                    self.proc = None
-                    self._cleanup_helpers()
-                    self.last_error = err_text or f"QEMU pysähtyi heti (exit {proc.returncode})"
-                    self.append_log_line(f"[IsoVM x86_64 virhe] {self.last_error}")
-                    raise RuntimeError(self.last_error)
-                try:
-                    with socket.create_connection(("127.0.0.1", vnc_port), timeout=0.15):
-                        vnc_ready = True
-                        break
-                except OSError:
-                    time.sleep(0.08)
 
             # Background stderr reader
             def _stderr_pump(p: subprocess.Popen) -> None:
@@ -2388,6 +2646,8 @@ Vierasosoite (QEMU NAT): <code>{html_mod.escape(urls["guest_url"])}</code></p>
                         return
                     st = state.x86.start(prof)
                     with state.lock:
+                        if st.get("ram_adjusted_from_mb") and isinstance(st.get("ram_mb"), int):
+                            state.update_profile(pid, {"ram_mb": st["ram_mb"]})
                         profiles = state.profiles_with_runtime()
                     self._send_json(200, {"ok": True, "active_x86": st, "profiles": profiles})
                 except Exception as exc:

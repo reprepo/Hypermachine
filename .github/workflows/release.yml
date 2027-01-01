@@ -144,6 +144,9 @@ jobs:
         shell: pwsh
         run: |
           $candidates = @(
+            "${env:ProgramFiles}\Inno Setup 7",
+            "${env:ProgramFiles(x86)}\Inno Setup 7",
+            "${env:LOCALAPPDATA}\Programs\Inno Setup 7",
             "${env:ProgramFiles(x86)}\Inno Setup 6",
             "${env:ProgramFiles}\Inno Setup 6",
             "${env:LOCALAPPDATA}\Programs\Inno Setup 6"

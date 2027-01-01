@@ -661,6 +661,7 @@ fn find_matching_ovmf_vars_template(code_path: &Path, qemu_bin: Option<&Path>) -
             sibling_names.push("OVMF_VARS.4m.fd".to_string());
         } else if lower.contains("edk2-x86_64") {
             sibling_names.push("edk2-i386-vars.fd".to_string());
+            sibling_names.push("edk2-x86_64-vars.fd".to_string());
         }
         if file_name.contains("CODE") {
             sibling_names.push(file_name.replace("CODE", "VARS"));
@@ -1174,11 +1175,16 @@ pub fn build_qemu_args_with_sockets(
                         "if=pflash,format=raw,file={}",
                         escape_qemu_value(&vars.to_string_lossy())
                     ));
-                } else if let Some(fw) = config
-                    .ovmf_code_path
-                    .as_ref()
-                    .or(config.firmware_path.as_ref())
-                {
+                } else if let Some(code) = &config.ovmf_code_path {
+                    // Split EDK2/OVMF code images (e.g. edk2-x86_64-code.fd, 3.6 MiB)
+                    // cannot be loaded via `-bios` (QEMU fails with "could not load PC BIOS").
+                    // Attach as read-only pflash so UEFI boots even without a VARS template.
+                    args.push("-drive".to_string());
+                    args.push(format!(
+                        "if=pflash,format=raw,readonly=on,file={}",
+                        escape_qemu_value(&code.to_string_lossy())
+                    ));
+                } else if let Some(fw) = &config.firmware_path {
                     args.push("-bios".to_string());
                     args.push(fw.to_string_lossy().into_owned());
                 }
@@ -2527,6 +2533,30 @@ mod tests {
             err.to_string().contains("non-loopback VNC"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn uefi_code_without_vars_uses_readonly_pflash_not_bios() {
+        let mut cfg = QemuConfig::default();
+        cfg.arch = "x86_64".to_string();
+        cfg.accel = QemuAccel::Tcg;
+        cfg.firmware_mode = FirmwareMode::Uefi;
+        cfg.ovmf_code_path = Some(PathBuf::from(
+            r"C:\Users\reporei\scoop\apps\qemu\current\share\edk2-x86_64-code.fd",
+        ));
+        cfg.ovmf_vars_path = None;
+
+        let args = build_qemu_args(&cfg);
+        assert!(
+            !args.iter().any(|a| a == "-bios"),
+            "split edk2/OVMF code must never use -bios: {args:?}"
+        );
+        assert!(args.windows(2).any(|w| {
+            w == [
+                "-drive",
+                r"if=pflash,format=raw,readonly=on,file=C:\Users\reporei\scoop\apps\qemu\current\share\edk2-x86_64-code.fd",
+            ]
+        }));
     }
 
     #[test]

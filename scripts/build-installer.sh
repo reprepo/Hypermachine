@@ -216,6 +216,8 @@ find_iscc() {
   local wine_prefix="${WINEPREFIX:-${HOME}/.wine}"
   local candidate
   local candidates=(
+    "${wine_prefix}/drive_c/Program Files/Inno Setup 7/ISCC.exe"
+    "${wine_prefix}/drive_c/Program Files (x86)/Inno Setup 7/ISCC.exe"
     "${wine_prefix}/drive_c/Program Files (x86)/Inno Setup 6/ISCC.exe"
     "${wine_prefix}/drive_c/Program Files/Inno Setup 6/ISCC.exe"
   )
@@ -227,7 +229,9 @@ find_iscc() {
   done
 
   shopt -s nullglob
-  for candidate in "${wine_prefix}"/drive_c/users/*/AppData/Local/Programs/"Inno Setup 6"/ISCC.exe; do
+  for candidate in \
+    "${wine_prefix}"/drive_c/users/*/AppData/Local/Programs/"Inno Setup 7"/ISCC.exe \
+    "${wine_prefix}"/drive_c/users/*/AppData/Local/Programs/"Inno Setup 6"/ISCC.exe; do
     if [ -f "${candidate}" ]; then
       shopt -u nullglob
       echo "${candidate}"

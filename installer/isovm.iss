@@ -1,8 +1,8 @@
-﻿; IsoVM (Hypermachine) - Inno Setup 6 Installer Script
+﻿; IsoVM (Hypermachine) - Inno Setup 6/7 Installer Script
 ; Supports per-user (zero-admin, default) and per-machine (admin) installs.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.3.1"
+  #define MyAppVersion "0.3.2"
 #endif
 #ifndef StageDir
   #define StageDir "..\dist\installer-stage"
@@ -12,6 +12,15 @@
 #endif
 #ifndef OutputBaseName
   #define OutputBaseName "IsoVM-Setup-x86_64"
+#endif
+
+#if Pos(":", StageDir) == 2 || Copy(StageDir, 1, 1) == "\" || Copy(StageDir, 1, 1) == "/"
+  #define _StageProbe AddBackslash(StageDir) + "isovm.bat"
+#else
+  #define _StageProbe AddBackslash(SourcePath) + AddBackslash(StageDir) + "isovm.bat"
+#endif
+#if !FileExists(_StageProbe)
+  #pragma error "Staged installer files not found (" + _StageProbe + "). Run .\scripts\build-installer.ps1 (or -StageOnly) before compiling installer\isovm.iss."
 #endif
 
 [Setup]

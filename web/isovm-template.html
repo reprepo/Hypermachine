@@ -2271,11 +2271,14 @@
       osProfiles.alpine.ram_mb = wasmMb;
     }
     if (halfMb) {
+      const safeCap = (x86Caps && typeof x86Caps.max_safe_ram_mb === 'number' && x86Caps.max_safe_ram_mb > 0)
+        ? Math.min(4096, Math.round(x86Caps.max_safe_ram_mb))
+        : 4096;
       if (!osProfiles.ubuntu._fromServer) {
-        osProfiles.ubuntu.ram_mb = Math.max(512, Math.min(32768, halfMb));
+        osProfiles.ubuntu.ram_mb = Math.max(512, Math.min(Math.max(512, safeCap), halfMb));
       }
       if (!osProfiles.windows._fromServer) {
-        osProfiles.windows.ram_mb = Math.max(1024, Math.min(32768, halfMb));
+        osProfiles.windows.ram_mb = Math.max(1024, Math.min(Math.max(1024, safeCap), halfMb));
       }
     }
 
@@ -4122,6 +4125,12 @@
     addPill(`Kiihdytys: ${accel}`, accel !== 'TCG' ? 'ok' : 'warn');
     addPill(x86Caps.ovmf_code ? 'UEFI (OVMF): OK' : 'UEFI: puuttuu (BIOS)', x86Caps.ovmf_code ? 'ok' : 'warn');
     addPill(x86Caps.swtpm ? 'TPM 2.0 (swtpm): OK' : 'TPM 2.0: puuttuu', x86Caps.swtpm ? 'ok' : 'warn');
+    if (x86Caps.qemu_is_32bit) {
+      addPill('QEMU 32-bit (max ~1.5 GiB RAM)', 'warn');
+    } else if (typeof x86Caps.max_safe_ram_mb === 'number' && x86Caps.max_safe_ram_mb > 0) {
+      const safeGb = (x86Caps.max_safe_ram_mb / 1024).toFixed(1).replace(/\.0$/, '');
+      addPill(`Suositeltu max RAM: ${safeGb} GiB`, x86Caps.max_safe_ram_mb >= 2048 ? 'ok' : 'warn');
+    }
     addPill('Internet: User-mode NAT (0 Admin)', 'ok');
   }
 
@@ -4327,11 +4336,19 @@
 
     // Connect built-in browser RFB/VNC client directly to QEMU display
     vncClient.connect();
-    showToast(
-      `${profName} käynnistetty (${(x86State.accel || 'tcg').toUpperCase()} · Internet ${x86State.net_enabled ? 'PÄÄLLÄ' : 'Air-gap'}).`,
-      'ok',
-      3800
-    );
+    if (x86State.ram_adjusted_from_mb && x86State.ram_mb) {
+      showToast(
+        `${profName} käynnistetty: RAM säädetty automaattisesti ${x86State.ram_adjusted_from_mb} -> ${x86State.ram_mb} MiB isäntämuistin mukaan.`,
+        'warn',
+        5500
+      );
+    } else {
+      showToast(
+        `${profName} käynnistetty (${(x86State.accel || 'tcg').toUpperCase()} · Internet ${x86State.net_enabled ? 'PÄÄLLÄ' : 'Air-gap'}).`,
+        'ok',
+        3800
+      );
+    }
   }
 
   async function stopX86Vm(quiet = false) {
