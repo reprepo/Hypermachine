@@ -1,6 +1,7 @@
 //! RV64GC (RV64IMAFDC + Zicsr + Zifencei) CPU interpreter, Block-Cache, and Cranelift JIT engine.
 
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 use crate::block_cache::{BlockCache, MAX_BLOCK_INSNS};
 use crate::bus::SystemBus;
@@ -49,6 +50,12 @@ pub struct Cpu {
     pub wfi: bool,
 }
 
+impl Drop for Cpu {
+    fn drop(&mut self) {
+        self.zeroize_state();
+    }
+}
+
 impl Cpu {
     /// Creates a new RV64GC CPU starting in Machine mode at `pc`.
     pub fn new(pc: u64) -> Self {
@@ -86,11 +93,19 @@ impl Cpu {
 
     /// Resets the CPU back to Machine mode at `pc` and invalidates all caches.
     pub fn reset(&mut self, pc: u64) {
-        self.x = [0; 32];
-        self.f = [0; 32];
+        self.zeroize_state();
         self.pc = pc;
         self.priv_mode = Privilege::Machine;
         self.csr.reset();
+    }
+
+    /// Securely wipes all CPU architectural registers, CSRs, TLB, block cache, and JIT cache.
+    pub fn zeroize_state(&mut self) {
+        self.x.zeroize();
+        self.f.zeroize();
+        self.pc.zeroize();
+        self.priv_mode = Privilege::User;
+        self.csr.zeroize_all();
         self.mmu.flush_tlb();
         self.block_cache.invalidate_all();
         if let Some(jit) = &mut self.jit {

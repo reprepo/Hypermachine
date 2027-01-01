@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 use super::{
     GuestMemory, ReadCappedError, VirtQueue, VirtioDevice, VIRTIO_F_VERSION_1, VIRTIO_ID_GPU,
@@ -89,6 +90,19 @@ impl GpuFramebufferState {
             generation: 0,
         }
     }
+
+    /// Securely wipes all framebuffer pixels to black and marks the frame dirty.
+    pub fn zeroize_pixels(&mut self) {
+        self.pixels.zeroize();
+        self.dirty = true;
+        self.generation = self.generation.wrapping_add(1);
+    }
+}
+
+impl Drop for GpuFramebufferState {
+    fn drop(&mut self) {
+        self.pixels.zeroize();
+    }
 }
 
 /// Serializable state of a single 2D GPU resource.
@@ -166,6 +180,19 @@ impl VirtioGpu {
     /// Returns a cloned handle to the shared framebuffer for rendering in `vm-ui`.
     pub fn framebuffer(&self) -> Arc<Mutex<GpuFramebufferState>> {
         Arc::clone(&self.framebuffer)
+    }
+
+    /// Securely wipes all 2D GPU resource pixel buffers and the shared framebuffer.
+    pub fn zeroize_all(&mut self) {
+        for res in self.resources.values_mut() {
+            res.pixels.zeroize();
+            res.backing.clear();
+        }
+        self.resources.clear();
+        self.total_resource_bytes = 0;
+        self.scanout_resource_id = None;
+        let mut fb = self.framebuffer.lock().unwrap_or_else(|e| e.into_inner());
+        fb.zeroize_pixels();
     }
 
     /// Captures all 2D GPU resources and scanout metadata for a live snapshot.

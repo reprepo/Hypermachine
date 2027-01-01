@@ -15,6 +15,7 @@ import json
 import os
 import re
 import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -67,10 +68,19 @@ def _ws_make_client_frame(opcode: int, payload: bytes, mask_key: bytes = b"\x12\
 class _TestWebServer:
     """Context manager running IsoVM's ThreadingHTTPServer on an ephemeral loopback port."""
 
-    def __init__(self, tmp_dir: Path, *, explicit_disk: bool = False, disk_path: Path | None = None) -> None:
+    def __init__(
+        self,
+        tmp_dir: Path,
+        *,
+        explicit_disk: bool = False,
+        disk_path: Path | None = None,
+        ephemeral: bool = False,
+        tls_context: ssl.SSLContext | None = None,
+    ) -> None:
         self.tmp_dir = tmp_dir
         self.data_dir = tmp_dir / "data"
         self.disk_path = disk_path or (self.data_dir / "disk.isodisk")
+        self.tls_enabled = tls_context is not None
         self.state = isovm.LocalWebState(
             html_bytes=b"<!doctype html><html><head><title>IsoVM</title></head><body>ok</body></html>",
             data_dir=self.data_dir,
@@ -82,10 +92,16 @@ class _TestWebServer:
                 "width": 800,
                 "height": 600,
                 "fullscreen": False,
+                "ephemeral": ephemeral,
+                "tls": self.tls_enabled,
             },
             explicit_disk=explicit_disk,
+            ephemeral=ephemeral,
+            tls_enabled=self.tls_enabled,
         )
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), isovm.make_web_handler(self.state))
+        if tls_context is not None:
+            self.server.socket = tls_context.wrap_socket(self.server.socket, server_side=True)
         self.port = self.server.server_address[1]
         self.state.server_port = self.port
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
@@ -110,7 +126,12 @@ class _TestWebServer:
         headers: dict | None = None,
         auth: bool = False,
     ) -> tuple[int, http.client.HTTPMessage, bytes]:
-        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        if self.tls_enabled:
+            conn = http.client.HTTPSConnection(
+                "127.0.0.1", self.port, timeout=5, context=ssl._create_unverified_context()
+            )
+        else:
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
         hdrs = dict(headers or {})
         if auth and "X-IsoVM-Token" not in hdrs:
             hdrs["X-IsoVM-Token"] = self.state.api_token
@@ -961,6 +982,333 @@ class TestEmulatorsAndSetup(unittest.TestCase):
         self.assertNotIn("'.rap'", html)
         # Ensure zero unnormalized activeSession.mode === 'native' checks remain
         self.assertIsNone(re.search(r"activeSession\.mode\s*[!=]==\s*'native'", html))
+        # Phase 5 security, encryption, ephemeral mode, RAM lock & WSS contracts
+        for sym in (
+            "window.__ISOVM_EPHEMERAL__",
+            "crypto.getRandomValues",
+            "isovm_feed_entropy",
+            "isovm_is_encrypted",
+            "isovm_set_ephemeral",
+            "isovm_stage_disk_encrypted",
+            "isovm_stage_disk_ephemeral",
+            "isovm_export_disk_encrypted",
+            "isovm_save_snapshot_encrypted",
+            "isovm_load_snapshot_encrypted",
+            "isovm_lock_ram",
+            "isovm_unlock_ram",
+            "isovm_zeroize",
+            'id="btn-encrypt"',
+            'id="btn-ephemeral"',
+            'id="btn-lock-ram"',
+            'id="modal-passphrase"',
+            'id="lock-overlay"',
+            "beforeunload",
+            "location.protocol === 'https:' ? 'wss:' : 'ws:'",
+        ):
+            self.assertIn(sym, html, f"Expected Phase 5 symbol missing from web template: {sym}")
+
+
+class TestPhase5EncryptionEphemeralAndTls(unittest.TestCase):
+    def test_ephemeral_mode_server_rejects_writes_and_injects_flag_and_qemu_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as td, _TestWebServer(Path(td), ephemeral=True) as srv:
+            # 1. GET / injects window.__ISOVM_EPHEMERAL__ = true;
+            st, _, body = srv.request("GET", "/")
+            self.assertEqual(st, 200)
+            self.assertIn(b"window.__ISOVM_EPHEMERAL__ = true;", body)
+            self.assertIn(f'window.__ISOVM_API_TOKEN__ = "{srv.state.api_token}"'.encode("utf-8"), body)
+
+            # 2. GET /api/status reports ephemeral: true
+            st, _, raw = srv.request("GET", "/api/status", auth=True)
+            self.assertEqual(st, 200)
+            self.assertTrue(json.loads(raw)["ephemeral"])
+
+            # 3. All disk/snapshot write endpoints return 403 and do NOT touch host filesystem
+            st, _, _ = srv.request(
+                "POST",
+                "/api/disk",
+                body=b"SHOULD_NOT_WRITE",
+                headers={"Content-Type": "application/octet-stream"},
+                auth=True,
+            )
+            self.assertEqual(st, 403)
+            self.assertFalse(srv.disk_path.exists())
+
+            st, _, _ = srv.request(
+                "POST",
+                "/api/snapshots/latest.isosnap",
+                body=b"SNAPDATA",
+                headers={"Content-Type": "application/octet-stream"},
+                auth=True,
+            )
+            self.assertEqual(st, 403)
+            self.assertFalse((srv.state.snapshots_dir / "latest.isosnap").exists())
+
+            for ep, payload in (
+                ("/api/disk/reset", b"{}"),
+                ("/api/x86/snapshot/save", b"{}"),
+                ("/api/x86/disk/reset", json.dumps({"profile": "ubuntu"}).encode("utf-8")),
+            ):
+                st, _, _ = srv.request(
+                    "POST",
+                    ep,
+                    body=payload,
+                    headers={"Content-Type": "application/json"},
+                    auth=True,
+                )
+                self.assertEqual(st, 403, f"Expected 403 in ephemeral mode for {ep}")
+
+            st, _, _ = srv.request(
+                "POST",
+                "/api/x86/upload-media?profile=ubuntu&kind=disk&name=disk.qcow2",
+                body=b"DISKDATA",
+                headers={"Content-Type": "application/octet-stream"},
+                auth=True,
+            )
+            self.assertEqual(st, 403)
+
+            st, _, _ = srv.request(
+                "POST",
+                "/api/emu/save-state?console=nes&rom=mario&slot=0",
+                body=b"STATE",
+                headers={"Content-Type": "application/octet-stream"},
+                auth=True,
+            )
+            self.assertEqual(st, 403)
+
+            # save_profiles() must NOT write profiles.json in ephemeral mode
+            srv.state.save_profiles()
+            self.assertFalse(srv.state.profiles_file.exists())
+
+        # 4. QEMU _compose_qemu_args adds -snapshot when ephemeral=True
+        args = isovm.QemuX86Manager._compose_qemu_args(
+            qemu_bin=Path("/usr/bin/qemu-system-x86_64"),
+            effective_accel="kvm",
+            attempt_ram_mb=2048,
+            cpus=2,
+            is_windows=False,
+            firmware="uefi",
+            use_secboot=False,
+            fw_pflash_args=[],
+            disk_path=Path("/tmp/disk.qcow2"),
+            disk_fmt="qcow2",
+            disk_bus="virtio",
+            disk_boot_idx=1,
+            iso_path=None,
+            cd_boot_idx=2,
+            drv_path=None,
+            nic_model="virtio",
+            net_enabled=True,
+            vga_model="virtio",
+            audio_mode="browser",
+            vnc_disp=10,
+            mon_port=4444,
+            ser_port=4445,
+            tpm_sock=None,
+            ephemeral=True,
+        )
+        self.assertIn("-snapshot", args)
+
+    def test_qcow2_luks_detection_secret_file_and_qemu_args(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            # 1. QCOW2 header detection: unencrypted (crypt_method=0) vs LUKS (crypt_method=2)
+            plain_q = td_path / "plain.qcow2"
+            plain_hdr = bytearray(72)
+            plain_hdr[0:4] = b"QFI\xfb"
+            struct.pack_into(">I", plain_hdr, 4, 3)  # version 3
+            struct.pack_into(">I", plain_hdr, 32, 0)  # crypt_method = 0
+            plain_q.write_bytes(bytes(plain_hdr))
+            self.assertFalse(isovm.is_qcow2_encrypted(plain_q))
+
+            luks_q = td_path / "luks.qcow2"
+            luks_hdr = bytearray(plain_hdr)
+            struct.pack_into(">I", luks_hdr, 32, 2)  # crypt_method = 2 (LUKS)
+            luks_q.write_bytes(bytes(luks_hdr))
+            self.assertTrue(isovm.is_qcow2_encrypted(luks_q))
+
+            raw_img = td_path / "raw.img"
+            raw_img.write_bytes(b"\x00" * 64)
+            self.assertFalse(isovm.is_qcow2_encrypted(raw_img))
+
+            # 2. .isodisk / .isosnap encrypted header detection helpers
+            plain_iso = bytearray(48)
+            plain_iso[0:8] = b"ISODISK\x00"
+            self.assertFalse(isovm.is_isodisk_encrypted_bytes(bytes(plain_iso)))
+            struct.pack_into("<I", plain_iso, 36, 1)
+            self.assertTrue(isovm.is_isodisk_encrypted_bytes(bytes(plain_iso)))
+            self.assertTrue(isovm.is_isosnap_encrypted_bytes(b"ISOENC\x00\x00rest"))
+            self.assertFalse(isovm.is_isosnap_encrypted_bytes(b"ISOSNAP\x00rest"))
+
+            # 3. Temporary secret file permissions (0600) and secure deletion
+            sec_file = isovm.write_temp_secret_file("super-secret-pass", directory=td_path)
+            self.assertTrue(sec_file.is_file())
+            self.assertEqual(sec_file.read_bytes(), b"super-secret-pass")
+            if os.name != "nt":
+                self.assertEqual(sec_file.stat().st_mode & 0o777, 0o600)
+            isovm.secure_delete_file(sec_file)
+            self.assertFalse(sec_file.exists())
+
+            # 4. QEMU args include -object secret,id=sec0,file=... and encrypt.key-secret=sec0
+            fake_sec = td_path / "sec0.key"
+            args = isovm.QemuX86Manager._compose_qemu_args(
+                qemu_bin=Path("/usr/bin/qemu-system-x86_64"),
+                effective_accel="kvm",
+                attempt_ram_mb=2048,
+                cpus=2,
+                is_windows=False,
+                firmware="uefi",
+                use_secboot=False,
+                fw_pflash_args=[],
+                disk_path=luks_q,
+                disk_fmt="qcow2",
+                disk_bus="virtio",
+                disk_boot_idx=1,
+                iso_path=None,
+                cd_boot_idx=2,
+                drv_path=None,
+                nic_model="virtio",
+                net_enabled=True,
+                vga_model="virtio",
+                audio_mode="browser",
+                vnc_disp=10,
+                mon_port=4444,
+                ser_port=4445,
+                tpm_sock=None,
+                luks_secret_file=fake_sec,
+            )
+            obj_idx = args.index("-object")
+            self.assertEqual(args[obj_idx + 1], f"secret,id=sec0,file={fake_sec}")
+            drive_idx = args.index("-drive")
+            self.assertIn("encrypt.key-secret=sec0", args[drive_idx + 1])
+
+            # 5. ensure_disk(..., encrypt=True) invokes qemu-img LUKS create and wipes temp secret file
+            mgr = isovm.QemuX86Manager(td_path, encrypt=True, passphrase="luks-test-password")
+            new_disk = td_path / "new-luks.qcow2"
+            captured_cmds = []
+
+            def _fake_qemu_img(cmd, **_kw):
+                captured_cmds.append(list(cmd))
+                # Verify secret file exists during qemu-img invocation
+                obj_arg = cmd[cmd.index("--object") + 1]
+                sec_p = Path(obj_arg.split("file=", 1)[1])
+                self.assertTrue(sec_p.is_file())
+                self.assertEqual(sec_p.read_bytes(), b"luks-test-password")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with mock.patch("subprocess.run", side_effect=_fake_qemu_img):
+                fmt = mgr.ensure_disk(new_disk, 16, Path("/usr/bin/qemu-img"))
+            self.assertEqual(fmt, "qcow2")
+            self.assertEqual(len(captured_cmds), 1)
+            cmd = captured_cmds[0]
+            self.assertIn("encrypt.format=luks,encrypt.key-secret=sec0", cmd)
+            # Temp secret file must be securely deleted after ensure_disk returns
+            sec_p_after = Path(cmd[cmd.index("--object") + 1].split("file=", 1)[1])
+            self.assertFalse(sec_p_after.exists())
+
+            # 6. CLI flags parsing & resolve_passphrase (env + file)
+            pass_file = td_path / "pass.txt"
+            pass_file.write_text("file-secret-123\n", encoding="utf-8")
+            parser = isovm.build_parser()
+            parsed = parser.parse_args([
+                "run", "--ephemeral", "--encrypt", "--tls",
+                "--passphrase-file", str(pass_file),
+            ])
+            self.assertTrue(parsed.ephemeral)
+            self.assertTrue(parsed.encrypt)
+            self.assertTrue(parsed.tls)
+            self.assertEqual(isovm.resolve_passphrase(parsed, required=True), "file-secret-123")
+
+            with mock.patch.dict(os.environ, {"ISOVM_TEST_PASS": "env-secret-456"}):
+                parsed_env = parser.parse_args(["run", "--passphrase-env", "ISOVM_TEST_PASS"])
+                self.assertEqual(isovm.resolve_passphrase(parsed_env, required=True), "env-secret-456")
+
+    def test_tls_https_and_wss_smoke(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            data_dir = td_path / "data"
+            # 1. Auto-generate self-signed cert/key with openssl and verify reuse + 0600 permissions
+            cert_path, key_path = isovm.ensure_local_tls_cert(data_dir)
+            self.assertTrue(cert_path.is_file())
+            self.assertTrue(key_path.is_file())
+            if os.name != "nt":
+                self.assertEqual(key_path.stat().st_mode & 0o777, 0o600)
+            cert_bytes_1 = cert_path.read_bytes()
+            cert_path_2, key_path_2 = isovm.ensure_local_tls_cert(data_dir)
+            self.assertEqual((cert_path_2, key_path_2), (cert_path, key_path))
+            self.assertEqual(cert_path_2.read_bytes(), cert_bytes_1)
+
+            tls_ctx = isovm.create_tls_context(cert_path, key_path)
+            self.assertEqual(tls_ctx.minimum_version, ssl.TLSVersion.TLSv1_2)
+
+            with _TestWebServer(td_path, tls_context=tls_ctx) as srv:
+                token = srv.state.api_token
+                # 2. HTTPS GET / sets Secure cookie attribute
+                st, hdrs, body = srv.request("GET", "/")
+                self.assertEqual(st, 200)
+                set_cookie = hdrs.get("Set-Cookie", "")
+                self.assertIn(f"isovm_token={token}", set_cookie)
+                self.assertIn("HttpOnly", set_cookie)
+                self.assertIn("SameSite=Strict", set_cookie)
+                self.assertIn("Secure", set_cookie)
+                self.assertIn(f'window.__ISOVM_API_TOKEN__ = "{token}"'.encode("utf-8"), body)
+
+                # 3. HTTPS Origin validation accepts https://127.0.0.1:<port> & https://localhost:<port>, rejects http:// and foreign
+                for good_origin in (f"https://127.0.0.1:{srv.port}", f"https://localhost:{srv.port}"):
+                    st, _, raw = srv.request(
+                        "GET", "/api/status", headers={"Origin": good_origin}, auth=True
+                    )
+                    self.assertEqual(st, 200, f"Expected 200 for Origin={good_origin}")
+                    status_json = json.loads(raw)
+                    self.assertTrue(status_json["ok"])
+                    self.assertTrue(status_json["tls"])
+
+                for bad_origin in (f"http://127.0.0.1:{srv.port}", "https://evil.example"):
+                    st, _, _ = srv.request(
+                        "GET", "/api/status", headers={"Origin": bad_origin}, auth=True
+                    )
+                    self.assertEqual(st, 403, f"Expected 403 for Origin={bad_origin}")
+
+                # 4. WSS WebSocket upgrade + pipelined Ping/Pong over TLS
+                ws_key = base64.b64encode(b"wss-test-key-012").decode("ascii")
+                client_ctx = ssl._create_unverified_context()
+                raw_sock = socket.create_connection(("127.0.0.1", srv.port), timeout=5)
+                tls_sock = client_ctx.wrap_socket(raw_sock, server_hostname="127.0.0.1")
+                try:
+                    ping_frame = _ws_make_client_frame(0x9, b"HELLO-WSS")
+                    close_frame = _ws_make_client_frame(0x8, b"")
+                    req = (
+                        f"GET /api/emu/stream?token={token} HTTP/1.1\r\n"
+                        f"Host: 127.0.0.1:{srv.port}\r\n"
+                        f"Origin: https://127.0.0.1:{srv.port}\r\n"
+                        "Upgrade: websocket\r\n"
+                        "Connection: Upgrade\r\n"
+                        f"Sec-WebSocket-Key: {ws_key}\r\n"
+                        "Sec-WebSocket-Protocol: binary\r\n"
+                        "Sec-WebSocket-Version: 13\r\n\r\n"
+                    ).encode("ascii") + ping_frame + close_frame
+                    tls_sock.sendall(req)
+
+                    received = bytearray()
+                    tls_sock.settimeout(2.5)
+                    while True:
+                        try:
+                            chunk = tls_sock.recv(4096)
+                            if not chunk:
+                                break
+                            received.extend(chunk)
+                            if b"HELLO-WSS" in received:
+                                break
+                        except socket.timeout:
+                            break
+                    hdr_end = received.find(b"\r\n\r\n")
+                    self.assertGreater(hdr_end, 0)
+                    hdr_text = received[:hdr_end].decode("ascii", errors="replace")
+                    self.assertIn("101 Switching Protocols", hdr_text)
+                    self.assertIn("Sec-WebSocket-Protocol: binary", hdr_text)
+                    ws_bytes = bytes(received[hdr_end + 4 :])
+                    self.assertIn(b"\x8a\x09HELLO-WSS", ws_bytes)
+                finally:
+                    tls_sock.close()
 
 
 if __name__ == "__main__":

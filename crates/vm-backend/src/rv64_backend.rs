@@ -1,5 +1,6 @@
 //! Plan A native Rust 64-bit RISC-V (`RV64GC`) virtual machine backend.
 
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -17,7 +18,10 @@ use vm_devices::{
     VirtioMmioState, VirtioNet, VirtioRng,
 };
 use vm_net::UserNet;
-use vm_storage::{BlockDevice, CowDisk, RawDisk, SnapshotStats, StorageError, ISODISK_MAGIC};
+use vm_storage::{
+    BlockDevice, CowDisk, RawDisk, SnapshotStats, StorageError, BLOCK_SIZE, ISODISK_MAGIC,
+};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{BackendError, Rv64Config, VmBackend};
 
@@ -148,6 +152,138 @@ impl BlockDevice for SharedCowDisk {
     }
 }
 
+/// Encrypted in-memory VM snapshot stored while the VM is in Lock mode.
+struct LockedVmState {
+    envelope: Vec<u8>,
+}
+
+impl Drop for LockedVmState {
+    fn drop(&mut self) {
+        self.envelope.zeroize();
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct LockedMachineBundle {
+    machine: MachineStateSnapshot,
+    fb_width: u32,
+    fb_height: u32,
+    fb_pixels: Vec<u32>,
+}
+
+/// Ephemeral RAM-only CoW overlay backed by a read-only [`RawDisk`].
+struct EphemeralRawOverlay {
+    backing: RawDisk,
+    blocks: HashMap<u64, Vec<u8>>,
+}
+
+impl EphemeralRawOverlay {
+    fn new(backing: RawDisk) -> Self {
+        Self {
+            backing,
+            blocks: HashMap::new(),
+        }
+    }
+}
+
+impl Drop for EphemeralRawOverlay {
+    fn drop(&mut self) {
+        for block in self.blocks.values_mut() {
+            block.zeroize();
+        }
+        self.blocks.clear();
+    }
+}
+
+impl BlockDevice for EphemeralRawOverlay {
+    fn size_bytes(&self) -> u64 {
+        self.backing.size_bytes()
+    }
+
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), StorageError> {
+        let size = self.backing.size_bytes();
+        let end = offset
+            .checked_add(buf.len() as u64)
+            .ok_or(StorageError::OutOfBounds {
+                offset,
+                len: buf.len(),
+                size,
+            })?;
+        if end > size {
+            return Err(StorageError::OutOfBounds {
+                offset,
+                len: buf.len(),
+                size,
+            });
+        }
+        let mut cur = offset;
+        let mut pos = 0usize;
+        let mut rem = buf.len();
+        while rem > 0 {
+            let blk = cur / BLOCK_SIZE as u64;
+            let in_blk = (cur % BLOCK_SIZE as u64) as usize;
+            let chunk = (BLOCK_SIZE - in_blk).min(rem);
+            if let Some(data) = self.blocks.get(&blk) {
+                buf[pos..pos + chunk].copy_from_slice(&data[in_blk..in_blk + chunk]);
+            } else {
+                self.backing.read_at(cur, &mut buf[pos..pos + chunk])?;
+            }
+            cur += chunk as u64;
+            pos += chunk;
+            rem -= chunk;
+        }
+        Ok(())
+    }
+
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> Result<(), StorageError> {
+        let size = self.backing.size_bytes();
+        let end = offset
+            .checked_add(data.len() as u64)
+            .ok_or(StorageError::OutOfBounds {
+                offset,
+                len: data.len(),
+                size,
+            })?;
+        if end > size {
+            return Err(StorageError::OutOfBounds {
+                offset,
+                len: data.len(),
+                size,
+            });
+        }
+        let mut cur = offset;
+        let mut pos = 0usize;
+        let mut rem = data.len();
+        while rem > 0 {
+            let blk = cur / BLOCK_SIZE as u64;
+            let in_blk = (cur % BLOCK_SIZE as u64) as usize;
+            let chunk = (BLOCK_SIZE - in_blk).min(rem);
+            if let Some(existing) = self.blocks.get_mut(&blk) {
+                existing[in_blk..in_blk + chunk].copy_from_slice(&data[pos..pos + chunk]);
+            } else {
+                let mut block_buf = vec![0u8; BLOCK_SIZE];
+                if in_blk == 0 && chunk == BLOCK_SIZE {
+                    block_buf.copy_from_slice(&data[pos..pos + chunk]);
+                } else {
+                    let blk_start = blk * BLOCK_SIZE as u64;
+                    let valid = (size - blk_start).min(BLOCK_SIZE as u64) as usize;
+                    self.backing.read_at(blk_start, &mut block_buf[..valid])?;
+                    block_buf[in_blk..in_blk + chunk].copy_from_slice(&data[pos..pos + chunk]);
+                }
+                self.blocks.insert(blk, block_buf);
+            }
+            cur += chunk as u64;
+            pos += chunk;
+            rem -= chunk;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), StorageError> {
+        Ok(())
+    }
+}
+
 /// Native Rust RV64GC virtual machine backend (QEMU `virt`-compatible platform).
 pub struct Rv64Backend {
     config: Rv64Config,
@@ -157,6 +293,7 @@ pub struct Rv64Backend {
     bus: SystemBus,
     dtb_addr: u64,
     total_instructions: u64,
+    locked_state: Option<LockedVmState>,
     uart: Arc<Mutex<Uart16550>>,
     uart_shared: Arc<Mutex<UartShared>>,
     virtio_blk: Option<Arc<Mutex<VirtioMmio<VirtioBlk>>>>,
@@ -175,11 +312,17 @@ pub struct Rv64Backend {
 
 impl Rv64Backend {
     /// Builds and initializes a complete RV64GC virtual machine from `config`.
-    pub fn new(config: Rv64Config) -> Result<Self, BackendError> {
+    pub fn new(mut config: Rv64Config) -> Result<Self, BackendError> {
+        let pass = config.disk_passphrase.take();
         let disk = match &config.disk_path {
-            Some(path) => Some(open_disk(path)?),
+            Some(path) => Some(open_disk(
+                path,
+                pass.as_deref().map(|v| v.as_slice()),
+                config.ephemeral,
+            )?),
             None => None,
         };
+        drop(pass);
         Self::build(config, None, None, disk, None)
     }
 
@@ -256,6 +399,9 @@ impl Rv64Backend {
         }
 
         let mut bus = SystemBus::new(dram_len);
+        if config.lock_ram_swap {
+            let _ = bus.try_lock_dram();
+        }
         let disk_attached = disk.is_some();
 
         // Register UART0 at 0x1000_0000 (IRQ 10).
@@ -359,6 +505,7 @@ impl Rv64Backend {
             bus,
             dtb_addr,
             total_instructions: 0,
+            locked_state: None,
             uart,
             uart_shared,
             virtio_blk,
@@ -374,6 +521,264 @@ impl Rv64Backend {
             mouse_handle,
             virtio_rng,
         })
+    }
+
+    /// Returns `true` if guest DRAM is currently locked against host swapping (`mlock`/`VirtualLock`).
+    pub fn is_dram_mlocked(&self) -> bool {
+        self.bus.is_dram_mlocked()
+    }
+
+    /// Returns `true` if the VM is running in ephemeral RAM-only mode.
+    pub fn is_ephemeral(&self) -> bool {
+        self.config.ephemeral
+    }
+
+    /// Returns `true` if guest RAM, CPU state, and framebuffer are currently encrypted in Lock mode.
+    pub fn is_ram_locked(&self) -> bool {
+        self.locked_state.is_some()
+    }
+
+    /// Encrypts guest DRAM, CPU/device state, and framebuffer in memory using AES-256-GCM + Argon2id
+    /// (`ISOENC\0\0`) and immediately zeroizes all plaintext buffers (DRAM, CPU registers/CSRs/TLB,
+    /// UART FIFOs, VirtIO-GPU resources and framebuffer).
+    pub fn lock_ram(&mut self, passphrase: &[u8]) -> Result<(), BackendError> {
+        if self.is_ram_locked() {
+            return Err(BackendError::Execution(
+                "VM RAM is already locked".to_string(),
+            ));
+        }
+        if passphrase.is_empty() {
+            return Err(BackendError::Config(
+                "passphrase must not be empty to lock VM RAM".to_string(),
+            ));
+        }
+
+        let machine = self.capture_machine_state();
+        let (fb_width, fb_height, fb_pixels) = {
+            let fb = self.gpu_fb.lock().unwrap_or_else(|e| e.into_inner());
+            (fb.width, fb.height, fb.pixels.clone())
+        };
+        let mut bundle = LockedMachineBundle {
+            machine,
+            fb_width,
+            fb_height,
+            fb_pixels,
+        };
+        let bundle_bytes = Zeroizing::new(bincode::serialize(&bundle).map_err(|e| {
+            BackendError::Snapshot(format!("failed to serialize lock state: {e}"))
+        })?);
+        bundle.fb_pixels.zeroize();
+
+        let (envelope, _stats) = vm_storage::save_snapshot_encrypted_to_vec_from_slice_with_meta(
+            &self.bus.dram,
+            &bundle_bytes,
+            None,
+            current_unix_timestamp(),
+            passphrase,
+        )?;
+
+        // Immediately zeroize all plaintext guest memory, CPU registers, UART FIFOs, and GPU buffers.
+        self.bus.zeroize_dram();
+        self.cpu.zeroize_state();
+        self.uart_shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .zeroize_fifos();
+        self.virtio_gpu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .device_mut()
+            .zeroize_all();
+        self.config.disk_passphrase = None;
+
+        self.locked_state = Some(LockedVmState { envelope });
+        Ok(())
+    }
+
+    /// Decrypts and authenticates locked VM state with `passphrase`, restoring guest DRAM, CPU,
+    /// devices, and framebuffer to resume execution seamlessly.
+    ///
+    /// A wrong passphrase returns [`BackendError::Storage`] (`StorageError::AuthenticationFailed`)
+    /// and leaves the VM safely locked with zeroed RAM.
+    pub fn unlock_ram(&mut self, passphrase: &[u8]) -> Result<(), BackendError> {
+        let Some(locked) = self.locked_state.as_ref() else {
+            return Ok(());
+        };
+        if passphrase.is_empty() {
+            return Err(BackendError::Storage(StorageError::PassphraseRequired));
+        }
+
+        let was_locked_swap = self.config.lock_ram_swap;
+        let bundle_bytes = Zeroizing::new(
+            vm_storage::load_snapshot_encrypted_from_bytes_into_ram(
+                &locked.envelope,
+                &mut self.bus.dram,
+                passphrase,
+            )?,
+        );
+        if was_locked_swap && !self.bus.is_dram_mlocked() {
+            let _ = self.bus.try_lock_dram();
+        }
+
+        let mut bundle: LockedMachineBundle = bincode::deserialize(&bundle_bytes).map_err(|e| {
+            BackendError::Snapshot(format!("failed to deserialize locked machine state: {e}"))
+        })?;
+        self.apply_machine_state(&bundle.machine)?;
+        {
+            let mut fb = self.gpu_fb.lock().unwrap_or_else(|e| e.into_inner());
+            fb.width = bundle.fb_width;
+            fb.height = bundle.fb_height;
+            fb.pixels = std::mem::take(&mut bundle.fb_pixels);
+            fb.dirty = true;
+            fb.generation = fb.generation.wrapping_add(1);
+        }
+        bundle.fb_pixels.zeroize();
+
+        // Drop & zeroize the encrypted lock envelope now that state is restored.
+        self.locked_state = None;
+        Ok(())
+    }
+
+    /// Serializes a live encrypted `ISOENC\0\0` `.isosnap` snapshot into an in-memory byte vector.
+    pub fn save_snapshot_encrypted_bytes(
+        &mut self,
+        timestamp_unix: u64,
+        passphrase: &[u8],
+    ) -> Result<(Vec<u8>, SnapshotStats), BackendError> {
+        if self.is_ram_locked() {
+            return Err(BackendError::Snapshot(
+                "cannot save snapshot while VM RAM is locked".to_string(),
+            ));
+        }
+        if let Some(disk) = &self.disk_handle {
+            disk.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .flush()
+                .map_err(|e| BackendError::Snapshot(format!("disk flush failed: {e}")))?;
+        }
+        let state = self.capture_machine_state();
+        let machine_state = Zeroizing::new(bincode::serialize(&state).map_err(|e| {
+            BackendError::Snapshot(format!("failed to serialize machine state: {e}"))
+        })?);
+        let disk_ref = self
+            .config
+            .disk_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned());
+        vm_storage::save_snapshot_encrypted_to_vec_from_slice_with_meta(
+            &self.bus.dram,
+            &machine_state,
+            disk_ref.as_deref(),
+            timestamp_unix,
+            passphrase,
+        )
+        .map_err(BackendError::Storage)
+    }
+
+    /// Saves an encrypted `ISOENC\0\0` live snapshot to `path`.
+    pub fn save_snapshot_encrypted(
+        &mut self,
+        path: &Path,
+        passphrase: &[u8],
+    ) -> Result<(), BackendError> {
+        if self.is_ram_locked() {
+            return Err(BackendError::Snapshot(
+                "cannot save snapshot while VM RAM is locked".to_string(),
+            ));
+        }
+        if let Some(disk) = &self.disk_handle {
+            disk.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .flush()
+                .map_err(|e| BackendError::Snapshot(format!("disk flush failed: {e}")))?;
+        }
+        let state = self.capture_machine_state();
+        let machine_state = Zeroizing::new(bincode::serialize(&state).map_err(|e| {
+            BackendError::Snapshot(format!("failed to serialize machine state: {e}"))
+        })?);
+        let disk_ref = self
+            .config
+            .disk_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned());
+        vm_storage::save_snapshot_encrypted_from_slice_with_meta(
+            path,
+            &self.bus.dram,
+            &machine_state,
+            disk_ref.as_deref(),
+            current_unix_timestamp(),
+            passphrase,
+        )?;
+        Ok(())
+    }
+
+    /// Restores full live VM state from an encrypted `ISOENC\0\0` byte slice.
+    pub fn load_snapshot_encrypted_bytes(
+        &mut self,
+        bytes: &[u8],
+        passphrase: &[u8],
+    ) -> Result<(), BackendError> {
+        self.locked_state = None;
+        let machine_state = Zeroizing::new(
+            vm_storage::load_snapshot_encrypted_from_bytes_into_ram(
+                bytes,
+                &mut self.bus.dram,
+                passphrase,
+            )?,
+        );
+        if self.config.lock_ram_swap && !self.bus.is_dram_mlocked() {
+            let _ = self.bus.try_lock_dram();
+        }
+        self.apply_machine_state_bytes(&machine_state)
+    }
+
+    /// Restores full live VM state from an encrypted `ISOENC\0\0` file.
+    pub fn load_snapshot_encrypted(
+        &mut self,
+        path: &Path,
+        passphrase: &[u8],
+    ) -> Result<(), BackendError> {
+        self.locked_state = None;
+        let machine_state = Zeroizing::new(vm_storage::load_snapshot_encrypted_into_ram(
+            path,
+            &mut self.bus.dram,
+            passphrase,
+        )?);
+        if self.config.lock_ram_swap && !self.bus.is_dram_mlocked() {
+            let _ = self.bus.try_lock_dram();
+        }
+        self.apply_machine_state_bytes(&machine_state)
+    }
+
+    /// Exports the attached in-memory CoW disk as an AES-256-GCM encrypted `.isodisk` byte vector.
+    pub fn export_isodisk_encrypted_bytes(
+        &mut self,
+        passphrase: &[u8],
+    ) -> Result<Vec<u8>, BackendError> {
+        let cow = self
+            .cow_disk_handle
+            .as_ref()
+            .ok_or_else(|| BackendError::Config("no in-memory CoW disk attached".to_string()))?;
+        let bytes = cow
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .to_isodisk_bytes_encrypted(passphrase)?;
+        Ok(bytes)
+    }
+
+    /// Replaces the attached in-memory CoW disk contents from an encrypted `.isodisk` image.
+    pub fn import_isodisk_encrypted_bytes(
+        &mut self,
+        bytes: &[u8],
+        passphrase: &[u8],
+    ) -> Result<(), BackendError> {
+        let cow = self
+            .cow_disk_handle
+            .as_ref()
+            .ok_or_else(|| BackendError::Config("no in-memory CoW disk attached".to_string()))?;
+        let new_disk = CowDisk::from_isodisk_bytes_encrypted(bytes, passphrase)?;
+        *cow.lock().unwrap_or_else(|e| e.into_inner()) = new_disk;
+        Ok(())
     }
 
     /// Mixes host entropy into VirtIO-RNG (especially useful on `wasm32`).
@@ -447,9 +852,13 @@ impl Rv64Backend {
 
     /// Restores full live VM state from an in-memory `.isosnap` byte slice, updating DRAM in-place.
     pub fn load_snapshot_bytes(&mut self, bytes: &[u8]) -> Result<(), BackendError> {
+        self.locked_state = None;
         let machine_state =
             vm_storage::load_snapshot_from_bytes_into_ram(bytes, &mut self.bus.dram)
                 .map_err(|e| BackendError::Snapshot(format!("failed to decode snapshot: {e}")))?;
+        if self.config.lock_ram_swap && !self.bus.is_dram_mlocked() {
+            let _ = self.bus.try_lock_dram();
+        }
         self.apply_machine_state_bytes(&machine_state)
     }
 
@@ -495,11 +904,14 @@ impl Rv64Backend {
         let state: MachineStateSnapshot = bincode::deserialize(machine_state).map_err(|e| {
             BackendError::Snapshot(format!("failed to deserialize machine state: {e}"))
         })?;
+        self.apply_machine_state(&state)
+    }
 
+    fn apply_machine_state(&mut self, state: &MachineStateSnapshot) -> Result<(), BackendError> {
         // Guest DRAM was already updated in-place (and resized if needed) by `vm_storage`.
         self.config.ram_bytes = self.bus.dram.len() as u64;
         self.bus
-            .set_boot_rom(state.boot_rom)
+            .set_boot_rom(state.boot_rom.clone())
             .map_err(BackendError::Snapshot)?;
 
         self.cpu.restore(&state.cpu);
@@ -642,22 +1054,29 @@ impl VmBackend for Rv64Backend {
     }
 
     fn step_batch(&mut self, max_instructions: u64) -> Result<u64, BackendError> {
+        if self.is_ram_locked() {
+            return Ok(0);
+        }
         let executed = self.cpu.run_batch(&mut self.bus, max_instructions);
         self.total_instructions = self.total_instructions.saturating_add(executed);
         Ok(executed)
     }
 
     fn reset(&mut self) -> Result<(), BackendError> {
+        self.locked_state = None;
         let dram_len = usize::try_from(self.config.ram_bytes).map_err(|_| {
             BackendError::Config(format!(
                 "RAM size {} overflows host usize",
                 self.config.ram_bytes
             ))
         })?;
+        self.bus.zeroize_dram();
         if self.bus.dram.len() != dram_len {
+            self.bus.unlock_dram();
             self.bus.dram = vec![0u8; dram_len];
-        } else {
-            self.bus.dram.fill(0);
+            if self.config.lock_ram_swap {
+                let _ = self.bus.try_lock_dram();
+            }
         }
 
         self.cpu.reset(memmap::BOOT_ROM_BASE);
@@ -716,6 +1135,11 @@ impl VmBackend for Rv64Backend {
     }
 
     fn save_snapshot(&mut self, path: &Path) -> Result<(), BackendError> {
+        if self.is_ram_locked() {
+            return Err(BackendError::Snapshot(
+                "cannot save snapshot while VM RAM is locked".to_string(),
+            ));
+        }
         // Ensure any dirty disk writes are flushed before taking a consistent snapshot.
         if let Some(disk) = &self.disk_handle {
             disk.lock()
@@ -746,8 +1170,12 @@ impl VmBackend for Rv64Backend {
     }
 
     fn load_snapshot(&mut self, path: &Path) -> Result<(), BackendError> {
+        self.locked_state = None;
         let machine_state = vm_storage::load_snapshot_into_ram(path, &mut self.bus.dram)
             .map_err(|e| BackendError::Snapshot(format!("failed to read snapshot: {e}")))?;
+        if self.config.lock_ram_swap && !self.bus.is_dram_mlocked() {
+            let _ = self.bus.try_lock_dram();
+        }
         self.apply_machine_state_bytes(&machine_state)
     }
 
@@ -766,6 +1194,9 @@ impl VmBackend for Rv64Backend {
     }
 
     fn push_serial_input(&mut self, data: &[u8]) {
+        if self.is_ram_locked() {
+            return;
+        }
         self.uart_shared
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -773,6 +1204,9 @@ impl VmBackend for Rv64Backend {
     }
 
     fn drain_serial_output(&mut self) -> Vec<u8> {
+        if self.is_ram_locked() {
+            return Vec::new();
+        }
         self.uart_shared
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -790,14 +1224,23 @@ impl VmBackend for Rv64Backend {
     }
 
     fn push_key_event(&mut self, linux_code: u16, pressed: bool) {
+        if self.is_ram_locked() {
+            return;
+        }
         self.kbd_handle.push_key(linux_code, pressed);
     }
 
     fn push_mouse_abs(&mut self, x: u32, y: u32, max_x: u32, max_y: u32) {
+        if self.is_ram_locked() {
+            return;
+        }
         self.mouse_handle.push_mouse_abs(x, y, max_x, max_y);
     }
 
     fn push_mouse_button(&mut self, linux_btn_code: u16, pressed: bool) {
+        if self.is_ram_locked() {
+            return;
+        }
         self.mouse_handle.push_mouse_button(linux_btn_code, pressed);
     }
 
@@ -816,15 +1259,29 @@ impl VmBackend for Rv64Backend {
 }
 
 /// Opens a `.isodisk` CoW image when the magic header matches, or falls back to a raw flat image.
-fn open_disk(path: &Path) -> Result<Box<dyn BlockDevice>, BackendError> {
+///
+/// When `ephemeral` is `true`, the backing disk is opened read-only and wrapped in a RAM-only CoW
+/// overlay so no writes ever touch the host filesystem.
+fn open_disk(
+    path: &Path,
+    passphrase: Option<&[u8]>,
+    ephemeral: bool,
+) -> Result<Box<dyn BlockDevice>, BackendError> {
     let mut file = std::fs::File::open(path)?;
     let mut magic = [0u8; 8];
     let is_isodisk = file.read_exact(&mut magic).is_ok() && magic == ISODISK_MAGIC;
     drop(file);
 
     if is_isodisk {
-        let cow = CowDisk::open(path)?;
-        Ok(Box::new(cow))
+        let cow = CowDisk::open_with_passphrase(path, passphrase, ephemeral)?;
+        if ephemeral {
+            Ok(Box::new(CowDisk::ephemeral_overlay(cow)))
+        } else {
+            Ok(Box::new(cow))
+        }
+    } else if ephemeral {
+        let raw = RawDisk::open_readonly(path)?;
+        Ok(Box::new(EphemeralRawOverlay::new(raw)))
     } else {
         let raw = RawDisk::open(path)?;
         Ok(Box::new(raw))
@@ -1472,5 +1929,91 @@ mod tests {
             ..Rv64Config::default()
         };
         assert!(Rv64Backend::new(ok_cfg).is_ok());
+    }
+
+    #[test]
+    fn rv64_lock_ram_zeroizes_memory_and_unlock_resumes_seamlessly() {
+        let program = build_uart_rng_counter_program();
+        let mut backend =
+            Rv64Backend::from_raw_program(256 * 1024, &program, CpuMode::Interpreter).unwrap();
+
+        backend.step_batch(1_500).unwrap();
+        assert_eq!(backend.drain_serial_output(), b"Hello IsoVM!\n");
+        let pc_before = backend.cpu().pc;
+        let x9_before = backend.cpu().x[9];
+        let x11_before = backend.cpu().x[11];
+        assert!(x11_before > 0);
+        assert!(backend.bus().dram.iter().any(|&b| b != 0));
+
+        // Lock RAM with passphrase.
+        backend.lock_ram(b"session-lock-pass").unwrap();
+        assert!(backend.is_ram_locked());
+
+        // DRAM and CPU registers must be completely zeroed while locked.
+        assert!(
+            backend.bus().dram.iter().all(|&b| b == 0),
+            "guest DRAM must be zeroized while locked"
+        );
+        assert!(backend.cpu().x.iter().all(|&r| r == 0));
+        assert!(backend.cpu().f.iter().all(|&r| r == 0));
+        assert_eq!(backend.cpu().pc, 0);
+
+        // step_batch does not execute instructions while locked.
+        assert_eq!(backend.step_batch(500).unwrap(), 0);
+
+        // Wrong passphrase fails and keeps VM locked with zeroed DRAM.
+        assert!(matches!(
+            backend.unlock_ram(b"wrong-passphrase"),
+            Err(BackendError::Storage(StorageError::AuthenticationFailed))
+        ));
+        assert!(backend.is_ram_locked());
+        assert!(backend.bus().dram.iter().all(|&b| b == 0));
+
+        // Correct passphrase restores full VM state and resumes execution.
+        backend.unlock_ram(b"session-lock-pass").unwrap();
+        assert!(!backend.is_ram_locked());
+        assert_eq!(backend.cpu().pc, pc_before);
+        assert_eq!(backend.cpu().x[9], x9_before);
+        assert_eq!(backend.cpu().x[11], x11_before);
+
+        let ran = backend.step_batch(600).unwrap();
+        assert_eq!(ran, 600);
+        assert!(backend.cpu().x[11] > x11_before);
+    }
+
+    #[test]
+    fn rv64_ephemeral_mode_preserves_backing_isodisk() {
+        let disk_path = temp_test_path("ephem_rv64", "isodisk");
+        {
+            let mut d = CowDisk::create(&disk_path, 4 * BLOCK_SIZE as u64).unwrap();
+            d.write_at(0, b"BASE_DISK_DATA").unwrap();
+            d.flush().unwrap();
+        }
+        let raw_before = std::fs::read(&disk_path).unwrap();
+
+        let cfg = Rv64Config {
+            ram_bytes: 128 * 1024,
+            disk_path: Some(disk_path.clone()),
+            ephemeral: true,
+            ..Rv64Config::default()
+        };
+        let backend = Rv64Backend::new(cfg).unwrap();
+        assert!(backend.is_ephemeral());
+        // Write through the backend's disk handle (simulating VirtIO-BLK guest write).
+        {
+            let handle = backend.disk_handle.as_ref().unwrap();
+            let mut guard = handle.lock().unwrap();
+            guard.write_at(0, b"EPHEMERAL_DIRTY").unwrap();
+            guard.flush().unwrap();
+            let mut readback = [0u8; 15];
+            guard.read_at(0, &mut readback).unwrap();
+            assert_eq!(&readback, b"EPHEMERAL_DIRTY");
+        }
+        drop(backend);
+
+        // Backing disk file on host must be completely unchanged.
+        let raw_after = std::fs::read(&disk_path).unwrap();
+        assert_eq!(raw_before, raw_after);
+        let _ = std::fs::remove_file(&disk_path);
     }
 }

@@ -169,6 +169,8 @@ pub struct VmConfigFile {
     pub display: DisplaySection,
     #[serde(default)]
     pub sandbox: SandboxSection,
+    #[serde(default)]
+    pub security: SecuritySection,
 }
 
 impl Default for VmConfigFile {
@@ -178,6 +180,7 @@ impl Default for VmConfigFile {
             network: NetworkSection::default(),
             display: DisplaySection::default(),
             sandbox: SandboxSection::default(),
+            security: SecuritySection::default(),
         }
     }
 }
@@ -324,6 +327,29 @@ impl Default for SandboxSection {
         Self {
             enabled: true,
             two_process: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SecuritySection {
+    #[serde(default)]
+    pub encrypt: bool,
+    #[serde(default)]
+    pub ephemeral: bool,
+    #[serde(default = "default_true")]
+    pub lock_memory: bool,
+    #[serde(default = "default_true")]
+    pub zeroize_on_exit: bool,
+}
+
+impl Default for SecuritySection {
+    fn default() -> Self {
+        Self {
+            encrypt: false,
+            ephemeral: false,
+            lock_memory: true,
+            zeroize_on_exit: true,
         }
     }
 }
@@ -813,5 +839,50 @@ vnc = "127.0.0.1:0"
         assert!(cfg.network.block_lan);
         assert!(!cfg.display.headless);
         assert_eq!(cfg.display.vnc.as_deref(), Some("127.0.0.1:0"));
+    }
+
+    #[test]
+    fn test_security_section_defaults_and_parsing() {
+        // Omitting [security] yields safe opt-in defaults.
+        let default_cfg: VmConfigFile = toml::from_str("[vm]\nname = \"plain\"\n").unwrap();
+        default_cfg.validate().unwrap();
+        assert!(!default_cfg.security.encrypt);
+        assert!(!default_cfg.security.ephemeral);
+        assert!(default_cfg.security.lock_memory);
+        assert!(default_cfg.security.zeroize_on_exit);
+
+        // Explicit [security] values override defaults.
+        let sec_cfg: VmConfigFile = toml::from_str(
+            r#"
+[vm]
+name = "vault"
+
+[security]
+encrypt = true
+ephemeral = true
+lock_memory = false
+zeroize_on_exit = true
+"#,
+        )
+        .unwrap();
+        sec_cfg.validate().unwrap();
+        assert!(sec_cfg.security.encrypt);
+        assert!(sec_cfg.security.ephemeral);
+        assert!(!sec_cfg.security.lock_memory);
+        assert!(sec_cfg.security.zeroize_on_exit);
+
+        // Partial [security] fills unspecified fields with defaults.
+        let partial_cfg: VmConfigFile = toml::from_str(
+            r#"
+[security]
+encrypt = true
+"#,
+        )
+        .unwrap();
+        partial_cfg.validate().unwrap();
+        assert!(partial_cfg.security.encrypt);
+        assert!(!partial_cfg.security.ephemeral);
+        assert!(partial_cfg.security.lock_memory);
+        assert!(partial_cfg.security.zeroize_on_exit);
     }
 }

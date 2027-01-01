@@ -1,6 +1,7 @@
 //! RISC-V 64-bit Privileged & Unprivileged Control and Status Registers (CSRs).
 
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 use crate::trap::Trap;
 
@@ -269,6 +270,37 @@ impl CsrFile {
 
     pub fn reset(&mut self) {
         *self = Self::new();
+    }
+
+    /// Securely zeroizes all CSR register values in place (used on RAM lock and `Cpu::drop`).
+    pub fn zeroize_all(&mut self) {
+        self.fcsr.zeroize();
+        self.mstatus.zeroize();
+        self.medeleg.zeroize();
+        self.mideleg.zeroize();
+        self.mie.zeroize();
+        self.mtvec.zeroize();
+        self.mcounteren.zeroize();
+        self.menvcfg.zeroize();
+        self.mcountinhibit.zeroize();
+        self.mscratch.zeroize();
+        self.mepc.zeroize();
+        self.mcause.zeroize();
+        self.mtval.zeroize();
+        self.sw_mip.zeroize();
+        self.stvec.zeroize();
+        self.scounteren.zeroize();
+        self.senvcfg.zeroize();
+        self.sscratch.zeroize();
+        self.sepc.zeroize();
+        self.scause.zeroize();
+        self.stval.zeroize();
+        self.stimecmp.zeroize();
+        self.satp.zeroize();
+        self.mcycle.zeroize();
+        self.minstret.zeroize();
+        self.pmpcfg.zeroize();
+        self.pmpaddr.zeroize();
     }
 
     /// Returns true if the floating-point unit is enabled (`mstatus.FS != 0`).

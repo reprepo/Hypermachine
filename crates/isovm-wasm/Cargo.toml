@@ -12,3 +12,4 @@ rv64-core = { path = "../rv64-core", default-features = false }
 vm-backend = { path = "../vm-backend", default-features = false }
 vm-storage = { path = "../vm-storage" }
 vm-net = { path = "../vm-net" }
+zeroize.workspace = true

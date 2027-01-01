@@ -5,6 +5,7 @@
 //! Light/Dark theme switching, and blits the guest `virtio-gpu` framebuffer with 1:1 or
 //! nearest-neighbor scaling.
 
+use std::fmt;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -19,12 +20,13 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Fullscreen, Window, WindowId};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::keymap::winit_keycode_to_linux;
 use crate::screenshot::save_png_0rgb;
 use crate::{
     ControlAction, EmulatorAction, EmulatorMenuData, Framebuffer, InputEvent, MouseButton,
-    ScaleMode, UiError, UiHostHandle, UiStatus, WindowConfig,
+    ScaleMode, SecurityAction, UiError, UiHostHandle, UiStatus, WindowConfig,
 };
 
 /// Height of the top control toolbar in pixels.
@@ -286,6 +288,7 @@ const FONT_GLYPH_H: u32 = 12;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ToolbarAction {
     Vm(ControlAction),
+    LockRam,
     CycleScaleMode,
     ToggleCapture,
     Screenshot,
@@ -361,7 +364,7 @@ impl Default for CanvasRenderOptions {
 }
 
 /// Indices after which a thin 1px vertical separator is drawn in the toolbar.
-const TOOLBAR_SEP_AFTER: [usize; 3] = [1, 3, 8];
+const TOOLBAR_SEP_AFTER: [usize; 3] = [1, 4, 9];
 const TOOLBAR_SEP_EXTRA: u32 = 7;
 
 /// Computes the toolbar button rectangles and labels for the current UI state (with theme button).
@@ -372,8 +375,8 @@ pub fn compute_toolbar_layout_themed(
     show_hud: bool,
     is_fullscreen: bool,
     theme: UiTheme,
-) -> [(ToolbarButtonRect, &'static str); 11] {
-    let labels_and_actions: [(&'static str, ToolbarAction); 11] = [
+) -> [(ToolbarButtonRect, &'static str); 12] {
+    let labels_and_actions: [(&'static str, ToolbarAction); 12] = [
         ("Snap", ToolbarAction::Vm(ControlAction::SaveSnapshot)),
         ("Load", ToolbarAction::Vm(ControlAction::LoadSnapshot)),
         (
@@ -381,6 +384,7 @@ pub fn compute_toolbar_layout_themed(
             ToolbarAction::Vm(ControlAction::ToggleNetwork),
         ),
         ("Reset", ToolbarAction::Vm(ControlAction::Reset)),
+        ("Lock", ToolbarAction::LockRam),
         (scale_mode.label(), ToolbarAction::CycleScaleMode),
         (
             if input_captured { "Grab:ON" } else { "Grab" },
@@ -416,7 +420,7 @@ pub fn compute_toolbar_layout_themed(
             },
             "",
         );
-        11
+        12
     ];
 
     for (idx, &(label, action)) in labels_and_actions.iter().enumerate() {
@@ -448,7 +452,7 @@ pub fn compute_toolbar_layout_ex(
     input_captured: bool,
     show_hud: bool,
     is_fullscreen: bool,
-) -> [(ToolbarButtonRect, &'static str); 11] {
+) -> [(ToolbarButtonRect, &'static str); 12] {
     compute_toolbar_layout_themed(
         net_enabled,
         scale_mode,
@@ -460,7 +464,7 @@ pub fn compute_toolbar_layout_ex(
 }
 
 /// Computes the toolbar button rectangles using default windowed display options.
-pub fn compute_toolbar_layout(net_enabled: bool) -> [(ToolbarButtonRect, &'static str); 11] {
+pub fn compute_toolbar_layout(net_enabled: bool) -> [(ToolbarButtonRect, &'static str); 12] {
     compute_toolbar_layout_ex(net_enabled, ScaleMode::Fit, false, false, false)
 }
 
@@ -724,33 +728,38 @@ pub fn render_canvas_ex(
     let view_h = height.saturating_sub(top_inset.saturating_add(bottom_inset));
 
     if view_h > 0 {
-        match framebuffer {
-            Some(fb)
-                if fb.width > 0
-                    && fb.height > 0
-                    && fb.pixels.len()
-                        >= (fb.width as usize).saturating_mul(fb.height as usize) =>
-            {
-                blit_guest_framebuffer_with_insets(
-                    canvas,
-                    width,
-                    height,
-                    top_inset,
-                    bottom_inset,
-                    fb,
-                    opts.scale_mode,
-                );
-            }
-            _ => {
-                render_waiting_screen_themed(
-                    canvas,
-                    width,
-                    height,
-                    top_inset,
-                    bottom_inset,
-                    status,
-                    opts.theme,
-                );
+        if status.ram_locked {
+            // Never render guest framebuffer pixels while VM RAM is locked.
+            fill_rect(canvas, width, height, 0, top_inset, width, view_h, LOCK_BG_COLOR);
+        } else {
+            match framebuffer {
+                Some(fb)
+                    if fb.width > 0
+                        && fb.height > 0
+                        && fb.pixels.len()
+                            >= (fb.width as usize).saturating_mul(fb.height as usize) =>
+                {
+                    blit_guest_framebuffer_with_insets(
+                        canvas,
+                        width,
+                        height,
+                        top_inset,
+                        bottom_inset,
+                        fb,
+                        opts.scale_mode,
+                    );
+                }
+                _ => {
+                    render_waiting_screen_themed(
+                        canvas,
+                        width,
+                        height,
+                        top_inset,
+                        bottom_inset,
+                        status,
+                        opts.theme,
+                    );
+                }
             }
         }
     }
@@ -760,7 +769,7 @@ pub fn render_canvas_ex(
     }
 
     // Optional corner Performance HUD overlay (bottom-right above status bar).
-    if opts.show_hud {
+    if opts.show_hud && !status.ram_locked {
         let fb_dims = framebuffer.map(|fb| (fb.width, fb.height));
         render_perf_hud(canvas, width, height, bottom_inset, status, fb_dims, opts);
     }
@@ -839,10 +848,16 @@ pub fn render_toolbar_ex(
             || (rect.action == ToolbarAction::ToggleHud && opts.show_hud)
             || (rect.action == ToolbarAction::ToggleEmulatorsMenu
                 && (opts.show_emulators_menu || opts.emulator_active));
+        let is_lock_active = rect.action == ToolbarAction::LockRam && status.ram_locked;
         let is_warn = (rect.action == ToolbarAction::ToggleCapture && opts.input_captured)
             || rect.action == ToolbarAction::Vm(ControlAction::Reset);
 
-        let (bg, fg) = if is_net_on {
+        let (bg, fg) = if is_lock_active {
+            (
+                if is_hovered { pal.btn_stop_hover } else { pal.btn_stop_bg },
+                pal.btn_stop_text,
+            )
+        } else if is_net_on {
             (
                 if is_hovered { pal.btn_net_hover } else { pal.btn_net_bg },
                 pal.btn_net_text,
@@ -926,7 +941,7 @@ pub fn render_statusbar(
     let c_mips = format!("{:.1} MIPS", status.mips);
     let c_scale = format!("Scale: {}", opts.scale_mode.label());
 
-    let cells: [(&str, u32); 6] = [
+    let mut cells: Vec<(&str, u32)> = vec![
         (&c_vm, pal.text_primary),
         (&c_ram, pal.text_muted),
         (&c_cpu, pal.text_muted),
@@ -941,6 +956,15 @@ pub fn render_statusbar(
         (&c_mips, pal.text_muted),
         (&c_scale, pal.text_muted),
     ];
+    if status.encrypted {
+        cells.push(("AES-256", pal.emu_badge_ready));
+    }
+    if status.ephemeral {
+        cells.push(("EPHEMERAL", pal.emu_badge_missing));
+    }
+    if status.ram_locked {
+        cells.push(("LOCKED", pal.btn_stop_bg));
+    }
 
     let mut cx: u32 = 8;
     for (text, txt_color) in cells {
@@ -1003,13 +1027,23 @@ pub fn render_toolbar(
 }
 
 fn format_status_text(status: &UiStatus, toast: Option<&str>) -> String {
+    let mut badges = String::new();
+    if status.ram_locked {
+        badges.push_str("[LOCKED] ");
+    }
+    if status.encrypted {
+        badges.push_str("[AES-256] ");
+    }
+    if status.ephemeral {
+        badges.push_str("[EPHEMERAL] ");
+    }
     let msg = toast
         .filter(|s| !s.is_empty())
         .unwrap_or(status.last_message.as_str());
     if msg.is_empty() {
-        format!("RAM: {} MiB | {:.1} MIPS", status.ram_mb, status.mips)
+        format!("{badges}RAM: {} MiB | {:.1} MIPS", status.ram_mb, status.mips)
     } else {
-        format!("{msg} | RAM: {} MiB | {:.1} MIPS", status.ram_mb, status.mips)
+        format!("{badges}{msg} | RAM: {} MiB | {:.1} MIPS", status.ram_mb, status.mips)
     }
 }
 
@@ -1237,13 +1271,15 @@ fn render_waiting_screen_themed(
     let title = "Hypermachine (IsoVM)";
     let subtitle = "Waiting for virtio-gpu display (serial console active)";
     let details = format!(
-        "VM: {}  |  RAM: {} MiB  |  CPU: {}  |  Net: {}",
+        "VM: {}  |  RAM: {} MiB  |  CPU: {}  |  Net: {}{}{}",
         status.vm_name,
         status.ram_mb,
         status.cpu_mode,
-        if status.net_enabled { "ON" } else { "OFF" }
+        if status.net_enabled { "ON" } else { "OFF" },
+        if status.encrypted { "  |  AES-256" } else { "" },
+        if status.ephemeral { "  |  Ephemeral" } else { "" },
     );
-    let hints = "F5 Snap  F6 Load  F7 Net  F8 Reset  F11 Fullscreen  F12 PNG  R-Ctrl Grab";
+    let hints = "F5 Snap  F6 Load  F7 Net  F8 Reset  Ctrl+Shift+L Lock  F11 Full  F12 PNG";
 
     let card_w = (measure_text_width(subtitle, 1) + 56)
         .max(measure_text_width(&details, 1) + 56)
@@ -2160,6 +2196,344 @@ pub fn render_emulators_menu(
     );
 }
 
+const LOCK_BG_COLOR: u32 = 0x0010_1319;
+const LOCK_CARD_BG: u32 = 0x0019_1E28;
+const LOCK_CARD_BORDER: u32 = 0x0032_3B4C;
+const LOCK_ACCENT: u32 = 0x004A_9EFF;
+const LOCK_INPUT_BG: u32 = 0x000C_0F14;
+const LOCK_INPUT_BORDER: u32 = 0x004A_9EFF;
+const LOCK_TEXT_PRIMARY: u32 = 0x00EC_EFF4;
+const LOCK_TEXT_MUTED: u32 = 0x0090_99A8;
+const LOCK_ERROR_RED: u32 = 0x00F8_5149;
+
+/// Maximum passphrase character length accepted by the in-window lock screen input box.
+const MAX_LOCK_PASSPHRASE_CHARS: usize = 256;
+
+/// Interactive mode of the in-window RAM lock screen / passphrase overlay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LockPromptMode {
+    /// Normal VM operation (lock overlay not shown).
+    #[default]
+    Inactive,
+    /// Prompting the user to enter a passphrase to lock & encrypt guest RAM.
+    PromptToLock,
+    /// Guest RAM is currently locked; prompting for passphrase to unlock.
+    Locked,
+}
+
+/// Interactive state machine for the GUI RAM lock screen and passphrase entry box.
+///
+/// The passphrase buffer is stored inside [`Zeroizing<String>`] and immediately zeroized on
+/// submission, cancellation, mode transition, or drop.
+pub struct LockScreenState {
+    mode: LockPromptMode,
+    input: Zeroizing<String>,
+    local_error: String,
+}
+
+impl Default for LockScreenState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for LockScreenState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LockScreenState")
+            .field("mode", &self.mode)
+            .field("input", &"[REDACTED]")
+            .field("input_len", &self.input.chars().count())
+            .field("local_error", &self.local_error)
+            .finish()
+    }
+}
+
+impl LockScreenState {
+    /// Creates a new inactive lock screen state.
+    pub fn new() -> Self {
+        Self {
+            mode: LockPromptMode::Inactive,
+            input: Zeroizing::new(String::new()),
+            local_error: String::new(),
+        }
+    }
+
+    /// Returns the current [`LockPromptMode`].
+    pub fn mode(&self) -> LockPromptMode {
+        self.mode
+    }
+
+    /// Returns `true` if either the lock screen or lock-passphrase prompt is active.
+    pub fn is_active(&self) -> bool {
+        self.mode != LockPromptMode::Inactive
+    }
+
+    /// Returns `true` if the VM is in the locked state awaiting an unlock passphrase.
+    pub fn is_locked(&self) -> bool {
+        self.mode == LockPromptMode::Locked
+    }
+
+    /// Opens the in-window passphrase prompt to lock VM RAM.
+    pub fn open_lock_prompt(&mut self) {
+        self.input.zeroize();
+        self.local_error.clear();
+        self.mode = LockPromptMode::PromptToLock;
+    }
+
+    /// Synchronizes the overlay mode with `UiStatus::ram_locked` published by the VM worker.
+    pub fn sync_from_status(&mut self, ram_locked: bool) {
+        if ram_locked && self.mode != LockPromptMode::Locked {
+            self.input.zeroize();
+            self.local_error.clear();
+            self.mode = LockPromptMode::Locked;
+        } else if !ram_locked && self.mode == LockPromptMode::Locked {
+            self.input.zeroize();
+            self.local_error.clear();
+            self.mode = LockPromptMode::Inactive;
+        }
+    }
+
+    /// Appends typed printable Unicode characters (filtering out control characters).
+    pub fn push_str(&mut self, text: &str) {
+        if !self.is_active() {
+            return;
+        }
+        let mut current_chars = self.input.chars().count();
+        for ch in text.chars() {
+            if ch.is_control() {
+                continue;
+            }
+            if current_chars >= MAX_LOCK_PASSPHRASE_CHARS {
+                break;
+            }
+            self.input.push(ch);
+            current_chars += 1;
+        }
+        self.local_error.clear();
+    }
+
+    /// Removes the last character from the passphrase input buffer.
+    pub fn backspace(&mut self) {
+        if !self.is_active() {
+            return;
+        }
+        let _ = self.input.pop();
+        self.local_error.clear();
+    }
+
+    /// Zeroizes and clears the current passphrase input buffer without changing lock mode.
+    pub fn clear_input(&mut self) {
+        self.input.zeroize();
+        self.local_error.clear();
+    }
+
+    /// Handles `Escape`: cancels `PromptToLock` (returning `true`), or clears typed characters
+    /// while staying safely locked in `Locked` mode (returning `false`).
+    pub fn cancel(&mut self) -> bool {
+        self.input.zeroize();
+        self.local_error.clear();
+        if self.mode == LockPromptMode::PromptToLock {
+            self.mode = LockPromptMode::Inactive;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Submits the entered passphrase (`Enter`), zeroizing the internal input buffer immediately.
+    ///
+    /// Returns `Some(SecurityAction::LockRam(..))` or `Some(SecurityAction::UnlockRam(..))` when
+    /// non-empty, or `None` with a validation error when empty.
+    pub fn submit(&mut self) -> Option<SecurityAction> {
+        if !self.is_active() {
+            return None;
+        }
+        if self.input.is_empty() {
+            self.local_error = "Passphrase cannot be empty".to_string();
+            return None;
+        }
+        let pass = Zeroizing::new(self.input.as_bytes().to_vec());
+        self.input.zeroize();
+        self.local_error.clear();
+        match self.mode {
+            LockPromptMode::PromptToLock => {
+                self.mode = LockPromptMode::Inactive;
+                Some(SecurityAction::LockRam(pass))
+            }
+            LockPromptMode::Locked => Some(SecurityAction::UnlockRam(pass)),
+            LockPromptMode::Inactive => None,
+        }
+    }
+
+    /// Returns a masked string (`•••••`) matching the current input character count.
+    pub fn masked_input(&self) -> String {
+        "•".repeat(self.input.chars().count())
+    }
+
+    /// Returns the number of characters currently entered.
+    pub fn input_len(&self) -> usize {
+        self.input.chars().count()
+    }
+
+    /// Returns any local validation error message.
+    pub fn local_error(&self) -> &str {
+        &self.local_error
+    }
+}
+
+/// Renders the dark in-window RAM Lock Screen / passphrase prompt overlay into `canvas`.
+pub fn render_lock_screen(
+    canvas: &mut [u32],
+    width: u32,
+    height: u32,
+    top_inset: u32,
+    bottom_inset: u32,
+    lock_ui: &LockScreenState,
+    status: &UiStatus,
+) {
+    let expected = (width as usize).saturating_mul(height as usize);
+    if width == 0 || height == 0 || canvas.len() < expected {
+        return;
+    }
+    let view_h = height.saturating_sub(top_inset.saturating_add(bottom_inset));
+    if view_h == 0 {
+        return;
+    }
+
+    // Always paint over the entire viewport with a dark opaque secure backdrop.
+    fill_rect(canvas, width, height, 0, top_inset, width, view_h, LOCK_BG_COLOR);
+
+    let is_locked = status.ram_locked || lock_ui.is_locked();
+    let title = if is_locked {
+        "VM RAM Locked — AES-256-GCM"
+    } else {
+        "Lock & Encrypt VM RAM"
+    };
+    let subtitle = if is_locked {
+        "Guest DRAM, CPU state and framebuffer are encrypted and zeroized."
+    } else {
+        "Enter a passphrase to encrypt and zeroize guest RAM in memory."
+    };
+    let hint = if is_locked {
+        "Type passphrase and press Enter to unlock"
+    } else {
+        "Type passphrase and press Enter to lock  |  Esc: Cancel"
+    };
+    let err_msg = if !lock_ui.local_error().is_empty() {
+        lock_ui.local_error()
+    } else if is_locked && !status.lock_error.is_empty() {
+        status.lock_error.as_str()
+    } else {
+        ""
+    };
+
+    let card_w = 500u32.min(width.saturating_sub(32));
+    let card_h = 236u32.min(view_h.saturating_sub(24));
+    if card_w < 180 || card_h < 140 {
+        let cy = top_inset + view_h.saturating_sub(FONT_GLYPH_H) / 2;
+        draw_centered_line(canvas, width, height, cy, title, LOCK_TEXT_PRIMARY);
+        return;
+    }
+
+    let cx = width.saturating_sub(card_w) / 2;
+    let cy = top_inset + view_h.saturating_sub(card_h) / 2;
+
+    fill_rect(canvas, width, height, cx, cy, card_w, card_h, LOCK_CARD_BG);
+    stroke_rect(canvas, width, height, cx, cy, card_w, card_h, LOCK_CARD_BORDER);
+    // Accent strip along top edge of lock card.
+    fill_rect(canvas, width, height, cx + 1, cy + 1, card_w.saturating_sub(2), 3, LOCK_ACCENT);
+
+    // Simple crisp padlock icon centered near top of card.
+    let icon_w = 24u32;
+    let icon_x = cx + (card_w.saturating_sub(icon_w)) / 2;
+    let icon_y = cy + 18;
+    // Shackle arch
+    stroke_rect(canvas, width, height, icon_x + 5, icon_y, 14, 12, LOCK_ACCENT);
+    stroke_rect(canvas, width, height, icon_x + 6, icon_y + 1, 12, 11, LOCK_ACCENT);
+    // Padlock body
+    fill_rect(canvas, width, height, icon_x + 1, icon_y + 10, 22, 16, LOCK_ACCENT);
+    // Keyhole cutout
+    fill_rect(canvas, width, height, icon_x + 10, icon_y + 15, 4, 6, LOCK_CARD_BG);
+
+    // Title (2x scale) & subtitle
+    let title_disp = truncate_text_to_width(title, card_w.saturating_sub(32), 2);
+    let title_w = measure_text_width(&title_disp, 2);
+    let title_x = cx + card_w.saturating_sub(title_w) / 2;
+    draw_text(canvas, width, height, title_x, cy + 54, &title_disp, LOCK_TEXT_PRIMARY, 2);
+
+    let sub_disp = truncate_text_to_width(subtitle, card_w.saturating_sub(32), 1);
+    let sub_w = measure_text_width(&sub_disp, 1);
+    let sub_x = cx + card_w.saturating_sub(sub_w) / 2;
+    draw_text(canvas, width, height, sub_x, cy + 86, &sub_disp, LOCK_TEXT_MUTED, 1);
+
+    // Passphrase input field
+    let box_w = card_w.saturating_sub(64);
+    let box_h = 34u32;
+    let box_x = cx + 32;
+    let box_y = cy + 114;
+    fill_rect(canvas, width, height, box_x, box_y, box_w, box_h, LOCK_INPUT_BG);
+    let border_col = if !err_msg.is_empty() {
+        LOCK_ERROR_RED
+    } else {
+        LOCK_INPUT_BORDER
+    };
+    stroke_rect(canvas, width, height, box_x, box_y, box_w, box_h, border_col);
+
+    let masked = lock_ui.masked_input();
+    let max_in_w = box_w.saturating_sub(24);
+    let display_masked = if masked.is_empty() {
+        String::new()
+    } else {
+        // Show trailing bullets if passphrase exceeds input box width.
+        let mut s = masked;
+        while measure_text_width(&s, 1) > max_in_w && !s.is_empty() {
+            s.pop();
+        }
+        s
+    };
+    let text_y = box_y + (box_h.saturating_sub(FONT_GLYPH_H)) / 2;
+    let text_x = box_x + 10;
+    if !display_masked.is_empty() {
+        draw_text(
+            canvas,
+            width,
+            height,
+            text_x,
+            text_y,
+            &display_masked,
+            LOCK_TEXT_PRIMARY,
+            1,
+        );
+    }
+    let cursor_x = text_x + measure_text_width(&display_masked, 1) + 2;
+    if cursor_x + 2 < box_x + box_w {
+        fill_rect(canvas, width, height, cursor_x, box_y + 8, 2, box_h - 16, LOCK_ACCENT);
+    }
+
+    // Error message in red (when wrong passphrase or empty submission)
+    if !err_msg.is_empty() {
+        let err_disp = truncate_text_to_width(err_msg, card_w.saturating_sub(32), 1);
+        let err_w = measure_text_width(&err_disp, 1);
+        let err_x = cx + card_w.saturating_sub(err_w) / 2;
+        draw_text(canvas, width, height, err_x, box_y + box_h + 12, &err_disp, LOCK_ERROR_RED, 1);
+    }
+
+    // Bottom hint line
+    let hint_disp = truncate_text_to_width(hint, card_w.saturating_sub(32), 1);
+    let hint_w = measure_text_width(&hint_disp, 1);
+    let hint_x = cx + card_w.saturating_sub(hint_w) / 2;
+    draw_text(
+        canvas,
+        width,
+        height,
+        hint_x,
+        cy + card_h.saturating_sub(28),
+        &hint_disp,
+        LOCK_TEXT_MUTED,
+        1,
+    );
+}
+
 fn extract_native_window_handle(window: &Window) -> (Option<u64>, Option<isize>) {
     let Ok(handle) = window.window_handle() else {
         return (None, None);
@@ -2201,6 +2575,7 @@ struct VmWindowApp {
     show_hud: bool,
     show_emulators_menu: bool,
     emu_ui: EmulatorsMenuUiState,
+    lock_screen: LockScreenState,
     modifiers: ModifiersState,
     frame_counter: u32,
     fps_window_start: Instant,
@@ -2218,6 +2593,8 @@ impl VmWindowApp {
         let is_fullscreen = config.fullscreen;
         let scale_mode = config.scale_mode;
         let show_hud = config.show_hud;
+        let mut lock_screen = LockScreenState::new();
+        lock_screen.sync_from_status(status.ram_locked);
         Self {
             config,
             host,
@@ -2239,12 +2616,73 @@ impl VmWindowApp {
             show_hud,
             show_emulators_menu: false,
             emu_ui: EmulatorsMenuUiState::default(),
+            lock_screen,
             modifiers: ModifiersState::empty(),
             frame_counter: 0,
             fps_window_start: Instant::now(),
             current_fps: 0.0,
             toast_message: None,
             fatal_error: None,
+        }
+    }
+
+    fn is_lock_overlay_active(&self) -> bool {
+        self.status.ram_locked || self.lock_screen.is_active()
+    }
+
+    fn zeroize_cached_framebuffer(&mut self) {
+        if let Some(mut fb) = self.framebuffer.take() {
+            fb.pixels.zeroize();
+        }
+    }
+
+    fn trigger_lock_ram(&mut self) {
+        if self.status.ram_locked {
+            self.set_toast("VM RAM is already locked");
+            return;
+        }
+        self.show_emulators_menu = false;
+        self.input_captured = false;
+        if self.status.has_session_passphrase {
+            self.zeroize_cached_framebuffer();
+            let _ = self.host.send_control(ControlAction::LockRam);
+        } else {
+            self.lock_screen.open_lock_prompt();
+        }
+        if let Some(ws) = &self.state {
+            ws.window.request_redraw();
+        }
+    }
+
+    fn handle_lock_screen_key(&mut self, code: KeyCode, text: Option<&str>) {
+        match code {
+            KeyCode::Backspace => {
+                self.lock_screen.backspace();
+            }
+            KeyCode::Enter | KeyCode::NumpadEnter => {
+                if let Some(sec_act) = self.lock_screen.submit() {
+                    if matches!(sec_act, SecurityAction::LockRam(_)) {
+                        self.zeroize_cached_framebuffer();
+                    }
+                    let _ = self.host.send_security_action(sec_act);
+                }
+            }
+            KeyCode::Escape => {
+                let _ = self.lock_screen.cancel();
+            }
+            _ => {
+                if !self.modifiers.control_key()
+                    && !self.modifiers.alt_key()
+                    && !self.modifiers.super_key()
+                {
+                    if let Some(t) = text {
+                        self.lock_screen.push_str(t);
+                    }
+                }
+            }
+        }
+        if let Some(ws) = &self.state {
+            ws.window.request_redraw();
         }
     }
 
@@ -2565,6 +3003,13 @@ impl VmWindowApp {
     }
 
     fn take_screenshot(&mut self) {
+        if self.status.ram_locked {
+            self.set_toast("Screenshot disabled while VM RAM is locked");
+            if let Some(ws) = &self.state {
+                ws.window.request_redraw();
+            }
+            return;
+        }
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -2611,27 +3056,56 @@ impl VmWindowApp {
 
     fn execute_toolbar_action(&mut self, action: ToolbarAction) {
         match action {
+            ToolbarAction::LockRam => self.trigger_lock_ram(),
             ToolbarAction::Vm(vm_action) => {
+                if self.status.ram_locked {
+                    self.set_toast("Unlock VM RAM first");
+                    return;
+                }
                 let _ = self.host.send_control(vm_action);
             }
             ToolbarAction::CycleScaleMode => self.cycle_scale_mode(),
-            ToolbarAction::ToggleCapture => self.toggle_capture(),
+            ToolbarAction::ToggleCapture => {
+                if !self.is_lock_overlay_active() {
+                    self.toggle_capture();
+                }
+            }
             ToolbarAction::Screenshot => self.take_screenshot(),
             ToolbarAction::ToggleHud => self.toggle_hud(),
             ToolbarAction::ToggleFullscreen => self.toggle_fullscreen(),
-            ToolbarAction::ToggleEmulatorsMenu => self.toggle_emulators_menu(),
+            ToolbarAction::ToggleEmulatorsMenu => {
+                if !self.is_lock_overlay_active() {
+                    self.toggle_emulators_menu();
+                }
+            }
             ToolbarAction::ToggleTheme => self.toggle_theme(),
         }
     }
 
     fn pull_latest_state(&mut self) -> bool {
         let mut dirty = false;
+        let sgen = self.host.status_generation();
+        if sgen != self.last_status_gen {
+            self.last_status_gen = sgen;
+            self.status = self.host.status();
+            self.lock_screen.sync_from_status(self.status.ram_locked);
+            if self.status.ram_locked {
+                self.zeroize_cached_framebuffer();
+                self.input_captured = false;
+                self.show_emulators_menu = false;
+            }
+            dirty = true;
+        }
         let fgen = self.host.frame_generation();
         if fgen != self.last_frame_gen {
             self.last_frame_gen = fgen;
-            if let Some(fb) = self.host.take_framebuffer() {
-                self.framebuffer = Some(fb);
-                self.frame_counter = self.frame_counter.saturating_add(1);
+            if let Some(mut fb) = self.host.take_framebuffer() {
+                if self.status.ram_locked {
+                    fb.pixels.zeroize();
+                } else {
+                    self.framebuffer = Some(fb);
+                    self.frame_counter = self.frame_counter.saturating_add(1);
+                }
                 dirty = true;
             }
         }
@@ -2648,12 +3122,6 @@ impl VmWindowApp {
             if self.show_hud {
                 dirty = true;
             }
-        }
-        let sgen = self.host.status_generation();
-        if sgen != self.last_status_gen {
-            self.last_status_gen = sgen;
-            self.status = self.host.status();
-            dirty = true;
         }
         let egen = self.host.emulator_menu_generation();
         if egen != self.last_emu_menu_gen {
@@ -2683,6 +3151,7 @@ impl VmWindowApp {
             toast_message: toast,
         };
 
+        let lock_overlay_active = self.is_lock_overlay_active();
         let Some(ws) = self.state.as_mut() else {
             return Ok(());
         };
@@ -2708,13 +3177,46 @@ impl VmWindowApp {
             &mut buffer,
             size.width,
             size.height,
-            self.framebuffer.as_ref(),
+            if self.status.ram_locked {
+                None
+            } else {
+                self.framebuffer.as_ref()
+            },
             &self.status,
             self.hovered_action,
             &opts,
         );
 
-        if self.show_emulators_menu {
+        if lock_overlay_active {
+            let top_inset = if opts.show_toolbar { TOOLBAR_HEIGHT } else { 0 };
+            let bottom_inset = if opts.show_statusbar && !opts.is_fullscreen {
+                STATUSBAR_HEIGHT
+            } else {
+                0
+            };
+            render_lock_screen(
+                &mut buffer,
+                size.width,
+                size.height,
+                top_inset,
+                bottom_inset,
+                &self.lock_screen,
+                &self.status,
+            );
+            if opts.show_statusbar && !opts.is_fullscreen {
+                render_statusbar(&mut buffer, size.width, size.height, &self.status, &opts);
+            }
+            if opts.show_toolbar {
+                render_toolbar_ex(
+                    &mut buffer,
+                    size.width,
+                    size.height,
+                    &self.status,
+                    self.hovered_action,
+                    &opts,
+                );
+            }
+        } else if self.show_emulators_menu {
             let top_inset = if opts.show_toolbar { TOOLBAR_HEIGHT } else { 0 };
             let bottom_inset = if opts.show_statusbar && !opts.is_fullscreen {
                 STATUSBAR_HEIGHT
@@ -2915,7 +3417,7 @@ impl ApplicationHandler for VmWindowApp {
                     }
                 }
 
-                if !in_toolbar && !self.show_emulators_menu {
+                if !in_toolbar && !self.show_emulators_menu && !self.is_lock_overlay_active() {
                     if let Some(ws) = &self.state {
                         let sz = ws.window.inner_size();
                         let (fb_w, fb_h) = self.guest_fb_dimensions();
@@ -2993,6 +3495,8 @@ impl ApplicationHandler for VmWindowApp {
                             }
                         }
                     }
+                } else if self.is_lock_overlay_active() {
+                    // Block guest mouse buttons while RAM lock screen or lock prompt is active.
                 } else {
                     let mapped = match button {
                         WinitMouseButton::Left => Some(MouseButton::Left),
@@ -3043,6 +3547,8 @@ impl ApplicationHandler for VmWindowApp {
                             }
                         }
                     }
+                } else if self.is_lock_overlay_active() {
+                    // Block guest mouse wheel while RAM lock screen or lock prompt is active.
                 } else if !toolbar_vis || self.cursor_pos.1 >= TOOLBAR_HEIGHT as f64 {
                     if steps != 0 {
                         let _ = self.host.send_input(InputEvent::MouseWheel { delta: steps });
@@ -3052,6 +3558,13 @@ impl ApplicationHandler for VmWindowApp {
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(code) = event.physical_key {
                     let pressed = event.state == ElementState::Pressed;
+
+                    if self.is_lock_overlay_active() {
+                        if pressed {
+                            self.handle_lock_screen_key(code, event.text.as_deref());
+                        }
+                        return;
+                    }
 
                     if self.show_emulators_menu {
                         if pressed {
@@ -3065,6 +3578,14 @@ impl ApplicationHandler for VmWindowApp {
                     if code == KeyCode::ControlRight || (ctrl_shift && code == KeyCode::KeyG) {
                         if pressed && !event.repeat {
                             self.toggle_capture();
+                        }
+                        return;
+                    }
+
+                    // Ctrl+Shift+L locks and encrypts guest RAM.
+                    if ctrl_shift && code == KeyCode::KeyL {
+                        if pressed && !event.repeat {
+                            self.trigger_lock_ram();
                         }
                         return;
                     }
@@ -3145,6 +3666,15 @@ pub(crate) fn checked_pixel_count(width: u32, height: u32) -> Option<usize> {
 /// Opens the host 2D display window and runs the `winit` event loop on the calling thread
 /// until the user closes the window or the VM worker signals shutdown.
 pub fn run_window(config: WindowConfig, host: UiHostHandle) -> Result<(), UiError> {
+    #[cfg(windows)]
+    let event_loop = {
+        use winit::platform::windows::EventLoopBuilderExtWindows;
+        EventLoop::builder()
+            .with_any_thread(true)
+            .build()
+            .map_err(|e| UiError::EventLoop(e.to_string()))?
+    };
+    #[cfg(not(windows))]
     let event_loop = EventLoop::new().map_err(|e| UiError::EventLoop(e.to_string()))?;
     let mut app = VmWindowApp::new(config, host);
     event_loop
@@ -3165,7 +3695,7 @@ mod tests {
     fn toolbar_layout_non_overlapping_and_hit_test() {
         for net_enabled in [false, true] {
             let layout = compute_toolbar_layout(net_enabled);
-            assert_eq!(layout.len(), 11);
+            assert_eq!(layout.len(), 12);
 
             // Buttons must fit within TOOLBAR_HEIGHT and never overlap horizontally.
             let mut prev_right = 0u32;
@@ -3204,19 +3734,21 @@ mod tests {
             ToolbarAction::Vm(ControlAction::ToggleNetwork)
         );
         assert_eq!(layout[3].0.action, ToolbarAction::Vm(ControlAction::Reset));
-        assert_eq!(layout[4].0.action, ToolbarAction::CycleScaleMode);
-        assert_eq!(layout[5].0.action, ToolbarAction::ToggleCapture);
-        assert_eq!(layout[6].0.action, ToolbarAction::Screenshot);
-        assert_eq!(layout[7].0.action, ToolbarAction::ToggleHud);
-        assert_eq!(layout[8].0.action, ToolbarAction::ToggleFullscreen);
-        assert_eq!(layout[9].0.action, ToolbarAction::ToggleEmulatorsMenu);
-        assert_eq!(layout[10].0.action, ToolbarAction::ToggleTheme);
-        assert_eq!(layout[9].1, "Emulators");
-        assert_eq!(layout[10].1, "Dark");
+        assert_eq!(layout[4].0.action, ToolbarAction::LockRam);
+        assert_eq!(layout[5].0.action, ToolbarAction::CycleScaleMode);
+        assert_eq!(layout[6].0.action, ToolbarAction::ToggleCapture);
+        assert_eq!(layout[7].0.action, ToolbarAction::Screenshot);
+        assert_eq!(layout[8].0.action, ToolbarAction::ToggleHud);
+        assert_eq!(layout[9].0.action, ToolbarAction::ToggleFullscreen);
+        assert_eq!(layout[10].0.action, ToolbarAction::ToggleEmulatorsMenu);
+        assert_eq!(layout[11].0.action, ToolbarAction::ToggleTheme);
+        assert_eq!(layout[4].1, "Lock");
+        assert_eq!(layout[10].1, "Emulators");
+        assert_eq!(layout[11].1, "Dark");
         assert_eq!(layout[2].1, "Net:OFF");
         assert_eq!(compute_toolbar_layout(true)[2].1, "Net:ON");
         assert_eq!(
-            compute_toolbar_layout_ex(false, ScaleMode::Fit, false, false, true)[8].1,
+            compute_toolbar_layout_ex(false, ScaleMode::Fit, false, false, true)[9].1,
             "Exit"
         );
         assert_eq!(
@@ -3227,7 +3759,7 @@ mod tests {
                 false,
                 false,
                 UiTheme::ClassicDark
-            )[10]
+            )[11]
             .1,
             "Light"
         );
@@ -3324,6 +3856,7 @@ mod tests {
             net_enabled: true,
             mips: 64.5,
             last_message: "Saved!".to_string(),
+            ..UiStatus::default()
         };
 
         render_canvas(
@@ -3568,6 +4101,7 @@ mod tests {
             net_enabled: true,
             mips: 142.8,
             last_message: "Snapshot ready".to_string(),
+            ..UiStatus::default()
         };
         let menu = EmulatorMenuData {
             consoles: vec![
@@ -3684,5 +4218,178 @@ mod tests {
                     .expect("save native emu preview png");
             }
         }
+    }
+
+    #[test]
+    fn lock_screen_state_typing_masking_backspace_and_zeroize_on_submit() {
+        let mut ls = LockScreenState::new();
+        assert_eq!(ls.mode(), LockPromptMode::Inactive);
+        assert!(!ls.is_active());
+
+        // Typing while inactive is ignored.
+        ls.push_str("ignored");
+        assert_eq!(ls.input_len(), 0);
+
+        // Open lock prompt (no session passphrase).
+        ls.open_lock_prompt();
+        assert_eq!(ls.mode(), LockPromptMode::PromptToLock);
+        assert!(ls.is_active());
+
+        // Submitting empty passphrase sets error and emits no action.
+        assert!(ls.submit().is_none());
+        assert!(!ls.local_error().is_empty());
+
+        // Type characters (including control chars filtered out) and verify masking.
+        ls.push_str("s3cr\x07et!");
+        assert!(ls.local_error().is_empty());
+        assert_eq!(ls.input_len(), 7);
+        assert_eq!(ls.masked_input(), "•••••••");
+        assert!(measure_text_width(&ls.masked_input(), 1) > 0);
+
+        // Debug output must never leak typed passphrase.
+        let dbg = format!("{ls:?}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains("s3cret!"));
+
+        // Backspace removes trailing char.
+        ls.backspace();
+        assert_eq!(ls.input_len(), 6);
+        assert_eq!(ls.masked_input(), "••••••");
+
+        // Escape in PromptToLock cancels and clears input.
+        assert!(ls.cancel());
+        assert_eq!(ls.mode(), LockPromptMode::Inactive);
+        assert_eq!(ls.input_len(), 0);
+
+        // Re-open and submit LockRam -> returns passphrase and zeroes internal buffer.
+        ls.open_lock_prompt();
+        ls.push_str("pass-123");
+        let act = ls.submit().expect("LockRam action expected");
+        assert_eq!(ls.mode(), LockPromptMode::Inactive);
+        assert_eq!(ls.input_len(), 0);
+        assert_eq!(ls.masked_input(), "");
+        assert!(matches!(act, SecurityAction::LockRam(ref p) if p.as_slice() == b"pass-123"));
+
+        // Transition to Locked via worker status sync.
+        ls.sync_from_status(true);
+        assert_eq!(ls.mode(), LockPromptMode::Locked);
+        assert!(ls.is_locked());
+
+        ls.push_str("wrong");
+        // Escape in Locked mode clears input but MUST stay locked!
+        assert!(!ls.cancel());
+        assert!(ls.is_locked());
+        assert_eq!(ls.input_len(), 0);
+
+        // Submit UnlockRam -> returns passphrase, zeroes input, remains Locked until worker unlocks.
+        ls.push_str("pass-123");
+        let unlock_act = ls.submit().expect("UnlockRam action expected");
+        assert!(ls.is_locked());
+        assert_eq!(ls.input_len(), 0);
+        assert!(
+            matches!(unlock_act, SecurityAction::UnlockRam(ref p) if p.as_slice() == b"pass-123")
+        );
+
+        // Worker confirms unlock -> transitions back to Inactive.
+        ls.sync_from_status(false);
+        assert_eq!(ls.mode(), LockPromptMode::Inactive);
+        assert!(!ls.is_active());
+    }
+
+    #[test]
+    fn lock_screen_hides_guest_framebuffer_and_blocks_guest_input() {
+        // 1. Rendering test: guest framebuffer sentinel color must never appear when ram_locked == true.
+        let sentinel = 0x00DE_ADBE;
+        let fb = Framebuffer {
+            width: 8,
+            height: 8,
+            pixels: vec![sentinel; 64],
+        };
+        let status = UiStatus {
+            ram_locked: true,
+            lock_error: "Wrong passphrase".to_string(),
+            encrypted: true,
+            ephemeral: true,
+            ..UiStatus::default()
+        };
+        let mut ls = LockScreenState::new();
+        ls.sync_from_status(true);
+        ls.push_str("abc");
+
+        let w = 800u32;
+        let h = 500u32;
+        let mut canvas = vec![0u32; (w * h) as usize];
+        let opts = CanvasRenderOptions {
+            show_toolbar: true,
+            show_statusbar: true,
+            ..CanvasRenderOptions::default()
+        };
+        render_canvas_ex(&mut canvas, w, h, Some(&fb), &status, None, &opts);
+        render_lock_screen(
+            &mut canvas,
+            w,
+            h,
+            TOOLBAR_HEIGHT,
+            STATUSBAR_HEIGHT,
+            &ls,
+            &status,
+        );
+
+        assert!(
+            !canvas.contains(&sentinel),
+            "guest framebuffer pixels must never leak onto canvas while locked"
+        );
+        assert!(
+            canvas.contains(&LOCK_ERROR_RED),
+            "red error message must be rendered on lock screen"
+        );
+
+        // 2. VmWindowApp state test: syncing ram_locked wipes cached framebuffer and captures keys
+        //    instead of forwarding to guest.
+        let (host, vm) = crate::create_ui_channels();
+        let mut app = VmWindowApp::new(WindowConfig::default(), host);
+        vm.publish_framebuffer(fb);
+        assert!(app.pull_latest_state());
+        assert!(app.framebuffer.is_some());
+
+        // Trigger lock when no session passphrase is held -> opens lock prompt.
+        app.trigger_lock_ram();
+        assert_eq!(app.lock_screen.mode(), LockPromptMode::PromptToLock);
+        app.handle_lock_screen_key(KeyCode::KeyA, Some("a"));
+        app.handle_lock_screen_key(KeyCode::Enter, None);
+        // Must have sent SecurityAction::LockRam and zero guest InputEvents.
+        assert!(vm.drain_inputs().is_empty());
+        let sec = vm.drain_security_actions();
+        assert_eq!(sec.len(), 1);
+        assert!(matches!(sec[0], SecurityAction::LockRam(ref p) if p.as_slice() == b"a"));
+        assert!(app.framebuffer.is_none());
+
+        // Worker confirms locked status and publishes a stray frame; app must discard it.
+        vm.modify_status(|s| s.ram_locked = true);
+        vm.publish_framebuffer(Framebuffer {
+            width: 4,
+            height: 4,
+            pixels: vec![sentinel; 16],
+        });
+        assert!(app.pull_latest_state());
+        assert!(app.framebuffer.is_none());
+        assert!(app.lock_screen.is_locked());
+
+        // Typing while locked sends UnlockRam on Enter and never forwards guest keys.
+        app.handle_lock_screen_key(KeyCode::KeyB, Some("b"));
+        app.handle_lock_screen_key(KeyCode::Enter, None);
+        assert!(vm.drain_inputs().is_empty());
+        let sec2 = vm.drain_security_actions();
+        assert_eq!(sec2.len(), 1);
+        assert!(matches!(sec2[0], SecurityAction::UnlockRam(ref p) if p.as_slice() == b"b"));
+
+        // Trigger lock when session passphrase IS held -> sends ControlAction::LockRam directly.
+        vm.modify_status(|s| {
+            s.ram_locked = false;
+            s.has_session_passphrase = true;
+        });
+        assert!(app.pull_latest_state());
+        app.trigger_lock_ram();
+        assert_eq!(vm.drain_controls(), vec![ControlAction::LockRam]);
     }
 }

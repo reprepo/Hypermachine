@@ -1507,6 +1507,48 @@
     font-size: 13px;
     color: #d6e4f2;
   }
+
+  /* Security: Passphrase Input, Error Banner & RAM Lock Screen Overlay */
+  .pass-input {
+    width: 100%;
+    padding: 7px 9px;
+    border-radius: var(--radius);
+    border: 1px solid var(--border);
+    background: var(--bg-input);
+    color: var(--text);
+    font-family: var(--font-mono);
+    font-size: 13px;
+    outline: none;
+  }
+  .pass-input:focus { border-color: var(--accent); }
+  .modal-err {
+    padding: 6px 9px;
+    border-radius: var(--radius);
+    background: var(--red);
+    color: var(--red-text);
+    font-size: 12px;
+    font-weight: 500;
+  }
+  .lock-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 985;
+    background: #101318;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+  }
+  .lock-card {
+    width: min(440px, 100%);
+    background: var(--bg-elev);
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius);
+    padding: 0 16px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+  }
 </style>
 </head>
 <body>
@@ -1551,6 +1593,8 @@
     </div>
 
     <div class="header-right">
+      <span id="ephemeral-badge" class="badge paused hidden" title="Haihtuva RAM-only -tila: ei kirjoituksia levylle tai IndexedDB:hen">Haihtuva (RAM)</span>
+      <span id="encrypt-badge" class="badge running hidden" title="Valinnainen AES-256-GCM salaus käytössä">Salaus (AES-256)</span>
       <span id="api-badge" class="badge" title="Tallennustila">Offline-tiedosto</span>
       <span id="status-badge" class="badge booting"><span class="dot"></span><span id="status-text">Alustetaan</span></span>
       <button id="btn-theme-toggle" class="btn btn-sm" type="button" title="Vaihda vaalea / tumma teema">Tumma</button>
@@ -1647,6 +1691,12 @@
 
     <div id="tb-net-group" class="tb-group">
       <button id="btn-net" class="btn" type="button" disabled title="Vaihda verkkotila (F7)">Verkko: Air-gap</button>
+    </div>
+
+    <div id="tb-sec-group" class="tb-group">
+      <button id="btn-encrypt" class="btn" type="button" title="Valinnainen AES-256-GCM salaus snapshoteille ja viedyille levyille">Salaus: Pois</button>
+      <button id="btn-ephemeral" class="btn" type="button" title="Haihtuva RAM-only -tila: estää levy-/snapshot-kirjoitukset isännälle ja IndexedDB:hen">Haihtuva: Pois</button>
+      <button id="btn-lock-ram" class="btn btn-warn" type="button" disabled title="Lukitse ja salaa RAM-muisti (Ctrl+Shift+L)">Lukitse RAM</button>
     </div>
 
     <div class="tb-group">
@@ -1953,7 +2003,7 @@
       <span class="stat-item">Verkko: <span id="stat-net" class="stat-val">Air-gap</span></span>
       <span class="stat-item">Snapshot: <span id="stat-snap" class="stat-val">Ei tallennettu</span></span>
     </div>
-    <div class="hotkeys-hint">F5 Tallenna · F6 Palauta · F7 Verkko · F8 Reset · F11 Koko näyttö · F12 Kuva</div>
+    <div class="hotkeys-hint">F5 Tallenna · F6 Palauta · F7 Verkko · F8 Reset · F11 Koko näyttö · F12 Kuva · Ctrl+Shift+L Lukitse</div>
   </footer>
 
   <!-- Fullscreen Auto-Hide Top Edge Trigger & Floating HUD -->
@@ -1984,6 +2034,7 @@
     <button id="fs-btn-snap-load" class="btn btn-sm" type="button" title="Palauta snapshot (F6)">F6</button>
     <button id="fs-btn-net" class="btn btn-sm" type="button" title="Verkko On/Off (F7)">F7</button>
     <button id="fs-btn-reset" class="btn btn-sm btn-warn" type="button" title="Reset (F8)">F8</button>
+    <button id="fs-btn-lock" class="btn btn-sm btn-warn" type="button" disabled title="Lukitse RAM (Ctrl+Shift+L)">Lukitse</button>
     <span class="fs-hud-sep"></span>
     <button id="fs-btn-pin" class="btn btn-sm" type="button" title="Kiinnitä pikapalkki näkyviin">Kiinnitä</button>
     <button id="fs-btn-theme" class="btn btn-sm" type="button" title="Vaihda vaalea / tumma teema">Tumma</button>
@@ -2098,6 +2149,47 @@
     </div>
   </div>
 
+  <!-- Passphrase Modal (volatile JS memory only; never persisted) -->
+  <div id="modal-passphrase" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Salasana (AES-256-GCM)">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div id="pass-modal-title" class="modal-title">Syötä salasana (AES-256-GCM)</div>
+        <button id="btn-pass-close" class="btn btn-sm" type="button">Peruuta</button>
+      </div>
+      <div id="pass-modal-desc" class="drawer-note">Salasana pidetään vain haihtuvassa istuntomuistissa (ei koskaan localStorage- tai IndexedDB-tallennuksessa).</div>
+      <div id="pass-modal-err" class="modal-err hidden"></div>
+      <form id="pass-form" autocomplete="off" style="display:flex;flex-direction:column;gap:8px;">
+        <input id="pass-input" class="pass-input" type="password" autocomplete="new-password" placeholder="Salasana...">
+        <div id="pass-confirm-wrap" class="hidden">
+          <input id="pass-confirm" class="pass-input" type="password" autocomplete="new-password" placeholder="Vahvista salasana...">
+        </div>
+        <div class="field-row" style="justify-content:flex-end;gap:8px;">
+          <button id="btn-pass-cancel" class="btn btn-sm" type="button">Peruuta</button>
+          <button id="btn-pass-submit" class="btn btn-primary btn-sm" type="submit">Vahvista</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- RAM Lock Screen Overlay -->
+  <div id="lock-overlay" class="lock-overlay hidden" role="dialog" aria-modal="true" aria-label="Virtuaalikone lukittu">
+    <div class="lock-card">
+      <div class="modal-head">
+        <div class="modal-title">Virtuaalikone lukittu (RAM salattu AES-256-GCM)</div>
+      </div>
+      <div class="drawer-note">
+        Vieraan RAM-muisti, CPU-rekisterit ja näyttöpuskuri on salattu ja nollattu muistissa. Istuntosalasana on tyhjennetty — syötä salasana uudelleen jatkaaksesi.
+      </div>
+      <div id="lock-error" class="modal-err hidden"></div>
+      <form id="lock-form" autocomplete="off" style="display:flex;flex-direction:column;gap:8px;">
+        <input id="lock-pass-input" class="pass-input" type="password" autocomplete="off" placeholder="Syötä lukituksen avaussalasana...">
+        <div class="field-row" style="justify-content:flex-end;">
+          <button id="btn-unlock-ram" class="btn btn-primary" type="submit">Avaa lukitus</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <!-- Smart Drag & Drop Overlay -->
   <div id="drop-overlay" class="drop-overlay hidden">
     <h2>Pudota tiedosto Hypermachineen</h2>
@@ -2136,6 +2228,46 @@
   const IDB_NAME = 'isovm_storage_v1';
   const IDB_STORE = 'blobs';
   const ISOVM_API_TOKEN = (typeof window.__ISOVM_API_TOKEN__ === 'string') ? window.__ISOVM_API_TOKEN__ : '';
+  const SERVER_ENFORCED_EPHEMERAL = window.__ISOVM_EPHEMERAL__ === true;
+  let serverEphemeralLocked = SERVER_ENFORCED_EPHEMERAL;
+  let ephemeralMode = SERVER_ENFORCED_EPHEMERAL;
+  let encryptEnabled = false;
+  let ramLocked = false;
+  // Passphrase lives ONLY in volatile JS memory (Uint8Array so it can be zeroized); NEVER in localStorage/sessionStorage/IndexedDB.
+  let sessionPassphraseBytes = null;
+  let pendingDiskPassphraseBytes = null;
+
+  function zeroizeBytes(u8) {
+    if (u8 && typeof u8.fill === 'function') {
+      u8.fill(0);
+    }
+  }
+
+  function clearSessionPassphrase() {
+    if (sessionPassphraseBytes) {
+      zeroizeBytes(sessionPassphraseBytes);
+      sessionPassphraseBytes = null;
+    }
+  }
+
+  function clearPendingDiskPassphrase() {
+    if (pendingDiskPassphraseBytes) {
+      zeroizeBytes(pendingDiskPassphraseBytes);
+      pendingDiskPassphraseBytes = null;
+    }
+  }
+
+  function setSessionPassphrase(passStr) {
+    clearSessionPassphrase();
+    if (typeof passStr === 'string' && passStr.length > 0) {
+      sessionPassphraseBytes = textEncoder.encode(passStr);
+    }
+  }
+
+  function copySessionPassphrase() {
+    if (!sessionPassphraseBytes || sessionPassphraseBytes.byteLength === 0) return null;
+    return new Uint8Array(sessionPassphraseBytes);
+  }
 
   function apiHeaders(extra = {}) {
     return ISOVM_API_TOKEN
@@ -2195,6 +2327,8 @@
     osTabUbuntu: $('os-tab-ubuntu'),
     osTabWindows: $('os-tab-windows'),
     osTabEmulators: $('os-tab-emulators'),
+    ephemeralBadge: $('ephemeral-badge'),
+    encryptBadge: $('encrypt-badge'),
     apiBadge: $('api-badge'),
     statusBadge: $('status-badge'),
     statusText: $('status-text'),
@@ -2240,6 +2374,10 @@
     emuGamepadText: $('emu-gamepad-text'),
     tbNetGroup: $('tb-net-group'),
     btnNet: $('btn-net'),
+    tbSecGroup: $('tb-sec-group'),
+    btnEncrypt: $('btn-encrypt'),
+    btnEphemeral: $('btn-ephemeral'),
+    btnLockRam: $('btn-lock-ram'),
     tbSnapLabel: $('tb-snap-label'),
 
     btnSnapSave: $('btn-snap-save'),
@@ -2363,6 +2501,7 @@
     fsBtnSnapLoad: $('fs-btn-snap-load'),
     fsBtnNet: $('fs-btn-net'),
     fsBtnReset: $('fs-btn-reset'),
+    fsBtnLock: $('fs-btn-lock'),
     fsBtnPin: $('fs-btn-pin'),
     fsBtnExit: $('fs-btn-exit'),
 
@@ -2394,6 +2533,22 @@
     fileSharedUp: $('file-shared-up'),
     btnSharedRefresh: $('btn-shared-refresh'),
     sharedFileList: $('shared-file-list'),
+    modalPassphrase: $('modal-passphrase'),
+    passModalTitle: $('pass-modal-title'),
+    passModalDesc: $('pass-modal-desc'),
+    passModalErr: $('pass-modal-err'),
+    passForm: $('pass-form'),
+    passInput: $('pass-input'),
+    passConfirmWrap: $('pass-confirm-wrap'),
+    passConfirm: $('pass-confirm'),
+    btnPassClose: $('btn-pass-close'),
+    btnPassCancel: $('btn-pass-cancel'),
+    btnPassSubmit: $('btn-pass-submit'),
+    lockOverlay: $('lock-overlay'),
+    lockError: $('lock-error'),
+    lockForm: $('lock-form'),
+    lockPassInput: $('lock-pass-input'),
+    btnUnlockRam: $('btn-unlock-ram'),
     dropOverlay: $('drop-overlay'),
 
     statOs: $('stat-os'),
@@ -2577,6 +2732,7 @@
     }
 
     async function set(key, u8) {
+      if (ephemeralMode) return false;
       const db = await openDb();
       if (!db) return false;
       return new Promise((resolve) => {
@@ -2883,6 +3039,14 @@
         }
         if (info && info.active_x86) x86State = info.active_x86;
         if (info && info.shared) sharedState = info.shared;
+        if (info && info.ephemeral === true) {
+          serverEphemeralLocked = true;
+          ephemeralMode = true;
+          if (wasmExports && typeof wasmExports.isovm_set_ephemeral === 'function') {
+            wasmExports.isovm_set_ephemeral(1);
+          }
+          updateSecurityUi();
+        }
         dom.apiBadge.textContent = x86Caps.available
           ? `Palvelin · QEMU (${(x86Caps.recommended_accel || 'tcg').toUpperCase()})`
           : 'Paikallinen palvelin';
@@ -3408,6 +3572,308 @@
       return fn(ptr, len);
     } finally {
       wasmExports.isovm_dealloc(ptr, len);
+    }
+  }
+
+  function withWasmBytesZeroed(bytes, fn) {
+    if (!wasmExports) throw new Error('Wasm-moottori ei ole ladattu.');
+    if (!bytes || bytes.byteLength === 0) {
+      return fn(0, 0);
+    }
+    const len = bytes.byteLength >>> 0;
+    const ptr = wasmExports.isovm_alloc(len) >>> 0;
+    if (ptr === 0) {
+      throw new Error(`Wasm-muistin varaus epäonnistui (${formatBytes(len)}).`);
+    }
+    try {
+      new Uint8Array(wasmExports.memory.buffer, ptr, len).set(bytes);
+      return fn(ptr, len);
+    } finally {
+      try {
+        new Uint8Array(wasmExports.memory.buffer, ptr, len).fill(0);
+      } catch (_) {}
+      wasmExports.isovm_dealloc(ptr, len);
+    }
+  }
+
+  function withTwoWasmBytes(bytesA, bytesB, fn, zeroizeB = true) {
+    if (!wasmExports) throw new Error('Wasm-moottori ei ole ladattu.');
+    const lenA = bytesA ? (bytesA.byteLength >>> 0) : 0;
+    const lenB = bytesB ? (bytesB.byteLength >>> 0) : 0;
+    let ptrA = 0;
+    let ptrB = 0;
+    try {
+      if (lenA > 0) {
+        ptrA = wasmExports.isovm_alloc(lenA) >>> 0;
+        if (ptrA === 0) throw new Error(`Wasm-muistin varaus epäonnistui (${formatBytes(lenA)}).`);
+      }
+      if (lenB > 0) {
+        ptrB = wasmExports.isovm_alloc(lenB) >>> 0;
+        if (ptrB === 0) throw new Error(`Wasm-muistin varaus epäonnistui (${formatBytes(lenB)}).`);
+      }
+      // Always grab fresh ArrayBuffer views AFTER both allocations (memory may have grown)
+      if (lenA > 0) {
+        new Uint8Array(wasmExports.memory.buffer, ptrA, lenA).set(bytesA);
+      }
+      if (lenB > 0) {
+        new Uint8Array(wasmExports.memory.buffer, ptrB, lenB).set(bytesB);
+      }
+      return fn(ptrA, lenA, ptrB, lenB);
+    } finally {
+      if (ptrB !== 0) {
+        if (zeroizeB && lenB > 0) {
+          try {
+            new Uint8Array(wasmExports.memory.buffer, ptrB, lenB).fill(0);
+          } catch (_) {}
+        }
+        wasmExports.isovm_dealloc(ptrB, lenB);
+      }
+      if (ptrA !== 0) {
+        wasmExports.isovm_dealloc(ptrA, lenA);
+      }
+    }
+  }
+
+  function feedWasmEntropy(nbytes = 64) {
+    if (!wasmExports || typeof wasmExports.isovm_feed_entropy !== 'function') return true;
+    const buf = new Uint8Array(Math.max(32, nbytes));
+    if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+      crypto.getRandomValues(buf);
+    } else {
+      throw new Error('Selaimen CSPRNG (crypto.getRandomValues) ei ole käytettävissä.');
+    }
+    try {
+      const rc = withWasmBytesZeroed(buf, (ptr, len) => wasmExports.isovm_feed_entropy(ptr, len) | 0);
+      return rc === 0;
+    } finally {
+      zeroizeBytes(buf);
+    }
+  }
+
+  function detectEncryptedKind(bytes) {
+    if (!bytes || bytes.byteLength < 8) return 0;
+    if (wasmExports && typeof wasmExports.isovm_is_encrypted === 'function') {
+      try {
+        return withWasmBytes(bytes, (ptr, len) => wasmExports.isovm_is_encrypted(ptr, len) | 0);
+      } catch (_) {}
+    }
+    // Pure JS header fallback before Wasm is instantiated
+    if (
+      bytes[0] === 0x49 && bytes[1] === 0x53 && bytes[2] === 0x4f && bytes[3] === 0x45 &&
+      bytes[4] === 0x4e && bytes[5] === 0x43 && bytes[6] === 0x00 && bytes[7] === 0x00
+    ) {
+      return 2; // ISOENC\0\0 encrypted .isosnap
+    }
+    if (
+      bytes.byteLength >= 40 &&
+      bytes[0] === 0x49 && bytes[1] === 0x53 && bytes[2] === 0x4f && bytes[3] === 0x44 &&
+      bytes[4] === 0x49 && bytes[5] === 0x53 && bytes[6] === 0x4b && bytes[7] === 0x00
+    ) {
+      const flags = (bytes[36] | (bytes[37] << 8) | (bytes[38] << 16) | (bytes[39] << 24)) >>> 0;
+      if ((flags & 1) !== 0) return 1; // encrypted .isodisk
+    }
+    return 0;
+  }
+
+  let passPromptResolver = null;
+  let passPromptConfirm = false;
+
+  function closePassphraseModal(result) {
+    dom.modalPassphrase.classList.add('hidden');
+    dom.passInput.value = '';
+    dom.passConfirm.value = '';
+    dom.passModalErr.classList.add('hidden');
+    dom.passModalErr.textContent = '';
+    const resolve = passPromptResolver;
+    passPromptResolver = null;
+    if (resolve) resolve(result);
+  }
+
+  function promptPassphrase(options = {}) {
+    const {
+      title = 'Syötä salasana (AES-256-GCM)',
+      desc = 'Salasana pidetään vain haihtuvassa istuntomuistissa (ei koskaan localStorage-, sessionStorage- tai IndexedDB-tallennuksessa).',
+      confirm = false,
+      submitLabel = 'Vahvista'
+    } = options;
+    if (passPromptResolver) {
+      closePassphraseModal(null);
+    }
+    passPromptConfirm = Boolean(confirm);
+    dom.passModalTitle.textContent = title;
+    dom.passModalDesc.textContent = desc;
+    dom.passModalErr.classList.add('hidden');
+    dom.passModalErr.textContent = '';
+    dom.passInput.value = '';
+    dom.passConfirm.value = '';
+    dom.passConfirmWrap.classList.toggle('hidden', !passPromptConfirm);
+    dom.btnPassSubmit.textContent = submitLabel;
+    dom.modalPassphrase.classList.remove('hidden');
+    setTimeout(() => dom.passInput.focus(), 10);
+    return new Promise((resolve) => {
+      passPromptResolver = resolve;
+    });
+  }
+
+  async function ensureSessionPassphrase(reason = 'salaus') {
+    const existing = copySessionPassphrase();
+    if (existing) return existing;
+    const passStr = await promptPassphrase({
+      title: 'Aseta istuntosalasana (AES-256-GCM)',
+      desc: `Salasana tarvitaan toimintoon (${reason}). Salasana pidetään vain haihtuvassa muistissa ja nollataan lukittaessa, resetissä ja suljettaessa.`,
+      confirm: true,
+      submitLabel: 'Käytä salasanaa'
+    });
+    if (!passStr) return null;
+    setSessionPassphrase(passStr);
+    return copySessionPassphrase();
+  }
+
+  function updateSecurityUi() {
+    if (dom.ephemeralBadge) {
+      dom.ephemeralBadge.classList.toggle('hidden', !ephemeralMode);
+    }
+    if (dom.encryptBadge) {
+      dom.encryptBadge.classList.toggle('hidden', !encryptEnabled);
+    }
+    if (dom.btnEncrypt) {
+      dom.btnEncrypt.textContent = encryptEnabled ? 'Salaus: Päällä' : 'Salaus: Pois';
+      dom.btnEncrypt.className = encryptEnabled ? 'btn btn-success' : 'btn';
+    }
+    if (dom.btnEphemeral) {
+      dom.btnEphemeral.textContent = ephemeralMode
+        ? (serverEphemeralLocked ? 'Haihtuva: Pakotettu' : 'Haihtuva: Päällä')
+        : 'Haihtuva: Pois';
+      dom.btnEphemeral.className = ephemeralMode ? 'btn btn-warn' : 'btn';
+      dom.btnEphemeral.disabled = serverEphemeralLocked;
+    }
+    const canLock = !isX86Mode() && !isEmuMode() && Boolean(wasmExports && vmInitialized && !ramLocked);
+    if (dom.btnLockRam) {
+      dom.btnLockRam.disabled = !canLock;
+    }
+    if (dom.fsBtnLock) {
+      dom.fsBtnLock.disabled = !canLock;
+    }
+    if (dom.btnDiskSave && !isX86Mode() && !isEmuMode()) {
+      dom.btnDiskSave.disabled = ephemeralMode || !(wasmExports && vmInitialized);
+    }
+  }
+
+  function clearDisplayAndTerminalBuffers() {
+    try {
+      gpuCtx.fillStyle = '#000000';
+      gpuCtx.fillRect(0, 0, dom.gpuCanvas.width || DEFAULT_FB_W, dom.gpuCanvas.height || DEFAULT_FB_H);
+      cachedImgData = null;
+      lastFbGen = 0;
+    } catch (_) {}
+    try {
+      terminal.clear();
+    } catch (_) {}
+  }
+
+  function zeroizeClientAndWasm({ clearBuffers = true, destroyWasm = true } = {}) {
+    clearSessionPassphrase();
+    clearPendingDiskPassphrase();
+    if (lastSnapshotBytes) {
+      zeroizeBytes(lastSnapshotBytes);
+      lastSnapshotBytes = null;
+    }
+    if (clearBuffers) {
+      clearDisplayAndTerminalBuffers();
+    }
+    if (destroyWasm && wasmExports) {
+      try {
+        if (typeof wasmExports.isovm_zeroize === 'function') {
+          wasmExports.isovm_zeroize();
+        } else if (vmInitialized && typeof wasmExports.isovm_destroy === 'function') {
+          wasmExports.isovm_destroy();
+        }
+      } catch (_) {}
+    }
+  }
+
+  async function lockVmRam() {
+    if (isX86Mode() || isEmuMode()) {
+      showToast('RAM-lukitus (AES-256-GCM) on käytettävissä Alpine (RV64 Wasm) -tilassa.', 'warn', 3200);
+      return;
+    }
+    if (!wasmExports || !vmInitialized || ramLocked) return;
+    if (typeof wasmExports.isovm_lock_ram !== 'function' || typeof wasmExports.isovm_unlock_ram !== 'function') {
+      showToast('Tämä Wasm-versio ei tue RAM-lukitusta. Käännä uusi isovm_wasm.wasm.', 'warn', 4500);
+      return;
+    }
+
+    let passBytes = copySessionPassphrase();
+    if (!passBytes) {
+      const entered = await promptPassphrase({
+        title: 'Lukitse RAM-muisti (AES-256-GCM)',
+        desc: 'Vieraan RAM, CPU-rekisterit ja 2D-näyttö salataan muistissa ja nollataan. Istuntosalasana tyhjennetään heti lukittaessa.',
+        confirm: true,
+        submitLabel: 'Lukitse RAM'
+      });
+      if (!entered) return;
+      passBytes = textEncoder.encode(entered);
+    }
+
+    try {
+      feedWasmEntropy(64);
+      const rc = withWasmBytesZeroed(passBytes, (ptr, len) => wasmExports.isovm_lock_ram(ptr, len) | 0);
+      if (rc !== 0) {
+        showToast('RAM-lukitus epäonnistui: ' + getLastWasmError(), 'err', 5000);
+        return;
+      }
+      ramLocked = true;
+      vmPaused = true;
+      // Immediately clear display/terminal buffers and wipe volatile session passphrase!
+      clearSessionPassphrase();
+      clearDisplayAndTerminalBuffers();
+      dom.lockError.classList.add('hidden');
+      dom.lockError.textContent = '';
+      dom.lockPassInput.value = '';
+      dom.lockOverlay.classList.remove('hidden');
+      setStatus('paused', 'Lukittu');
+      updateUiControls();
+      setTimeout(() => dom.lockPassInput.focus(), 20);
+      showToast('RAM lukittu ja nollattu (AES-256-GCM).', 'warn', 3000);
+    } finally {
+      zeroizeBytes(passBytes);
+      clearSessionPassphrase();
+    }
+  }
+
+  function unlockVmRam(passStr) {
+    if (!wasmExports || !vmInitialized || !ramLocked) return;
+    if (!passStr) {
+      dom.lockError.textContent = 'Syötä salasana lukituksen avaamiseksi.';
+      dom.lockError.classList.remove('hidden');
+      return;
+    }
+    const passBytes = textEncoder.encode(passStr);
+    try {
+      const rc = withWasmBytesZeroed(passBytes, (ptr, len) => wasmExports.isovm_unlock_ram(ptr, len) | 0);
+      if (rc !== 0) {
+        dom.lockError.textContent = 'Väärä salasana tai muistin purku epäonnistui (' + (getLastWasmError() || 'auth failed') + ').';
+        dom.lockError.classList.remove('hidden');
+        dom.lockPassInput.value = '';
+        dom.lockPassInput.focus();
+        return;
+      }
+      ramLocked = false;
+      vmPaused = false;
+      dom.lockOverlay.classList.add('hidden');
+      dom.lockError.classList.add('hidden');
+      dom.lockError.textContent = '';
+      dom.lockPassInput.value = '';
+      lastFbGen = 0;
+      pollFramebuffer(true);
+      statLastTime = performance.now();
+      statLastInsns = getTotalInstructions();
+      setStatus('running', 'Käynnissä');
+      updateUiControls();
+      scheduleMicroYield();
+      showToast('RAM-lukitus avattu.', 'ok', 2500);
+    } finally {
+      zeroizeBytes(passBytes);
     }
   }
 
@@ -4180,7 +4646,7 @@
   });
 
   function pollFramebuffer(force) {
-    if (isX86Mode()) return;
+    if (isX86Mode() || ramLocked) return;
     if (!wasmExports || !vmInitialized) return;
     const gen = wasmExports.isovm_fb_generation() >>> 0;
     if (gen > 0 && lastFbGen === 0) {
@@ -5807,7 +6273,7 @@
   })();
 
   function vmTick() {
-    if (!vmRunning || vmPaused || !wasmExports || !vmInitialized) return;
+    if (!vmRunning || vmPaused || ramLocked || !wasmExports || !vmInitialized) return;
 
     const start = performance.now();
     let totalRan = 0;
@@ -5999,6 +6465,10 @@
     setProgress('Alustetaan WebAssembly-instanssia...');
     const { instance } = await WebAssembly.instantiate(payloads.wasm, {});
     wasmExports = instance.exports;
+    try { feedWasmEntropy(64); } catch (_) {}
+    if (typeof wasmExports.isovm_set_ephemeral === 'function') {
+      wasmExports.isovm_set_ephemeral(ephemeralMode ? 1 : 0);
+    }
     return true;
   }
 
@@ -6248,6 +6718,7 @@
     dom.fsBtnReset.disabled = dom.btnReset.disabled;
 
     updateNetworkUi();
+    updateSecurityUi();
     updateOsTabsUi();
     updateOverlayForActiveOs();
     syncDisplayControlsUi();
@@ -6725,6 +7196,10 @@
 
       setProgress('Valmistellaan RV64GC-muistia ja laitteita...');
       wasmExports.isovm_clear_staged();
+      try { feedWasmEntropy(64); } catch (_) {}
+      if (typeof wasmExports.isovm_set_ephemeral === 'function') {
+        wasmExports.isovm_set_ephemeral(ephemeralMode ? 1 : 0);
+      }
 
       if (payloads.fw && payloads.fw.byteLength > 0) {
         withWasmBytes(payloads.fw, (ptr, len) => wasmExports.isovm_stage_firmware(ptr, len));
@@ -6736,7 +7211,55 @@
         withWasmBytes(payloads.initrd, (ptr, len) => wasmExports.isovm_stage_initrd(ptr, len));
       }
       if (diskToStage && diskToStage.byteLength > 0) {
-        const rc = withWasmBytes(diskToStage, (ptr, len) => wasmExports.isovm_stage_disk(ptr, len) | 0);
+        const diskEncKind = detectEncryptedKind(diskToStage);
+        let stagePassBytes = null;
+        if (diskEncKind === 1) {
+          stagePassBytes = pendingDiskPassphraseBytes ? new Uint8Array(pendingDiskPassphraseBytes) : copySessionPassphrase();
+          if (!stagePassBytes) {
+            setProgress('');
+            const entered = await promptPassphrase({
+              title: 'Salattu virtuaalilevy (.isodisk)',
+              desc: 'Tämä .isodisk-levykuva on salattu (AES-256-GCM + Argon2id). Syötä salasana levyn avaamiseksi.',
+              confirm: false,
+              submitLabel: 'Avaa levy'
+            });
+            if (entered) {
+              stagePassBytes = textEncoder.encode(entered);
+            }
+          }
+        }
+        let rc = -1;
+        try {
+          if (ephemeralMode && typeof wasmExports.isovm_stage_disk_ephemeral === 'function') {
+            if (diskEncKind === 1 && !stagePassBytes) {
+              rc = -1;
+            } else {
+              rc = withTwoWasmBytes(
+                diskToStage,
+                diskEncKind === 1 ? stagePassBytes : null,
+                (dp, dl, pp, pl) => wasmExports.isovm_stage_disk_ephemeral(dp, dl, pp, pl) | 0
+              );
+            }
+          } else if (diskEncKind === 1) {
+            if (typeof wasmExports.isovm_stage_disk_encrypted !== 'function') {
+              showToast('Tämä Wasm-versio ei tue salattuja .isodisk-levyjä.', 'err', 5500);
+              rc = -1;
+            } else if (!stagePassBytes) {
+              rc = -1;
+            } else {
+              rc = withTwoWasmBytes(
+                diskToStage,
+                stagePassBytes,
+                (dp, dl, pp, pl) => wasmExports.isovm_stage_disk_encrypted(dp, dl, pp, pl) | 0
+              );
+            }
+          } else {
+            rc = withWasmBytes(diskToStage, (ptr, len) => wasmExports.isovm_stage_disk(ptr, len) | 0);
+          }
+        } finally {
+          if (stagePassBytes) zeroizeBytes(stagePassBytes);
+          clearPendingDiskPassphrase();
+        }
         if (rc !== 0) {
           const err = getLastWasmError();
           showToast('Tallennetun .isodisk-levyn lataus epäonnistui, luodaan tuore levy: ' + err, 'warn', 5000);
@@ -6850,12 +7373,24 @@
       return;
     }
     if (!wasmExports || !vmInitialized) return;
+    // Always wipe volatile passphrase on Reset; in ephemeral mode zeroize Wasm RAM and perform a clean reboot
+    clearSessionPassphrase();
+    if (ephemeralMode) {
+      zeroizeClientAndWasm({ clearBuffers: true, destroyWasm: true });
+      vmInitialized = false;
+      vmRunning = false;
+      vmPaused = false;
+      ramLocked = false;
+      await bootVm({ preserveLiveDisk: false });
+      showToast('Haihtuva tila: RAM nollattu (zeroize) ja VM käynnistetty puhtaasti uudelleen.', 'warn', 3200);
+      return;
+    }
     const rc = wasmExports.isovm_reset() | 0;
     if (rc !== 0) {
       showToast('Reset epäonnistui: ' + getLastWasmError(), 'err');
       return;
     }
-    lastFbGen = 0;
+    clearDisplayAndTerminalBuffers();
     dom.gpuOverlay.classList.remove('hidden');
     statLastTime = performance.now();
     statLastInsns = getTotalInstructions();
@@ -6935,7 +7470,25 @@
     const tsLo = unixSec >>> 0;
     const tsHi = Math.floor(unixSec / 4294967296) >>> 0;
 
-    const rc = wasmExports.isovm_save_snapshot(tsLo, tsHi) | 0;
+    let rc = -1;
+    let encryptedSaved = false;
+    if (encryptEnabled) {
+      if (typeof wasmExports.isovm_save_snapshot_encrypted !== 'function') {
+        showToast('Tämä Wasm-versio ei tue salattuja snapshoteja.', 'err', 4500);
+        return;
+      }
+      const passBytes = await ensureSessionPassphrase('salatun snapshotin tallennus');
+      if (!passBytes) return;
+      try {
+        feedWasmEntropy(64);
+        rc = withWasmBytesZeroed(passBytes, (pp, pl) => wasmExports.isovm_save_snapshot_encrypted(tsLo, tsHi, pp, pl) | 0);
+        encryptedSaved = rc === 0;
+      } finally {
+        zeroizeBytes(passBytes);
+      }
+    } else {
+      rc = wasmExports.isovm_save_snapshot(tsLo, tsHi) | 0;
+    }
     if (rc !== 0) {
       showToast('Snapshotin tallennus epäonnistui: ' + getLastWasmError(), 'err');
       return;
@@ -6945,26 +7498,60 @@
     const ptr = wasmExports.isovm_snapshot_buf_ptr() >>> 0;
     const bytes = copyWasmBytes(ptr, len);
 
+    if (lastSnapshotBytes) zeroizeBytes(lastSnapshotBytes);
     lastSnapshotBytes = bytes;
     lastSnapshotTime = new Date();
 
-    const savedTargets = ['pikapaikka'];
-    const [idbOk, apiOk] = await Promise.all([
-      idbStore.set('latest_snapshot', bytes),
-      apiPostBinary('/api/snapshots/latest.isosnap', bytes)
-    ]);
-    if (idbOk) savedTargets.push('IndexedDB');
-    if (apiOk) savedTargets.push('paikallinen palvelin');
+    const savedTargets = ['pikapaikka (RAM)'];
+    if (!ephemeralMode) {
+      const [idbOk, apiOk] = await Promise.all([
+        idbStore.set('latest_snapshot', bytes),
+        apiPostBinary('/api/snapshots/latest.isosnap', bytes)
+      ]);
+      if (idbOk) savedTargets.push('IndexedDB');
+      if (apiOk) savedTargets.push('paikallinen palvelin');
+    }
 
     const timeStr = lastSnapshotTime.toLocaleTimeString('fi-FI', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-    dom.statSnap.textContent = `${timeStr} (${formatBytes(bytes.byteLength)})`;
+    const encTag = encryptedSaved ? ' · AES-256' : '';
+    const ephTag = ephemeralMode ? ' · RAM' : '';
+    dom.statSnap.textContent = `${timeStr} (${formatBytes(bytes.byteLength)}${encTag}${ephTag})`;
     updateUiControls();
-    showToast(`Live-snapshot tallennettu (${formatBytes(bytes.byteLength)} → ${savedTargets.join(', ')}).`, 'ok');
+    showToast(
+      `Live-snapshot tallennettu${encryptedSaved ? ' (salattu AES-256-GCM)' : ''} (${formatBytes(bytes.byteLength)} → ${savedTargets.join(', ')}).`,
+      'ok'
+    );
   }
 
   async function restoreSnapshotBytes(bytes, sourceLabel) {
     if (!wasmExports || !vmInitialized) return;
-    const rc = withWasmBytes(bytes, (ptr, len) => wasmExports.isovm_load_snapshot(ptr, len) | 0);
+    const encKind = detectEncryptedKind(bytes);
+    let rc = -1;
+    if (encKind === 2) {
+      if (typeof wasmExports.isovm_load_snapshot_encrypted !== 'function') {
+        showToast('Tämä Wasm-versio ei tue salattuja .isosnap-tiedostoja.', 'err', 5000);
+        return;
+      }
+      const entered = await promptPassphrase({
+        title: 'Salattu snapshot (.isosnap)',
+        desc: `Tiedosto (${sourceLabel}) on salattu (AES-256-GCM). Syötä salasana snapshotin palauttamiseksi.`,
+        confirm: false,
+        submitLabel: 'Pura ja palauta'
+      });
+      if (!entered) return;
+      const passBytes = textEncoder.encode(entered);
+      try {
+        rc = withTwoWasmBytes(
+          bytes,
+          passBytes,
+          (dp, dl, pp, pl) => wasmExports.isovm_load_snapshot_encrypted(dp, dl, pp, pl) | 0
+        );
+      } finally {
+        zeroizeBytes(passBytes);
+      }
+    } else {
+      rc = withWasmBytes(bytes, (ptr, len) => wasmExports.isovm_load_snapshot(ptr, len) | 0);
+    }
     if (rc !== 0) {
       showToast('Snapshotin palautus epäonnistui: ' + getLastWasmError(), 'err', 5000);
       return;
@@ -7044,9 +7631,25 @@
     showToast(`Ladattiin .isosnap (${formatBytes(lastSnapshotBytes.byteLength)}).`, 'ok');
   }
 
-  function exportDiskBytes() {
+  async function exportDiskBytesAsync() {
     if (!wasmExports || !vmInitialized) return null;
-    const rc = wasmExports.isovm_export_disk() | 0;
+    let rc = -1;
+    if (encryptEnabled) {
+      if (typeof wasmExports.isovm_export_disk_encrypted !== 'function') {
+        showToast('Tämä Wasm-versio ei tue salatun .isodisk-levyn vientiä.', 'err', 4500);
+        return null;
+      }
+      const passBytes = await ensureSessionPassphrase('salatun virtuaalilevyn vienti');
+      if (!passBytes) return null;
+      try {
+        feedWasmEntropy(64);
+        rc = withWasmBytesZeroed(passBytes, (pp, pl) => wasmExports.isovm_export_disk_encrypted(pp, pl) | 0);
+      } finally {
+        zeroizeBytes(passBytes);
+      }
+    } else {
+      rc = wasmExports.isovm_export_disk() | 0;
+    }
     if (rc !== 0) {
       showToast('Levyn vienti epäonnistui: ' + getLastWasmError(), 'err');
       return null;
@@ -7057,7 +7660,11 @@
   }
 
   async function saveDisk() {
-    const bytes = exportDiskBytes();
+    if (ephemeralMode) {
+      showToast('Haihtuva tila: levyn tallentaminen isännälle tai IndexedDB:hen on estetty. Käytä halutessasi "Vie .isodisk".', 'warn', 4800);
+      return;
+    }
+    const bytes = await exportDiskBytesAsync();
     if (!bytes) return;
     payloads.disk = bytes;
 
@@ -7070,22 +7677,57 @@
     if (apiOk) targets.push('paikallinen palvelin (/api/disk)');
 
     if (targets.length > 0) {
-      showToast(`Virtuaalilevy tallennettu (${formatBytes(bytes.byteLength)} → ${targets.join(', ')}).`, 'ok');
+      showToast(`Virtuaalilevy tallennettu${encryptEnabled ? ' (salattu AES-256-GCM)' : ''} (${formatBytes(bytes.byteLength)} → ${targets.join(', ')}).`, 'ok');
     } else {
       showToast('Selain esti paikallisen tallennuksen — käytä "Vie .isodisk" tallentaaksesi tiedostona.', 'warn', 4500);
     }
   }
 
-  function downloadDisk() {
-    const bytes = exportDiskBytes();
+  async function downloadDisk() {
+    const bytes = await exportDiskBytesAsync();
     if (!bytes) return;
-    triggerDownload(bytes, 'isovm-disk.isodisk');
-    showToast(`Viety .isodisk (${formatBytes(bytes.byteLength)}).`, 'ok');
+    triggerDownload(bytes, encryptEnabled ? 'isovm-disk-encrypted.isodisk' : 'isovm-disk.isodisk');
+    showToast(`Viety .isodisk${encryptEnabled ? ' (salattu AES-256-GCM)' : ''} (${formatBytes(bytes.byteLength)}).`, 'ok');
   }
 
   async function importDiskFile(file) {
     if (!file) return;
     const bytes = new Uint8Array(await file.arrayBuffer());
+    const encKind = detectEncryptedKind(bytes);
+    if (encKind === 1) {
+      const entered = await promptPassphrase({
+        title: 'Salattu virtuaalilevy (.isodisk)',
+        desc: `Tiedosto "${file.name}" on salattu (AES-256-GCM). Syötä salasana levyn avaamiseksi.`,
+        confirm: false,
+        submitLabel: 'Avaa levy'
+      });
+      if (!entered) return;
+      clearPendingDiskPassphrase();
+      pendingDiskPassphraseBytes = textEncoder.encode(entered);
+      payloads.disk = bytes;
+      resetDiskOnNextBoot = false;
+      if (!ephemeralMode) {
+        await Promise.all([idbStore.set('saved_disk', bytes), apiPostBinary('/api/disk', bytes)]);
+      }
+      if (wasmExports && vmInitialized) {
+        await bootVm({ preserveLiveDisk: false });
+        showToast(`Salattu levy liitetty (${file.name}, ${formatBytes(bytes.byteLength)}).`, 'ok');
+      } else {
+        showToast(`Salattu levy valmiina käynnistykseen (${file.name}).`, 'ok');
+      }
+      return;
+    }
+
+    if (ephemeralMode) {
+      payloads.disk = bytes;
+      resetDiskOnNextBoot = false;
+      if (wasmExports && vmInitialized) {
+        await bootVm({ preserveLiveDisk: false });
+      }
+      showToast(`Levy liitetty vain-luku pohjalevyksi haihtuvaan tilaan (${file.name}, ei kirjoiteta isännälle).`, 'warn', 4200);
+      return;
+    }
+
     if (wasmExports && vmInitialized) {
       const rc = withWasmBytes(bytes, (ptr, len) => wasmExports.isovm_import_disk(ptr, len) | 0);
       if (rc !== 0) {
@@ -7145,6 +7787,7 @@
 
   dom.serialTerm.addEventListener('keydown', (e) => {
     if (e.key === 'F5' || e.key === 'F6' || e.key === 'F7' || e.key === 'F8' || e.key === 'F11' || e.key === 'F12') return;
+    if (e.ctrlKey && e.shiftKey && (e.code === 'KeyG' || e.code === 'KeyH' || e.code === 'KeyL')) return;
     if (e.metaKey) return;
 
     // Allow Ctrl+Shift+C / Ctrl+Shift+V for browser copy/paste
@@ -7244,8 +7887,8 @@
   });
 
   dom.gpuCanvas.addEventListener('keydown', (e) => {
-    // Ctrl+Shift+G always toggles keyboard capture; Ctrl+Shift+H toggles perf HUD.
-    if (e.ctrlKey && e.shiftKey && (e.code === 'KeyG' || e.code === 'KeyH')) return;
+    // Ctrl+Shift+G always toggles keyboard capture; Ctrl+Shift+H toggles perf HUD; Ctrl+Shift+L locks RAM.
+    if (e.ctrlKey && e.shiftKey && (e.code === 'KeyG' || e.code === 'KeyH' || e.code === 'KeyL')) return;
     if (!keyboardCaptureEnabled && (e.key === 'F5' || e.key === 'F6' || e.key === 'F7' || e.key === 'F8' || e.key === 'F11' || e.key === 'F12')) {
       return;
     }
@@ -7424,8 +8067,20 @@
     e.preventDefault();
   });
 
-  // Global VM Hotkeys: Ctrl+Shift+G (capture), Ctrl+Shift+H (HUD), F5..F8, F11 (fullscreen), F12 (screenshot)
+  // Global VM Hotkeys: Ctrl+Shift+G (capture), Ctrl+Shift+H (HUD), Ctrl+Shift+L (lock RAM), F5..F8, F11 (fullscreen), F12 (screenshot)
   window.addEventListener('keydown', (e) => {
+    if (ramLocked || !dom.modalPassphrase.classList.contains('hidden')) {
+      if (e.key === 'Escape' && !dom.modalPassphrase.classList.contains('hidden')) {
+        e.preventDefault();
+        closePassphraseModal(null);
+      }
+      return;
+    }
+    if (e.ctrlKey && e.shiftKey && e.code === 'KeyL') {
+      e.preventDefault();
+      lockVmRam();
+      return;
+    }
     if (e.ctrlKey && e.shiftKey && e.code === 'KeyG') {
       e.preventDefault();
       setKeyboardCapture(!keyboardCaptureEnabled);
@@ -8429,6 +9084,83 @@
   dom.btnStopX86.addEventListener('click', () => stopX86Vm(false));
   dom.btnNet.addEventListener('click', toggleNetwork);
 
+  // Security controls: Encryption (AES-256-GCM) toggle, Ephemeral mode toggle, Lock RAM & Modals
+  if (dom.btnEncrypt) {
+    dom.btnEncrypt.addEventListener('click', async () => {
+      if (!encryptEnabled) {
+        const entered = await promptPassphrase({
+          title: 'Ota AES-256-GCM -salaus käyttöön',
+          desc: 'Salatut snapshotit (.isosnap) ja viedyt levyt (.isodisk) salataan AES-256-GCM + Argon2id:llä. Salasana pidetään vain haihtuvassa istuntomuistissa.',
+          confirm: true,
+          submitLabel: 'Ota salaus käyttöön'
+        });
+        if (!entered) return;
+        setSessionPassphrase(entered);
+        encryptEnabled = true;
+        updateSecurityUi();
+        showToast('AES-256-GCM salaus kytketty PÄÄLLE (istuntosalasana vain RAMissa).', 'ok', 3400);
+      } else {
+        encryptEnabled = false;
+        clearSessionPassphrase();
+        updateSecurityUi();
+        showToast('Salaus kytketty pois päältä ja istuntosalasana nollattu.', 'info', 2800);
+      }
+    });
+  }
+
+  if (dom.btnEphemeral) {
+    dom.btnEphemeral.addEventListener('click', () => {
+      if (serverEphemeralLocked) {
+        showToast('Palvelin on käynnistetty --ephemeral -tilassa — haihtuva tila on pakotettu.', 'warn', 3200);
+        return;
+      }
+      ephemeralMode = !ephemeralMode;
+      if (wasmExports && typeof wasmExports.isovm_set_ephemeral === 'function') {
+        wasmExports.isovm_set_ephemeral(ephemeralMode ? 1 : 0);
+      }
+      updateSecurityUi();
+      showToast(
+        ephemeralMode
+          ? 'Haihtuva (RAM-only) -tila PÄÄLLÄ: IndexedDB- ja palvelinkirjoitukset estetty, RAM nollataan suljettaessa.'
+          : 'Haihtuva tila kytketty pois päältä.',
+        ephemeralMode ? 'warn' : 'info',
+        3600
+      );
+    });
+  }
+
+  if (dom.btnLockRam) dom.btnLockRam.addEventListener('click', lockVmRam);
+  if (dom.fsBtnLock) dom.fsBtnLock.addEventListener('click', lockVmRam);
+
+  dom.btnPassClose.addEventListener('click', () => closePassphraseModal(null));
+  dom.btnPassCancel.addEventListener('click', () => closePassphraseModal(null));
+  dom.modalPassphrase.addEventListener('click', (e) => {
+    if (e.target === dom.modalPassphrase) closePassphraseModal(null);
+  });
+  dom.passForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const p1 = dom.passInput.value;
+    if (!p1) {
+      dom.passModalErr.textContent = 'Salasana ei voi olla tyhjä.';
+      dom.passModalErr.classList.remove('hidden');
+      dom.passInput.focus();
+      return;
+    }
+    if (passPromptConfirm && p1 !== dom.passConfirm.value) {
+      dom.passModalErr.textContent = 'Salasanat eivät täsmää.';
+      dom.passModalErr.classList.remove('hidden');
+      dom.passConfirm.value = '';
+      dom.passConfirm.focus();
+      return;
+    }
+    closePassphraseModal(p1);
+  });
+
+  dom.lockForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    unlockVmRam(dom.lockPassInput.value);
+  });
+
   dom.btnCad.addEventListener('click', async () => {
     if (!x86State.running) return;
     const res = await apiPostJson('/api/x86/sendkey', { keys: 'ctrl-alt-delete' });
@@ -8761,15 +9493,16 @@
     }
   }
 
-  window.addEventListener('pagehide', () => {
+  function handleUnloadZeroize() {
     vmRunning = false;
     vncClient.disconnect(true);
     emuStreamClient.disconnect(true);
     destroyWasmIframe();
-    if (wasmExports && vmInitialized) {
-      try { wasmExports.isovm_destroy(); } catch (_) {}
-    }
-  });
+    zeroizeClientAndWasm({ clearBuffers: true, destroyWasm: true });
+  }
+
+  window.addEventListener('beforeunload', handleUnloadZeroize);
+  window.addEventListener('pagehide', handleUnloadZeroize);
 
   startup();
 })();

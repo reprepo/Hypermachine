@@ -1,0 +1,12 @@
+[package]
+name = "isovm-dll"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "isovm"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+isovm-cli = { path = "../isovm-cli" }

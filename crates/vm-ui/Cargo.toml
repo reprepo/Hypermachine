@@ -10,6 +10,7 @@ winit = "0.30"
 softbuffer = "0.4"
 thiserror.workspace = true
 serde.workspace = true
+zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

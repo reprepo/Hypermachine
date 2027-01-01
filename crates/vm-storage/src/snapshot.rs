@@ -21,6 +21,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::crypto::{
+    decrypt_envelope, encrypt_envelope, encrypt_envelope_with_params, is_isoenc_bytes,
+    is_isoenc_file, KdfParams, Zeroize, Zeroizing, ISOENC_MAGIC,
+};
 use crate::StorageError;
 
 /// Magic bytes identifying an `.isosnap` live snapshot file.
@@ -535,6 +539,198 @@ pub fn save_snapshot(
     )
 }
 
+/// Returns `true` if `bytes` is an `ISOENC\0\0`-encrypted snapshot.
+pub fn is_encrypted_snapshot_bytes(bytes: &[u8]) -> bool {
+    is_isoenc_bytes(bytes)
+}
+
+/// Returns `true` if the snapshot file at `path` is encrypted (`ISOENC\0\0` envelope).
+pub fn is_encrypted_snapshot_file(path: impl AsRef<Path>) -> Result<bool, StorageError> {
+    is_isoenc_file(path)
+}
+
+/// Saves a live VM snapshot into an encrypted `ISOENC\0\0` in-memory byte vector.
+///
+/// The plaintext `.isosnap` staging buffer is immediately zeroized after encryption.
+pub fn save_snapshot_encrypted_to_vec_from_slice_with_meta(
+    ram: &[u8],
+    state: &[u8],
+    disk_ref: Option<&str>,
+    timestamp_unix: u64,
+    passphrase: &[u8],
+) -> Result<(Vec<u8>, SnapshotStats), StorageError> {
+    save_snapshot_encrypted_to_vec_with_params(
+        ram,
+        state,
+        disk_ref,
+        timestamp_unix,
+        passphrase,
+        KdfParams::default_argon2id(),
+    )
+}
+
+/// Like [`save_snapshot_encrypted_to_vec_from_slice_with_meta`] with explicit [`KdfParams`].
+pub fn save_snapshot_encrypted_to_vec_with_params(
+    ram: &[u8],
+    state: &[u8],
+    disk_ref: Option<&str>,
+    timestamp_unix: u64,
+    passphrase: &[u8],
+    params: KdfParams,
+) -> Result<(Vec<u8>, SnapshotStats), StorageError> {
+    let (plain, mut stats) =
+        save_snapshot_to_vec_from_slice_with_meta(ram, state, disk_ref, timestamp_unix)?;
+    let plain = Zeroizing::new(plain);
+    let encrypted = encrypt_envelope_with_params(&plain, passphrase, params)?;
+    stats.total_file_bytes = encrypted.len() as u64;
+    Ok((encrypted, stats))
+}
+
+/// Saves a live VM snapshot to `path` wrapped in an `ISOENC\0\0` AES-256-GCM envelope.
+pub fn save_snapshot_encrypted_from_slice_with_meta(
+    path: impl AsRef<Path>,
+    ram: &[u8],
+    state: &[u8],
+    disk_ref: Option<&str>,
+    timestamp_unix: u64,
+    passphrase: &[u8],
+) -> Result<SnapshotStats, StorageError> {
+    let (encrypted, stats) = save_snapshot_encrypted_to_vec_from_slice_with_meta(
+        ram,
+        state,
+        disk_ref,
+        timestamp_unix,
+        passphrase,
+    )?;
+    let mut file = File::create(path.as_ref())?;
+    file.write_all(&encrypted)?;
+    file.sync_data()?;
+    Ok(stats)
+}
+
+/// Saves a [`SnapshotData`] struct to `path` wrapped in an `ISOENC\0\0` AES-256-GCM envelope.
+pub fn save_snapshot_encrypted(
+    path: impl AsRef<Path>,
+    data: &SnapshotData,
+    passphrase: &[u8],
+) -> Result<SnapshotStats, StorageError> {
+    if data.ram.len() as u64 != data.ram_bytes {
+        return Err(StorageError::InvalidSize(format!(
+            "ram buffer length ({}) does not match ram_bytes ({})",
+            data.ram.len(),
+            data.ram_bytes
+        )));
+    }
+    save_snapshot_encrypted_from_slice_with_meta(
+        path,
+        &data.ram,
+        &data.machine_state,
+        data.disk_ref.as_deref(),
+        current_unix_timestamp(),
+        passphrase,
+    )
+}
+
+/// Inspects an encrypted `ISOENC\0\0` snapshot header from an in-memory byte slice.
+pub fn inspect_snapshot_encrypted_from_bytes(
+    bytes: &[u8],
+    passphrase: &[u8],
+) -> Result<SnapshotHeader, StorageError> {
+    let plain = decrypt_envelope(bytes, passphrase)?;
+    inspect_snapshot_from_bytes(&plain)
+}
+
+/// Inspects an encrypted `ISOENC\0\0` snapshot header from `path`.
+pub fn inspect_snapshot_encrypted(
+    path: impl AsRef<Path>,
+    passphrase: &[u8],
+) -> Result<SnapshotHeader, StorageError> {
+    let bytes = std::fs::read(path.as_ref())?;
+    inspect_snapshot_encrypted_from_bytes(&bytes, passphrase)
+}
+
+/// Decrypts an `ISOENC\0\0` snapshot byte slice and loads it directly into `dram` in-place.
+///
+/// The decrypted plaintext `.isosnap` staging buffer is automatically zeroized on return.
+pub fn load_snapshot_encrypted_from_bytes_into_ram(
+    bytes: &[u8],
+    dram: &mut Vec<u8>,
+    passphrase: &[u8],
+) -> Result<Vec<u8>, StorageError> {
+    let plain = decrypt_envelope(bytes, passphrase)?;
+    load_snapshot_from_bytes_into_ram(&plain, dram)
+}
+
+/// Decrypts an `ISOENC\0\0` snapshot file and loads it directly into `dram` in-place.
+pub fn load_snapshot_encrypted_into_ram(
+    path: impl AsRef<Path>,
+    dram: &mut Vec<u8>,
+    passphrase: &[u8],
+) -> Result<Vec<u8>, StorageError> {
+    let bytes = std::fs::read(path.as_ref())?;
+    load_snapshot_encrypted_from_bytes_into_ram(&bytes, dram, passphrase)
+}
+
+/// Decrypts and loads a full [`SnapshotData`] from an `ISOENC\0\0` byte slice.
+pub fn load_snapshot_encrypted_from_bytes(
+    bytes: &[u8],
+    passphrase: &[u8],
+) -> Result<SnapshotData, StorageError> {
+    let plain = decrypt_envelope(bytes, passphrase)?;
+    load_snapshot_from_bytes(&plain)
+}
+
+/// Decrypts and loads a full [`SnapshotData`] from an `ISOENC\0\0` file.
+pub fn load_snapshot_encrypted(
+    path: impl AsRef<Path>,
+    passphrase: &[u8],
+) -> Result<SnapshotData, StorageError> {
+    let bytes = std::fs::read(path.as_ref())?;
+    load_snapshot_encrypted_from_bytes(&bytes, passphrase)
+}
+
+/// Encrypts an existing plaintext `.isosnap` file into an `ISOENC\0\0`-encrypted snapshot file.
+pub fn encrypt_snapshot_file(
+    src: impl AsRef<Path>,
+    dst: impl AsRef<Path>,
+    passphrase: &[u8],
+) -> Result<u64, StorageError> {
+    let src_bytes = Zeroizing::new(std::fs::read(src.as_ref())?);
+    if is_isoenc_bytes(&src_bytes) {
+        return Err(StorageError::Crypto(
+            "source snapshot is already encrypted".into(),
+        ));
+    }
+    // Validate plaintext snapshot header before wrapping.
+    inspect_snapshot_from_bytes(&src_bytes)?;
+    let encrypted = encrypt_envelope(&src_bytes, passphrase)?;
+    let mut file = File::create(dst.as_ref())?;
+    file.write_all(&encrypted)?;
+    file.sync_data()?;
+    Ok(encrypted.len() as u64)
+}
+
+/// Decrypts an `ISOENC\0\0`-encrypted snapshot file into a plaintext `.isosnap` file.
+pub fn decrypt_snapshot_file(
+    src: impl AsRef<Path>,
+    dst: impl AsRef<Path>,
+    passphrase: &[u8],
+) -> Result<u64, StorageError> {
+    let src_bytes = std::fs::read(src.as_ref())?;
+    if !is_isoenc_bytes(&src_bytes) {
+        return Err(StorageError::Crypto(
+            "source snapshot is not encrypted".into(),
+        ));
+    }
+    let plain = decrypt_envelope(&src_bytes, passphrase)?;
+    // Verify decrypted payload is a valid .isosnap header.
+    inspect_snapshot_from_bytes(&plain)?;
+    let mut file = File::create(dst.as_ref())?;
+    file.write_all(&plain)?;
+    file.sync_data()?;
+    Ok(plain.len() as u64)
+}
+
 /// Inspect a snapshot's [`SnapshotHeader`] from an in-memory `.isosnap` byte slice.
 pub fn inspect_snapshot_from_bytes(bytes: &[u8]) -> Result<SnapshotHeader, StorageError> {
     let mut cursor = Cursor::new(bytes);
@@ -669,6 +865,7 @@ fn load_snapshot_from_seek_reader_into_ram<R: Read + Seek>(
         read_exact_or_corrupt(&mut capped, &mut page_buf, "page data")?;
         let page_idx = u32::from_le_bytes(page_idx_buf) as u64;
         if page_idx >= total_pages {
+            page_buf.zeroize();
             return Err(StorageError::CorruptImage(format!(
                 "page index {page_idx} out of range (total pages {total_pages})"
             )));
@@ -676,6 +873,7 @@ fn load_snapshot_from_seek_reader_into_ram<R: Read + Seek>(
         let dst_start = (page_idx as usize) * PAGE_SIZE;
         dram[dst_start..dst_start + PAGE_SIZE].copy_from_slice(&page_buf);
     }
+    page_buf.zeroize();
 
     // Probe for any extra trailing decompressed byte (catches zstd decompression bombs and
     // payload length mismatches without decoding past `expected_raw_len + 1`).
@@ -700,6 +898,9 @@ fn load_snapshot_from_seek_reader_into_ram<R: Read + Seek>(
 fn read_and_validate_header<R: Read>(file: &mut R) -> Result<SnapshotHeader, StorageError> {
     let mut magic = [0u8; 8];
     file.read_exact(&mut magic)?;
+    if magic == ISOENC_MAGIC {
+        return Err(StorageError::PassphraseRequired);
+    }
     if magic != ISOSNAP_MAGIC {
         return Err(StorageError::InvalidMagic {
             expected: ISOSNAP_MAGIC,
@@ -1072,5 +1273,71 @@ mod tests {
             matches!(err, StorageError::CorruptImage(_)),
             "expected CorruptImage for zstd decompression bomb, got {err:?}"
         );
+    }
+
+    #[test]
+    fn encrypted_snapshot_roundtrip_wrong_passphrase_and_tamper() {
+        let tmp = TempSnap::new("enc_roundtrip");
+        let mut ram = vec![0u8; 256 * 1024];
+        ram[PAGE_SIZE + 13] = 0x5A;
+        ram[PAGE_SIZE * 10 + 99] = 0xC3;
+        let state = b"encrypted-machine-state-v1".to_vec();
+        let original = SnapshotData {
+            ram_bytes: ram.len() as u64,
+            disk_ref: Some("secret-disk.isodisk".to_owned()),
+            machine_state: state.clone(),
+            ram: ram.clone(),
+        };
+
+        let stats = save_snapshot_encrypted(tmp.path(), &original, b"my-strong-pass").unwrap();
+        assert_eq!(stats.nonzero_pages, 2);
+        assert!(is_encrypted_snapshot_file(tmp.path()).unwrap());
+
+        // Plain load/inspect returns PassphraseRequired.
+        assert!(matches!(
+            inspect_snapshot(tmp.path()),
+            Err(StorageError::PassphraseRequired)
+        ));
+        assert!(matches!(
+            load_snapshot(tmp.path()),
+            Err(StorageError::PassphraseRequired)
+        ));
+
+        // Wrong passphrase fails authentication.
+        assert!(matches!(
+            load_snapshot_encrypted(tmp.path(), b"wrong-pass"),
+            Err(StorageError::AuthenticationFailed)
+        ));
+
+        // Correct passphrase inspects and restores exact bytes.
+        let hdr = inspect_snapshot_encrypted(tmp.path(), b"my-strong-pass").unwrap();
+        assert_eq!(hdr.ram_bytes, original.ram_bytes);
+        assert_eq!(hdr.disk_ref.as_deref(), Some("secret-disk.isodisk"));
+
+        let loaded = load_snapshot_encrypted(tmp.path(), b"my-strong-pass").unwrap();
+        assert_eq!(loaded, original);
+
+        // Encrypt & decrypt file conversion roundtrip.
+        let tmp_plain = TempSnap::new("conv_plain");
+        let tmp_reenc = TempSnap::new("conv_reenc");
+        decrypt_snapshot_file(tmp.path(), tmp_plain.path(), b"my-strong-pass").unwrap();
+        assert!(!is_encrypted_snapshot_file(tmp_plain.path()).unwrap());
+        assert_eq!(load_snapshot(tmp_plain.path()).unwrap(), original);
+
+        encrypt_snapshot_file(tmp_plain.path(), tmp_reenc.path(), b"new-pass").unwrap();
+        assert!(is_encrypted_snapshot_file(tmp_reenc.path()).unwrap());
+        assert_eq!(
+            load_snapshot_encrypted(tmp_reenc.path(), b"new-pass").unwrap(),
+            original
+        );
+
+        // Bitflip tamper detection on encrypted file.
+        let mut raw = std::fs::read(tmp.path()).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 0x01;
+        assert!(matches!(
+            load_snapshot_encrypted_from_bytes(&raw, b"my-strong-pass"),
+            Err(StorageError::AuthenticationFailed)
+        ));
     }
 }

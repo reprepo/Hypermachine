@@ -3,7 +3,8 @@
 //! acceleration (KVM / WHPX / HVF) and zero-admin TCG fallback.
 
 use std::collections::VecDeque;
-use std::io::{Read, Write};
+use std::fmt;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -11,6 +12,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use rv64_core::CpuMode;
+use zeroize::Zeroizing;
 
 use crate::{BackendError, VmBackend};
 
@@ -764,6 +766,173 @@ pub fn probe_x86_host() -> X86HostCapabilities {
     }
 }
 
+/// Returns `true` if `path` is a QCOW2 image with encryption enabled (`crypt_method != 0`:
+/// `1` = AES, `2` = LUKS).
+pub fn is_qcow2_encrypted(path: &Path) -> bool {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 36];
+    if file.read_exact(&mut header).is_err() {
+        return false;
+    }
+    if &header[0..4] != b"QFI\xfb" {
+        return false;
+    }
+    let crypt_method = u32::from_be_bytes([header[32], header[33], header[34], header[35]]);
+    crypt_method != 0
+}
+
+static SECRET_FILE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Owner-only temporary secret file used to pass LUKS passphrases to `qemu-img` and `qemu-system-*`
+/// without exposing them in process command lines (`ps`). Overwrites with zeros and deletes on drop.
+struct SecureTempSecretFile {
+    dir: PathBuf,
+    path: PathBuf,
+    len: usize,
+    wiped: bool,
+}
+
+impl SecureTempSecretFile {
+    fn create(passphrase: &[u8]) -> Result<Self, BackendError> {
+        let seq = SECRET_FILE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "isovm-sec-{}-{}",
+            std::process::id(),
+            seq
+        ));
+        std::fs::create_dir_all(&dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let path = dir.join("luks.key");
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&path)?;
+        file.write_all(passphrase)?;
+        file.sync_all()?;
+        Ok(Self {
+            dir,
+            path,
+            len: passphrase.len(),
+            wiped: false,
+        })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn wipe_and_remove(&mut self) {
+        if self.wiped {
+            return;
+        }
+        self.wiped = true;
+        if let Ok(mut file) = std::fs::OpenOptions::new().write(true).open(&self.path) {
+            let zeros = vec![0u8; self.len.max(64)];
+            let _ = file.seek(SeekFrom::Start(0));
+            let _ = file.write_all(&zeros);
+            let _ = file.sync_all();
+        }
+        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_dir(&self.dir);
+    }
+}
+
+impl Drop for SecureTempSecretFile {
+    fn drop(&mut self) {
+        self.wipe_and_remove();
+    }
+}
+
+/// Creates a LUKS-encrypted QCOW2 virtual disk image using `qemu-img` and a secure temporary key
+/// file (never passing the passphrase on the command line).
+pub fn create_x86_disk_encrypted(
+    path: &Path,
+    size_gb: u64,
+    passphrase: &[u8],
+) -> Result<String, BackendError> {
+    if size_gb == 0 {
+        return Err(BackendError::Config(
+            "disk size must be at least 1 GiB".to_string(),
+        ));
+    }
+    if passphrase.is_empty() {
+        return Err(BackendError::Config(
+            "passphrase must not be empty for encrypted QCOW2 disk".to_string(),
+        ));
+    }
+    let qemu_img = find_executable("qemu-img").ok_or_else(|| {
+        BackendError::Config(
+            "creating an encrypted QCOW2 disk requires 'qemu-img' on PATH or in portable qemu/"
+                .to_string(),
+        )
+    })?;
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+
+    let mut secret_file = SecureTempSecretFile::create(passphrase)?;
+    let secret_obj = format!(
+        "secret,id=sec0,file={}",
+        escape_qemu_value(&secret_file.path().to_string_lossy())
+    );
+
+    let mut cmd = Command::new(&qemu_img);
+    let img_sb = vm_sandbox::ChildProcessSandbox {
+        memory_limit_bytes: None,
+        allow_gui_env: false,
+        extra_allowed_env: Vec::new(),
+        close_extra_fds: true,
+        kill_on_parent_exit: true,
+        no_new_privs: true,
+        disable_core_dumps: true,
+    };
+    vm_sandbox::configure_external_command(&mut cmd, &img_sb);
+    let output = cmd
+        .args([
+            "create",
+            "-f",
+            "qcow2",
+            "--object",
+            &secret_obj,
+            "-o",
+            "encrypt.format=luks,encrypt.key-secret=sec0",
+        ])
+        .arg(path)
+        .arg(format!("{size_gb}G"))
+        .output()
+        .map_err(|e| {
+            BackendError::Execution(format!(
+                "failed to invoke qemu-img '{}': {e}",
+                qemu_img.display()
+            ))
+        })?;
+    secret_file.wipe_and_remove();
+
+    if output.status.success() {
+        Ok("qcow2".to_string())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        Err(BackendError::Execution(format!(
+            "qemu-img create (LUKS) failed with status {}: {}",
+            output.status,
+            stderr.trim()
+        )))
+    }
+}
+
 /// Auto-detects the QEMU image format (`"qcow2"`, `"vhdx"`, `"vmdk"`, or `"raw"`)
 /// by inspecting magic header bytes first and falling back to the file extension.
 pub fn detect_disk_format(path: &Path) -> &'static str {
@@ -897,7 +1066,7 @@ pub fn create_x86_disk(
 }
 
 /// Configuration for [`QemuTcgBackend`] (Plan B portable QEMU subprocess).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct QemuConfig {
     /// Explicit path to `qemu-system-*` binary (defaults to `qemu-system-<arch>` on `PATH` or portable dirs).
     pub qemu_binary: Option<PathBuf>,
@@ -960,6 +1129,32 @@ pub struct QemuConfig {
     pub fullscreen: bool,
     /// Enable virtual Intel HD Audio (`ich9-intel-hda` + `hda-duplex`) for graphical guests.
     pub audio: bool,
+    /// Ephemeral snapshot mode (`-snapshot`, plus temporary OVMF NVRAM): zero writes to backing disk.
+    pub ephemeral: bool,
+    /// Whether the primary QCOW2 disk uses LUKS encryption (also auto-detected from header).
+    pub disk_encrypted: bool,
+    /// Optional passphrase for unlocking a LUKS-encrypted QCOW2 disk (redacted in `Debug`).
+    pub disk_passphrase: Option<Zeroizing<Vec<u8>>>,
+}
+
+impl fmt::Debug for QemuConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QemuConfig")
+            .field("qemu_binary", &self.qemu_binary)
+            .field("arch", &self.arch)
+            .field("ram_bytes", &self.ram_bytes)
+            .field("disk_path", &self.disk_path)
+            .field("guest_os", &self.guest_os)
+            .field("cpus", &self.cpus)
+            .field("accel", &self.accel)
+            .field("ephemeral", &self.ephemeral)
+            .field("disk_encrypted", &self.disk_encrypted)
+            .field(
+                "disk_passphrase",
+                &self.disk_passphrase.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for QemuConfig {
@@ -995,6 +1190,9 @@ impl Default for QemuConfig {
             net_socket_port: None,
             fullscreen: false,
             audio: false,
+            ephemeral: false,
+            disk_encrypted: false,
+            disk_passphrase: None,
         }
     }
 }
@@ -1083,6 +1281,17 @@ pub fn build_qemu_args_with_sockets(
     config: &QemuConfig,
     tpm_sock: Option<&Path>,
     qmp_sock: Option<&Path>,
+) -> Vec<String> {
+    build_qemu_args_full(config, tpm_sock, qmp_sock, None)
+}
+
+/// Constructs the QEMU command-line arguments for a given [`QemuConfig`], optionally attaching
+/// a `swtpm` socket, a QMP control socket, and a LUKS secret key file (`-object secret,id=sec0,...`).
+pub fn build_qemu_args_full(
+    config: &QemuConfig,
+    tpm_sock: Option<&Path>,
+    qmp_sock: Option<&Path>,
+    disk_secret_file: Option<&Path>,
 ) -> Vec<String> {
     let mut args = Vec::new();
     let arch = if config.arch.is_empty() {
@@ -1301,24 +1510,45 @@ pub fn build_qemu_args_with_sockets(
         args.push(config.bootargs.clone());
     }
 
-    // 5. Primary disk attachment with format auto-detection.
+    // 5. Primary disk attachment with format auto-detection, ephemeral `-snapshot`, and LUKS secret.
+    if config.ephemeral {
+        args.push("-snapshot".to_string());
+    }
+
+    if let Some(sec_path) = disk_secret_file {
+        args.push("-object".to_string());
+        args.push(format!(
+            "secret,id=sec0,file={}",
+            escape_qemu_value(&sec_path.to_string_lossy())
+        ));
+    }
+
     if let Some(disk) = &config.disk_path {
         let fmt = detect_disk_format(disk);
         let disk_str = escape_qemu_value(&disk.to_string_lossy());
+        let enc_opt = if disk_secret_file.is_some() {
+            ",encrypt.key-secret=sec0"
+        } else {
+            ""
+        };
         match config.disk_bus {
             DiskBus::Virtio => {
                 args.push("-drive".to_string());
-                args.push(format!("file={disk_str},format={fmt},if=virtio"));
+                args.push(format!("file={disk_str},format={fmt},if=virtio{enc_opt}"));
             }
             DiskBus::Sata => {
                 args.push("-drive".to_string());
-                args.push(format!("id=disk0,if=none,format={fmt},file={disk_str}"));
+                args.push(format!(
+                    "id=disk0,if=none,format={fmt},file={disk_str}{enc_opt}"
+                ));
                 args.push("-device".to_string());
                 args.push("ide-hd,drive=disk0,bus=ide.0".to_string());
             }
             DiskBus::Ide => {
                 args.push("-drive".to_string());
-                args.push(format!("file={disk_str},format={fmt},media=disk,if=ide"));
+                args.push(format!(
+                    "file={disk_str},format={fmt},media=disk,if=ide{enc_opt}"
+                ));
             }
         }
     }
@@ -1592,6 +1822,8 @@ pub struct QemuTcgBackend {
     qmp_dir_path: Option<PathBuf>,
     net_bridge: Option<vm_net::QemuNetBridge>,
     sandbox_jobs: Vec<vm_sandbox::SandboxJobGuard>,
+    ephemeral_ovmf_vars: Option<PathBuf>,
+    disk_secret_file: Option<SecureTempSecretFile>,
 }
 
 impl QemuTcgBackend {
@@ -1611,6 +1843,8 @@ impl QemuTcgBackend {
             qmp_dir_path: None,
             net_bridge: None,
             sandbox_jobs: Vec::new(),
+            ephemeral_ovmf_vars: None,
+            disk_secret_file: None,
         };
         backend.spawn_process()?;
         Ok(backend)
@@ -1949,9 +2183,69 @@ impl QemuTcgBackend {
         }
 
         let exe = resolve_qemu_binary(&self.config);
-        ensure_persistent_ovmf_vars(&mut self.config, Some(&exe))?;
-
         let mut effective_config = self.config.clone();
+
+        if effective_config.ephemeral {
+            // In ephemeral mode, never create or modify a persistent OVMF_VARS.fd on disk:
+            // copy any configured or template NVRAM into a temporary file deleted on exit.
+            let is_x86_64 = effective_config.arch.eq_ignore_ascii_case("x86_64");
+            let wants_uefi = is_x86_64
+                && effective_config.firmware_mode != FirmwareMode::Bios
+                && (effective_config.firmware_mode == FirmwareMode::Uefi
+                    || effective_config.guest_os == GuestOs::Windows
+                    || effective_config.ovmf_code_path.is_some());
+            if wants_uefi {
+                let secure_boot =
+                    effective_config.guest_os == GuestOs::Windows && effective_config.tpm_enabled;
+                if effective_config.ovmf_code_path.is_none() {
+                    let (code, _vars) = find_ovmf_pair_for_profile(Some(&exe), secure_boot);
+                    effective_config.ovmf_code_path = code;
+                }
+                let src_vars = effective_config.ovmf_vars_path.clone().or_else(|| {
+                    effective_config
+                        .ovmf_code_path
+                        .as_deref()
+                        .and_then(|c| find_matching_ovmf_vars_template(c, Some(&exe)))
+                });
+                if let Some(vars_src) = src_vars {
+                    if vars_src.is_file() {
+                        let seq = SECRET_FILE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let tmp_vars = std::env::temp_dir().join(format!(
+                            "isovm-ephem-ovmf-{}-{}.fd",
+                            std::process::id(),
+                            seq
+                        ));
+                        std::fs::copy(&vars_src, &tmp_vars)?;
+                        effective_config.ovmf_vars_path = Some(tmp_vars.clone());
+                        self.ephemeral_ovmf_vars = Some(tmp_vars);
+                    }
+                }
+            }
+        } else {
+            ensure_persistent_ovmf_vars(&mut self.config, Some(&exe))?;
+            effective_config = self.config.clone();
+        }
+
+        // Prepare secure temporary key file for LUKS-encrypted QCOW2 disks.
+        let disk_needs_luks = effective_config
+            .disk_path
+            .as_deref()
+            .is_some_and(|p| effective_config.disk_encrypted || is_qcow2_encrypted(p));
+        if disk_needs_luks {
+            let pass = effective_config.disk_passphrase.as_deref().ok_or_else(|| {
+                BackendError::Config(
+                    "QCOW2 disk is LUKS-encrypted; provide a passphrase (--encrypt / --passphrase-env / --passphrase-file)"
+                        .to_string(),
+                )
+            })?;
+            if pass.is_empty() {
+                return Err(BackendError::Config(
+                    "QCOW2 LUKS passphrase must not be empty".to_string(),
+                ));
+            }
+            self.disk_secret_file = Some(SecureTempSecretFile::create(pass)?);
+        }
+
         if effective_config.net_enabled
             && effective_config.block_lan
             && effective_config.net_socket_port.is_none()
@@ -1972,6 +2266,7 @@ impl QemuTcgBackend {
             Ok(s) => s,
             Err(e) => {
                 self.stop_net_bridge();
+                self.cleanup_ephemeral_and_secrets();
                 self.sandbox_jobs.clear();
                 return Err(e);
             }
@@ -1981,15 +2276,17 @@ impl QemuTcgBackend {
             Err(e) => {
                 self.terminate_swtpm();
                 self.stop_net_bridge();
+                self.cleanup_ephemeral_and_secrets();
                 self.sandbox_jobs.clear();
                 return Err(e);
             }
         };
 
-        let args = build_qemu_args_with_sockets(
+        let args = build_qemu_args_full(
             &effective_config,
             tpm_sock.as_deref(),
             qmp_sock.as_deref(),
+            self.disk_secret_file.as_ref().map(|s| s.path()),
         );
 
         let mut cmd = Command::new(&exe);
@@ -2078,7 +2375,32 @@ impl QemuTcgBackend {
 
         self.child_stdin = stdin;
         self.child = Some(child);
+
+        // Once QEMU has started and read `-object secret,id=sec0,file=...`, immediately zeroize
+        // and unlink the temporary LUKS key file so no secret remains on disk during execution.
+        if self.disk_secret_file.is_some() {
+            if let Some(ref sock) = qmp_sock {
+                let deadline = std::time::Instant::now() + Duration::from_millis(400);
+                while !sock.exists() && std::time::Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(15));
+                }
+            } else {
+                thread::sleep(Duration::from_millis(150));
+            }
+            if let Some(mut sec) = self.disk_secret_file.take() {
+                sec.wipe_and_remove();
+            }
+        }
         Ok(())
+    }
+
+    fn cleanup_ephemeral_and_secrets(&mut self) {
+        if let Some(mut sec) = self.disk_secret_file.take() {
+            sec.wipe_and_remove();
+        }
+        if let Some(vars) = self.ephemeral_ovmf_vars.take() {
+            let _ = std::fs::remove_file(vars);
+        }
     }
 
     fn terminate_swtpm(&mut self) {
@@ -2136,6 +2458,7 @@ impl QemuTcgBackend {
         self.terminate_swtpm();
         self.cleanup_qmp_socket();
         self.stop_net_bridge();
+        self.cleanup_ephemeral_and_secrets();
         self.sandbox_jobs.clear();
     }
 }
@@ -2143,6 +2466,7 @@ impl QemuTcgBackend {
 impl Drop for QemuTcgBackend {
     fn drop(&mut self) {
         self.terminate_process();
+        self.config.disk_passphrase = None;
     }
 }
 
@@ -3152,6 +3476,8 @@ mod tests {
             qmp_dir_path: None,
             net_bridge: None,
             sandbox_jobs: Vec::new(),
+            ephemeral_ovmf_vars: None,
+            disk_secret_file: None,
         };
 
         let sock = be
@@ -3224,5 +3550,64 @@ mod tests {
             !auto_state_dir.exists(),
             "auto-created temp TPM state dir must be removed in terminate_swtpm"
         );
+    }
+
+    #[test]
+    fn qemu_args_ephemeral_snapshot_and_luks_secret() {
+        let mut cfg = QemuConfig::for_windows_profile(WindowsProfile::Win11);
+        cfg.disk_path = Some(PathBuf::from("vms/win11/secret.qcow2"));
+        cfg.ephemeral = true;
+        cfg.disk_encrypted = true;
+        cfg.disk_passphrase = Some(Zeroizing::new(b"super-secret".to_vec()));
+
+        // Debug must redact passphrase.
+        let dbg = format!("{cfg:?}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains("super-secret"));
+
+        let args = build_qemu_args_full(
+            &cfg,
+            None,
+            None,
+            Some(Path::new("/tmp/isovm-sec-test/luks.key")),
+        );
+        assert!(args.contains(&"-snapshot".to_string()));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-object", "secret,id=sec0,file=/tmp/isovm-sec-test/luks.key"]));
+        assert!(args
+            .iter()
+            .any(|a| a.contains("encrypt.key-secret=sec0") && a.contains("secret.qcow2")));
+    }
+
+    #[test]
+    fn qcow2_encrypted_header_detection_and_qemu_img_luks_create() {
+        let seq = SECRET_FILE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("isovm-luks-test-{}-{}", std::process::id(), seq));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Synthetic QCOW2 header with crypt_method = 2 (LUKS) vs 0 (plain).
+        let enc_hdr_path = dir.join("fake_luks.qcow2");
+        let mut hdr = [0u8; 64];
+        hdr[0..4].copy_from_slice(b"QFI\xfb");
+        hdr[4..8].copy_from_slice(&3u32.to_be_bytes());
+        hdr[32..36].copy_from_slice(&2u32.to_be_bytes()); // LUKS
+        std::fs::write(&enc_hdr_path, &hdr).unwrap();
+        assert!(is_qcow2_encrypted(&enc_hdr_path));
+
+        let plain_hdr_path = dir.join("fake_plain.qcow2");
+        hdr[32..36].copy_from_slice(&0u32.to_be_bytes());
+        std::fs::write(&plain_hdr_path, &hdr).unwrap();
+        assert!(!is_qcow2_encrypted(&plain_hdr_path));
+
+        // If `qemu-img` is installed on the host, test real LUKS QCOW2 creation & detection.
+        if find_executable("qemu-img").is_some() {
+            let real_luks = dir.join("real_luks.qcow2");
+            let fmt = create_x86_disk_encrypted(&real_luks, 1, b"test-luks-passphrase").unwrap();
+            assert_eq!(fmt, "qcow2");
+            assert!(is_qcow2_encrypted(&real_luks));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

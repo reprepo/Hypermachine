@@ -5,18 +5,20 @@ pub mod screenshot;
 pub mod serial;
 pub mod window;
 
+use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use zeroize::{Zeroize, Zeroizing};
 
 pub use keymap::winit_keycode_to_linux;
 pub use screenshot::{encode_png_0rgb, save_png_0rgb};
 pub use serial::{RawTerminalGuard, SerialEscapeDecoder, SerialEscapeOutput};
 pub use window::{
-    run_window, ToolbarAction, ToolbarButtonRect, UiTheme, ViewportRect, STATUSBAR_HEIGHT,
-    TOOLBAR_HEIGHT,
+    render_lock_screen, run_window, LockPromptMode, LockScreenState, ToolbarAction,
+    ToolbarButtonRect, UiTheme, ViewportRect, STATUSBAR_HEIGHT, TOOLBAR_HEIGHT,
 };
 
 /// Errors returned by the host UI subsystem.
@@ -125,6 +127,7 @@ pub enum ControlAction {
     LoadSnapshot,
     ToggleNetwork,
     Reset,
+    LockRam,
     Quit,
     RefreshEmulators,
     StopEmulator,
@@ -137,6 +140,24 @@ pub enum ControlAction {
         width: u32,
         height: u32,
     },
+}
+
+/// Passphrase-carrying security actions sent from the GUI lock overlay to the VM worker.
+#[derive(Clone)]
+pub enum SecurityAction {
+    /// Lock and encrypt guest RAM using the supplied passphrase.
+    LockRam(Zeroizing<Vec<u8>>),
+    /// Unlock and decrypt guest RAM using the supplied passphrase.
+    UnlockRam(Zeroizing<Vec<u8>>),
+}
+
+impl fmt::Debug for SecurityAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LockRam(_) => f.write_str("SecurityAction::LockRam([REDACTED])"),
+            Self::UnlockRam(_) => f.write_str("SecurityAction::UnlockRam([REDACTED])"),
+        }
+    }
 }
 
 /// String-carrying emulator actions sent from the in-window Emulators menu to the worker thread.
@@ -191,6 +212,16 @@ pub struct UiStatus {
     pub net_enabled: bool,
     pub mips: f64,
     pub last_message: String,
+    #[serde(default)]
+    pub ram_locked: bool,
+    #[serde(default)]
+    pub lock_error: String,
+    #[serde(default)]
+    pub ephemeral: bool,
+    #[serde(default)]
+    pub encrypted: bool,
+    #[serde(default)]
+    pub has_session_passphrase: bool,
 }
 
 impl Default for UiStatus {
@@ -202,6 +233,11 @@ impl Default for UiStatus {
             net_enabled: false,
             mips: 0.0,
             last_message: String::new(),
+            ram_locked: false,
+            lock_error: String::new(),
+            ephemeral: false,
+            encrypted: false,
+            has_session_passphrase: false,
         }
     }
 }
@@ -281,6 +317,7 @@ pub struct UiHostHandle {
     input_tx: mpsc::Sender<InputEvent>,
     control_tx: mpsc::Sender<ControlAction>,
     emulator_action_tx: mpsc::Sender<EmulatorAction>,
+    security_action_tx: mpsc::Sender<SecurityAction>,
     framebuffer: Arc<Mutex<Option<Framebuffer>>>,
     frame_gen: Arc<AtomicU64>,
     status: Arc<Mutex<UiStatus>>,
@@ -306,6 +343,13 @@ impl UiHostHandle {
     /// Sends an emulator action (launch ROM / install portable engine) to the worker.
     pub fn send_emulator_action(&self, action: EmulatorAction) -> Result<(), UiError> {
         self.emulator_action_tx
+            .send(action)
+            .map_err(|_| UiError::ChannelClosed)
+    }
+
+    /// Sends a passphrase-carrying security action (lock/unlock RAM) to the VM worker.
+    pub fn send_security_action(&self, action: SecurityAction) -> Result<(), UiError> {
+        self.security_action_tx
             .send(action)
             .map_err(|_| UiError::ChannelClosed)
     }
@@ -364,6 +408,7 @@ pub struct UiVmHandle {
     input_rx: mpsc::Receiver<InputEvent>,
     control_rx: mpsc::Receiver<ControlAction>,
     emulator_action_rx: mpsc::Receiver<EmulatorAction>,
+    security_action_rx: mpsc::Receiver<SecurityAction>,
     framebuffer: Arc<Mutex<Option<Framebuffer>>>,
     frame_gen: Arc<AtomicU64>,
     status: Arc<Mutex<UiStatus>>,
@@ -379,6 +424,15 @@ impl UiVmHandle {
     pub fn publish_framebuffer(&self, fb: Framebuffer) {
         let mut guard = self.framebuffer.lock().unwrap_or_else(|e| e.into_inner());
         *guard = Some(fb);
+        self.frame_gen.fetch_add(1, Ordering::Release);
+    }
+
+    /// Zeroizes and clears any pending guest framebuffer (used when locking RAM).
+    pub fn clear_framebuffer(&self) {
+        let mut guard = self.framebuffer.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mut fb) = guard.take() {
+            fb.pixels.zeroize();
+        }
         self.frame_gen.fetch_add(1, Ordering::Release);
     }
 
@@ -464,6 +518,20 @@ impl UiVmHandle {
         out
     }
 
+    /// Non-blocking receive of a single `SecurityAction`.
+    pub fn try_recv_security_action(&self) -> Option<SecurityAction> {
+        self.security_action_rx.try_recv().ok()
+    }
+
+    /// Drains all currently queued `SecurityAction`s without blocking.
+    pub fn drain_security_actions(&self) -> Vec<SecurityAction> {
+        let mut out = Vec::new();
+        while let Ok(action) = self.security_action_rx.try_recv() {
+            out.push(action);
+        }
+        out
+    }
+
     /// Signals the host UI window to exit cleanly.
     pub fn notify_shutdown(&self) {
         self.vm_shutdown.store(true, Ordering::Release);
@@ -475,6 +543,7 @@ pub fn create_ui_channels() -> (UiHostHandle, UiVmHandle) {
     let (input_tx, input_rx) = mpsc::channel();
     let (control_tx, control_rx) = mpsc::channel();
     let (emulator_action_tx, emulator_action_rx) = mpsc::channel();
+    let (security_action_tx, security_action_rx) = mpsc::channel();
     let framebuffer = Arc::new(Mutex::new(None));
     let frame_gen = Arc::new(AtomicU64::new(0));
     let status = Arc::new(Mutex::new(UiStatus::default()));
@@ -487,6 +556,7 @@ pub fn create_ui_channels() -> (UiHostHandle, UiVmHandle) {
         input_tx,
         control_tx,
         emulator_action_tx,
+        security_action_tx,
         framebuffer: Arc::clone(&framebuffer),
         frame_gen: Arc::clone(&frame_gen),
         status: Arc::clone(&status),
@@ -500,6 +570,7 @@ pub fn create_ui_channels() -> (UiHostHandle, UiVmHandle) {
         input_rx,
         control_rx,
         emulator_action_rx,
+        security_action_rx,
         framebuffer,
         frame_gen,
         status,
@@ -609,5 +680,33 @@ mod tests {
         assert!(!host.is_vm_shutdown());
         vm.notify_shutdown();
         assert!(host.is_vm_shutdown());
+    }
+
+    #[test]
+    fn security_action_channel_and_redacted_debug() {
+        let (host, vm) = create_ui_channels();
+        let lock_act = SecurityAction::LockRam(Zeroizing::new(b"top-secret".to_vec()));
+        let unlock_act = SecurityAction::UnlockRam(Zeroizing::new(b"top-secret".to_vec()));
+        let dbg_lock = format!("{lock_act:?}");
+        let dbg_unlock = format!("{unlock_act:?}");
+        assert!(dbg_lock.contains("[REDACTED]"));
+        assert!(!dbg_lock.contains("top-secret"));
+        assert!(dbg_unlock.contains("[REDACTED]"));
+        assert!(!dbg_unlock.contains("top-secret"));
+
+        host.send_security_action(lock_act).unwrap();
+        host.send_security_action(unlock_act).unwrap();
+        let drained = vm.drain_security_actions();
+        assert_eq!(drained.len(), 2);
+        assert!(matches!(drained[0], SecurityAction::LockRam(ref p) if p.as_slice() == b"top-secret"));
+        assert!(matches!(drained[1], SecurityAction::UnlockRam(ref p) if p.as_slice() == b"top-secret"));
+
+        vm.publish_framebuffer(Framebuffer {
+            width: 2,
+            height: 2,
+            pixels: vec![0x00AA_BBCC; 4],
+        });
+        vm.clear_framebuffer();
+        assert!(host.take_framebuffer().is_none());
     }
 }

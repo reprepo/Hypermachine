@@ -16,6 +16,7 @@ vm-net = { path = "../vm-net" }
 serde.workspace = true
 bincode.workspace = true
 thiserror.workspace = true
+zeroize.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 vm-sandbox = { path = "../vm-sandbox" }

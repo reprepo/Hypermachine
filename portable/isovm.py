@@ -24,6 +24,7 @@ import argparse
 import base64
 import collections
 import ctypes
+import getpass
 import gzip
 import hashlib
 import http.server
@@ -36,6 +37,7 @@ import select
 import shutil
 import signal
 import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -1198,6 +1200,284 @@ def detect_disk_format(path: Path) -> str:
     return "raw"
 
 
+ISOENC_MAGIC = b"ISOENC\x00\x00"
+ISODISK_FLAG_ENCRYPTED = 1 << 0
+
+
+def is_qcow2_encrypted(path: Path) -> bool:
+    """Return True if `path` is a QCOW2 image with a non-zero crypt_method (AES/LUKS)."""
+    try:
+        with path.open("rb") as fh:
+            hdr = fh.read(36)
+        if len(hdr) < 36 or hdr[:4] != b"QFI\xfb":
+            return False
+        crypt_method = struct.unpack_from(">I", hdr, 32)[0]
+        return crypt_method != 0
+    except OSError:
+        return False
+
+
+def is_isodisk_encrypted_bytes(data: bytes) -> bool:
+    """Return True if `data` starts with an encrypted .isodisk header."""
+    if len(data) < 40 or data[:8] != ISODISK_MAGIC:
+        return False
+    flags = struct.unpack_from("<I", data, 36)[0]
+    return (flags & ISODISK_FLAG_ENCRYPTED) != 0
+
+
+def is_isosnap_encrypted_bytes(data: bytes) -> bool:
+    """Return True if `data` starts with the encrypted .isosnap (ISOENC) magic."""
+    return len(data) >= 8 and data[:8] == ISOENC_MAGIC
+
+
+def resolve_passphrase(
+    args: Optional[argparse.Namespace] = None,
+    *,
+    prompt: str = "IsoVM passphrase: ",
+    confirm: bool = False,
+    required: bool = False,
+) -> Optional[str]:
+    """Obtain encryption passphrase safely from env var, file, or echo-free getpass()."""
+    env_name = getattr(args, "passphrase_env", None) if args is not None else None
+    file_path = getattr(args, "passphrase_file", None) if args is not None else None
+
+    if env_name:
+        val = os.environ.get(str(env_name))
+        if not val:
+            raise ValueError(f"Passphrase environment variable '{env_name}' is not set or empty")
+        return val
+
+    if file_path:
+        p = Path(str(file_path)).expanduser()
+        if not p.is_file():
+            raise FileNotFoundError(f"Passphrase file not found: {p}")
+        raw = p.read_text(encoding="utf-8")
+        val = raw.rstrip("\r\n")
+        if not val:
+            raise ValueError(f"Passphrase file is empty: {p}")
+        return val
+
+    if not required:
+        return None
+
+    first = getpass.getpass(prompt)
+    if not first:
+        raise ValueError("Passphrase cannot be empty")
+    if confirm:
+        second = getpass.getpass("Confirm passphrase: ")
+        if first != second:
+            raise ValueError("Passphrases do not match")
+    return first
+
+
+def write_temp_secret_file(passphrase: str, directory: Optional[Path] = None) -> Path:
+    """Write passphrase bytes into a 0600 temporary file for QEMU --object secret."""
+    parent = str(directory) if directory is not None else None
+    if parent:
+        Path(parent).mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".isovm-sec-", dir=parent)
+    path = Path(tmp_name)
+    try:
+        if os.name != "nt":
+            os.chmod(path, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(passphrase.encode("utf-8"))
+            fh.flush()
+            os.fsync(fh.fileno())
+        return path
+    except Exception:
+        secure_delete_file(path)
+        raise
+
+
+def secure_delete_file(path: Optional[Path]) -> None:
+    """Overwrite a temporary secret file with zeros, fsync, and unlink it."""
+    if path is None:
+        return
+    try:
+        if not path.exists() or path.is_symlink() or not path.is_file():
+            return
+        size = path.stat().st_size
+        if size > 0:
+            with path.open("r+b") as fh:
+                fh.seek(0)
+                fh.write(b"\x00" * size)
+                fh.flush()
+                os.fsync(fh.fileno())
+        path.unlink()
+    except OSError:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+
+def _tls_cert_is_valid(cert_path: Path, key_path: Path) -> bool:
+    """Check whether cert_path and key_path form a valid, non-expired TLS cert/key pair."""
+    if not (cert_path.is_file() and key_path.is_file()):
+        return False
+    if cert_path.stat().st_size == 0 or key_path.stat().st_size == 0:
+        return False
+    try:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
+    except Exception:
+        return False
+    openssl_bin = shutil.which("openssl")
+    if openssl_bin:
+        res = subprocess.run(
+            [openssl_bin, "x509", "-checkend", "86400", "-noout", "-in", str(cert_path)],
+            capture_output=True,
+            check=False,
+        )
+        if res.returncode != 0:
+            return False
+    return True
+
+
+def _generate_self_signed_tls_cert(cert_path: Path, key_path: Path) -> None:
+    """Generate a local self-signed TLS certificate for 127.0.0.1 / localhost (0 pip deps)."""
+    cert_path.parent.mkdir(parents=True, exist_ok=True)
+    openssl_bin = shutil.which("openssl")
+    if openssl_bin:
+        # Try modern OpenSSL (-addext) first, then fall back to a temporary config file
+        cmd_modern = [
+            openssl_bin,
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            str(key_path),
+            "-out",
+            str(cert_path),
+            "-days",
+            "365",
+            "-subj",
+            "/CN=127.0.0.1",
+            "-addext",
+            "subjectAltName=IP:127.0.0.1,DNS:localhost",
+        ]
+        res = subprocess.run(cmd_modern, capture_output=True, text=True, check=False)
+        if res.returncode != 0:
+            cfg_fd, cfg_name = tempfile.mkstemp(prefix=".isovm-openssl-", suffix=".cnf", dir=str(cert_path.parent))
+            try:
+                cfg_text = (
+                    "[req]\n"
+                    "distinguished_name = dn\n"
+                    "x509_extensions = v3_req\n"
+                    "prompt = no\n"
+                    "[dn]\n"
+                    "CN = 127.0.0.1\n"
+                    "[v3_req]\n"
+                    "subjectAltName = IP:127.0.0.1,DNS:localhost\n"
+                )
+                with os.fdopen(cfg_fd, "w", encoding="utf-8") as fh:
+                    fh.write(cfg_text)
+                cmd_compat = [
+                    openssl_bin,
+                    "req",
+                    "-x509",
+                    "-newkey",
+                    "rsa:2048",
+                    "-nodes",
+                    "-keyout",
+                    str(key_path),
+                    "-out",
+                    str(cert_path),
+                    "-days",
+                    "365",
+                    "-config",
+                    cfg_name,
+                    "-extensions",
+                    "v3_req",
+                ]
+                res = subprocess.run(cmd_compat, capture_output=True, text=True, check=False)
+            finally:
+                try:
+                    os.unlink(cfg_name)
+                except OSError:
+                    pass
+        if res.returncode != 0:
+            raise RuntimeError(f"openssl failed to generate self-signed TLS certificate: {res.stderr.strip()}")
+        if os.name != "nt":
+            os.chmod(key_path, 0o600)
+        return
+
+    if os.name == "nt":
+        ps_bin = shutil.which("pwsh") or shutil.which("powershell")
+        if ps_bin:
+            # Generate an RSA-2048 self-signed cert in PowerShell and export PEM cert + PKCS#8 key
+            ps_script = (
+                "$rsa = [System.Security.Cryptography.RSA]::Create(2048);"
+                "$req = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new("
+                "'CN=127.0.0.1', $rsa, [System.Security.Cryptography.HashAlgorithmName]::SHA256, "
+                "[System.Security.Cryptography.RSASignaturePadding]::Pkcs1);"
+                "$san = [System.Security.Cryptography.X509Certificates.SubjectAlternativeNameBuilder]::new();"
+                "$san.AddIpAddress([System.Net.IPAddress]::Loopback);"
+                "$san.AddDnsName('localhost');"
+                "$req.CertificateExtensions.Add($san.Build());"
+                "$cert = $req.CreateSelfSigned([DateTimeOffset]::UtcNow.AddDays(-1), [DateTimeOffset]::UtcNow.AddDays(365));"
+                "$certB64 = [Convert]::ToBase64String($cert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert), 'InsertLineBreaks');"
+                "$keyB64 = [Convert]::ToBase64String($rsa.ExportPkcs8PrivateKey(), 'InsertLineBreaks');"
+                f"[IO.File]::WriteAllText('{str(cert_path).replace(chr(39), chr(39)*2)}', \"-----BEGIN CERTIFICATE-----`n$certB64`n-----END CERTIFICATE-----`n\");"
+                f"[IO.File]::WriteAllText('{str(key_path).replace(chr(39), chr(39)*2)}', \"-----BEGIN PRIVATE KEY-----`n$keyB64`n-----END PRIVATE KEY-----`n\");"
+            )
+            res = subprocess.run(
+                [ps_bin, "-NoProfile", "-NonInteractive", "-Command", ps_script],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res.returncode == 0 and cert_path.is_file() and key_path.is_file():
+                return
+            raise RuntimeError(f"PowerShell failed to generate TLS certificate: {res.stderr.strip()}")
+
+    raise RuntimeError(
+        "Cannot auto-generate TLS certificate: 'openssl' not found. "
+        "Install openssl or provide --tls-cert and --tls-key."
+    )
+
+
+def ensure_local_tls_cert(
+    data_dir: Path,
+    cert_path: Optional[Path] = None,
+    key_path: Optional[Path] = None,
+) -> Tuple[Path, Path]:
+    """Return a valid (cert_path, key_path) pair, auto-generating a local self-signed cert if needed."""
+    if cert_path is not None or key_path is not None:
+        if cert_path is None or key_path is None:
+            raise ValueError("Both --tls-cert and --tls-key must be specified together")
+        cp = Path(cert_path).expanduser().resolve()
+        kp = Path(key_path).expanduser().resolve()
+        if not cp.is_file():
+            raise FileNotFoundError(f"TLS certificate not found: {cp}")
+        if not kp.is_file():
+            raise FileNotFoundError(f"TLS private key not found: {kp}")
+        return cp, kp
+
+    tls_dir = data_dir / "tls"
+    cp = tls_dir / "cert.pem"
+    kp = tls_dir / "key.pem"
+    if not _tls_cert_is_valid(cp, kp):
+        _generate_self_signed_tls_cert(cp, kp)
+    if os.name != "nt" and kp.is_file():
+        try:
+            os.chmod(kp, 0o600)
+        except OSError:
+            pass
+    return cp, kp
+
+
+def create_tls_context(cert_path: Path, key_path: Path) -> ssl.SSLContext:
+    """Create a hardened stdlib TLS 1.2+ server SSLContext."""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
+    return ctx
+
+
 def _alloc_free_tcp_port(start: int = 0, end: int = 0) -> int:
     if start > 0 and end >= start:
         for port in range(start, end + 1):
@@ -1460,8 +1740,20 @@ def _hmp_snapshot_exists(info_out: str, snap_name: str) -> bool:
 class QemuX86Manager:
     """Manages an x86_64 QEMU guest (Ubuntu, Windows 10/11, ReactOS) with VNC + HMP + Serial + Internet."""
 
-    def __init__(self, data_dir: Path) -> None:
+    def __init__(
+        self,
+        data_dir: Path,
+        *,
+        ephemeral: bool = False,
+        encrypt: bool = False,
+        passphrase: Optional[str] = None,
+    ) -> None:
         self.data_dir = data_dir
+        self.ephemeral = bool(ephemeral)
+        self.encrypt = bool(encrypt)
+        self._passphrase: Optional[str] = passphrase
+        self._temp_ephemeral_files: List[Path] = []
+        self._temp_secret_files: List[Path] = []
         self.lock = threading.RLock()
         self._hmp_lock = threading.Lock()
         self.proc: Optional[subprocess.Popen] = None
@@ -1565,12 +1857,58 @@ class QemuX86Manager:
                 "last_error": self.last_error,
             }
 
-    def ensure_disk(self, disk_path: Path, disk_gb: int, qemu_img: Optional[Path]) -> str:
+    def ensure_disk(
+        self,
+        disk_path: Path,
+        disk_gb: int,
+        qemu_img: Optional[Path],
+        *,
+        encrypt: bool = False,
+        passphrase: Optional[str] = None,
+    ) -> str:
         disk_path.parent.mkdir(parents=True, exist_ok=True)
         if disk_path.is_file() and disk_path.stat().st_size > 0:
             return detect_disk_format(disk_path)
 
         size_gb = max(1, int(disk_gb))
+        use_luks = bool(encrypt or self.encrypt)
+        eff_pass = passphrase if passphrase is not None else self._passphrase
+        if use_luks:
+            if qemu_img is None:
+                raise RuntimeError("qemu-img vaaditaan salatun QCOW2 (LUKS) -levyn luontiin.")
+            if not eff_pass:
+                raise RuntimeError(
+                    "Salasana vaaditaan salatun QCOW2 (LUKS) -levyn luontiin "
+                    "(--encrypt / --passphrase-env / --passphrase-file)."
+                )
+            sec_file = write_temp_secret_file(eff_pass, directory=disk_path.parent)
+            try:
+                res = subprocess.run(
+                    [
+                        str(qemu_img),
+                        "create",
+                        "-f",
+                        "qcow2",
+                        "--object",
+                        f"secret,id=sec0,file={_escape_qemu_opt(sec_file)}",
+                        "-o",
+                        "encrypt.format=luks,encrypt.key-secret=sec0",
+                        str(disk_path),
+                        f"{size_gb}G",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+            finally:
+                secure_delete_file(sec_file)
+            if res.returncode != 0:
+                raise RuntimeError(
+                    f"Salatun QCOW2 (LUKS) -levyn luonti epäonnistui: {(res.stderr or res.stdout or '').strip()}"
+                )
+            self.append_log_line(f"[IsoVM x86_64] Luotiin LUKS-salattu QCOW2-levy ({size_gb} GiB): {disk_path}")
+            return "qcow2"
+
         prefer_qcow2 = disk_path.suffix.lower() == ".qcow2" or disk_path.suffix == ""
         if prefer_qcow2 and qemu_img is not None:
             res = subprocess.run(
@@ -1703,6 +2041,16 @@ class QemuX86Manager:
         if self._tpm_temp_dir is not None:
             shutil.rmtree(self._tpm_temp_dir, ignore_errors=True)
             self._tpm_temp_dir = None
+        for sec_p in self._temp_secret_files:
+            secure_delete_file(sec_p)
+        self._temp_secret_files.clear()
+        for eph_p in self._temp_ephemeral_files:
+            try:
+                if eph_p.is_file():
+                    eph_p.unlink()
+            except OSError:
+                pass
+        self._temp_ephemeral_files.clear()
         self.vnc_port = None
         self.monitor_port = None
         self.serial_port = None
@@ -1808,7 +2156,28 @@ class QemuX86Manager:
                 str(profile.get("disk_path") or (profile_dir / "disk.qcow2"))
             ).expanduser()
             disk_gb = max(1, int(profile.get("disk_gb") or 32))
-            disk_fmt = self.ensure_disk(disk_path, disk_gb, qemu_img)
+            is_ephemeral = bool(self.ephemeral or profile.get("ephemeral", False))
+            want_encrypt = bool(self.encrypt or profile.get("encrypt", False))
+            eff_passphrase = (
+                str(profile["passphrase"])
+                if profile.get("passphrase")
+                else self._passphrase
+            )
+            disk_fmt = self.ensure_disk(
+                disk_path,
+                disk_gb,
+                qemu_img,
+                encrypt=want_encrypt,
+                passphrase=eff_passphrase,
+            )
+            disk_is_luks = (disk_fmt == "qcow2" and is_qcow2_encrypted(disk_path))
+            if disk_is_luks and not eff_passphrase:
+                msg = (
+                    f"Virtuaalilevy {disk_path} on LUKS-salattu QCOW2. "
+                    "Anna salasana (--encrypt, --passphrase-env tai --passphrase-file)."
+                )
+                self.last_error = msg
+                raise RuntimeError(msg)
 
             iso_raw = str(profile.get("iso_path") or "").strip()
             iso_path = Path(iso_raw).expanduser() if iso_raw else None
@@ -1892,21 +2261,32 @@ class QemuX86Manager:
                         vars_raw = profile_dir / f"{vars_stem}.fd"
                         vars_fmt = "raw"
                         vars_path = vars_raw
-                        if vars_qcow2.is_file():
-                            vars_fmt = "qcow2"
-                            vars_path = vars_qcow2
-                        elif qemu_img is not None and not vars_raw.is_file():
-                            conv = subprocess.run(
-                                [str(qemu_img), "convert", "-f", "raw", "-O", "qcow2", str(ovmf_vars_tpl), str(vars_qcow2)],
-                                capture_output=True,
-                                text=True,
-                                check=False,
-                            )
-                            if conv.returncode == 0 and vars_qcow2.is_file():
+                        if is_ephemeral:
+                            # Copy OVMF_VARS to a temp file deleted on exit so host NVRAM is never modified
+                            src_vars = vars_raw if vars_raw.is_file() else ovmf_vars_tpl
+                            tmp_fd, tmp_vars_name = tempfile.mkstemp(prefix="isovm-ovmf-vars-", suffix=".fd")
+                            os.close(tmp_fd)
+                            tmp_vars_path = Path(tmp_vars_name)
+                            shutil.copyfile(src_vars, tmp_vars_path)
+                            self._temp_ephemeral_files.append(tmp_vars_path)
+                            vars_fmt = "raw"
+                            vars_path = tmp_vars_path
+                        else:
+                            if vars_qcow2.is_file():
                                 vars_fmt = "qcow2"
                                 vars_path = vars_qcow2
-                        if vars_fmt == "raw" and not vars_raw.is_file():
-                            shutil.copyfile(ovmf_vars_tpl, vars_raw)
+                            elif qemu_img is not None and not vars_raw.is_file():
+                                conv = subprocess.run(
+                                    [str(qemu_img), "convert", "-f", "raw", "-O", "qcow2", str(ovmf_vars_tpl), str(vars_qcow2)],
+                                    capture_output=True,
+                                    text=True,
+                                    check=False,
+                                )
+                                if conv.returncode == 0 and vars_qcow2.is_file():
+                                    vars_fmt = "qcow2"
+                                    vars_path = vars_qcow2
+                            if vars_fmt == "raw" and not vars_raw.is_file():
+                                shutil.copyfile(ovmf_vars_tpl, vars_raw)
                         fw_pflash_args = [
                             "-drive",
                             f"if=pflash,format=raw,readonly=on,file={_escape_qemu_opt(ovmf_code)}",
@@ -1938,7 +2318,14 @@ class QemuX86Manager:
             else:
                 disk_boot_idx, cd_boot_idx = 1, 2
 
-            def _build_args(attempt_ram_mb: int, vnc_disp: int, mon_port: int, ser_port: int, tpm_sock: Optional[Path]) -> List[str]:
+            def _build_args(
+                attempt_ram_mb: int,
+                vnc_disp: int,
+                mon_port: int,
+                ser_port: int,
+                tpm_sock: Optional[Path],
+                luks_secret_file: Optional[Path] = None,
+            ) -> List[str]:
                 return self._compose_qemu_args(
                     qemu_bin=qemu_bin,
                     effective_accel=effective_accel,
@@ -1963,6 +2350,8 @@ class QemuX86Manager:
                     mon_port=mon_port,
                     ser_port=ser_port,
                     tpm_sock=tpm_sock,
+                    ephemeral=is_ephemeral,
+                    luks_secret_file=luks_secret_file,
                 )
 
             if effective_accel not in ("kvm", "whpx", "hvf"):
@@ -1993,7 +2382,12 @@ class QemuX86Manager:
                             "[IsoVM x86_64] Varoitus: swtpm (TPM 2.0) ei saatavilla, käynnistetään ilman TPM:ää."
                         )
 
-                args = _build_args(attempt_ram_mb, vnc_disp, mon_port, ser_port, tpm_sock)
+                luks_secret_file: Optional[Path] = None
+                if disk_is_luks and eff_passphrase:
+                    luks_secret_file = write_temp_secret_file(eff_passphrase, directory=profile_dir)
+                    self._temp_secret_files.append(luks_secret_file)
+
+                args = _build_args(attempt_ram_mb, vnc_disp, mon_port, ser_port, tpm_sock, luks_secret_file)
 
                 self.append_log_line(
                     f"[IsoVM x86_64] Käynnistetään {profile.get('name', profile_id)} "
@@ -2076,6 +2470,11 @@ class QemuX86Manager:
                 final_ram_mb = attempt_ram_mb
                 if final_ram_mb != requested_ram_mb and ram_adjusted_from_mb is None:
                     ram_adjusted_from_mb = requested_ram_mb
+                # QEMU has finished opening the LUKS secret file once VNC is ready; wipe it immediately
+                if luks_secret_file is not None:
+                    secure_delete_file(luks_secret_file)
+                    if luks_secret_file in self._temp_secret_files:
+                        self._temp_secret_files.remove(luks_secret_file)
                 break
 
             assert proc is not None
@@ -2211,6 +2610,8 @@ class QemuX86Manager:
         mon_port: int,
         ser_port: int,
         tpm_sock: Optional[Path],
+        ephemeral: bool = False,
+        luks_secret_file: Optional[Path] = None,
     ) -> List[str]:
         cmd: List[str] = [str(qemu_bin)]
 
@@ -2274,8 +2675,17 @@ class QemuX86Manager:
         if fw_pflash_args:
             cmd += fw_pflash_args
 
+        # 4. Ephemeral (-snapshot) and LUKS secret object (if encrypted QCOW2)
+        if ephemeral:
+            cmd += ["-snapshot"]
+        if luks_secret_file is not None:
+            cmd += ["-object", f"secret,id=sec0,file={_escape_qemu_opt(luks_secret_file)}"]
+
         # 5. Primary virtual disk
-        cmd += ["-drive", f"id=disk0,if=none,format={disk_fmt},file={_escape_qemu_opt(disk_path)}"]
+        disk_drive_spec = f"id=disk0,if=none,format={disk_fmt},file={_escape_qemu_opt(disk_path)}"
+        if luks_secret_file is not None:
+            disk_drive_spec += ",encrypt.key-secret=sec0"
+        cmd += ["-drive", disk_drive_spec]
         if disk_bus == "virtio":
             cmd += ["-device", f"virtio-blk-pci,drive=disk0,bootindex={disk_boot_idx}"]
         else:
@@ -2696,9 +3106,14 @@ def proxy_websocket_to_vnc(
             return
 
         while True:
-            readable, _, errored = select.select(
-                [client_sock, vnc_sock], [], [client_sock, vnc_sock], 1.0
-            )
+            client_pending = isinstance(client_sock, ssl.SSLSocket) and client_sock.pending() > 0
+            if client_pending:
+                readable = [client_sock]
+                errored = []
+            else:
+                readable, _, errored = select.select(
+                    [client_sock, vnc_sock], [], [client_sock, vnc_sock], 1.0
+                )
             if errored:
                 break
             if vnc_sock in readable:
@@ -2718,8 +3133,8 @@ def proxy_websocket_to_vnc(
             if client_sock in readable:
                 try:
                     ws_raw = client_sock.recv(65536)
-                except BlockingIOError:
-                    ws_raw = b""
+                except (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
+                    continue
                 except OSError:
                     break
                 if not ws_raw:
@@ -5634,13 +6049,17 @@ def stream_emulator_websocket(
             return
 
         while not stop_flag.is_set():
-            readable, _, errored = select.select([client_sock], [], [client_sock], 0.25)
-            if errored:
-                break
-            if not readable:
-                continue
+            client_pending = isinstance(client_sock, ssl.SSLSocket) and client_sock.pending() > 0
+            if not client_pending:
+                readable, _, errored = select.select([client_sock], [], [client_sock], 0.25)
+                if errored:
+                    break
+                if not readable:
+                    continue
             try:
                 raw = client_sock.recv(65536)
+            except (BlockingIOError, ssl.SSLWantReadError, ssl.SSLWantWriteError):
+                continue
             except OSError:
                 break
             if not raw:
@@ -5673,12 +6092,19 @@ class LocalWebState:
         config_dict: Dict[str, object],
         *,
         explicit_disk: bool = False,
+        ephemeral: bool = False,
+        tls_enabled: bool = False,
+        encrypt: bool = False,
+        passphrase: Optional[str] = None,
     ) -> None:
         self.html_bytes = html_bytes
         self.api_token: str = secrets.token_urlsafe(32)
         self.data_dir = data_dir.expanduser().resolve()
         self.disk_path = disk_path.expanduser().resolve()
         self.explicit_disk = explicit_disk
+        self.ephemeral = bool(ephemeral)
+        self.tls_enabled = bool(tls_enabled)
+        self.encrypt = bool(encrypt)
         self.snapshots_dir = self.data_dir / "snapshots"
         self.isos_dir = self.data_dir / "isos"
         self.shared_dir = self.data_dir / "shared"
@@ -5691,12 +6117,18 @@ class LocalWebState:
         self.isos_dir.mkdir(parents=True, exist_ok=True)
         self.shared_dir.mkdir(parents=True, exist_ok=True)
         self.profiles: Dict[str, Dict[str, object]] = self._load_profiles()
-        self.x86 = QemuX86Manager(self.data_dir)
+        self.x86 = QemuX86Manager(
+            self.data_dir,
+            ephemeral=self.ephemeral,
+            encrypt=self.encrypt,
+            passphrase=passphrase,
+        )
         self.emu = EmulatorManager(self.data_dir)
 
     def rendered_html_bytes(self) -> bytes:
-        """Inject per-session API token into served HTML without mutating self.html_bytes."""
-        token_script = f"<script>window.__ISOVM_API_TOKEN__ = {json.dumps(self.api_token)};</script>"
+        """Inject per-session API token (and ephemeral flag) into served HTML without mutating self.html_bytes."""
+        ephemeral_stmt = "window.__ISOVM_EPHEMERAL__ = true;" if self.ephemeral else ""
+        token_script = f"<script>window.__ISOVM_API_TOKEN__ = {json.dumps(self.api_token)};{ephemeral_stmt}</script>"
         html_text = self.html_bytes.decode("utf-8", errors="replace")
         if "</head>" in html_text:
             html_text = html_text.replace("</head>", token_script + "\n</head>", 1)
@@ -5727,6 +6159,8 @@ class LocalWebState:
         return defaults
 
     def save_profiles(self) -> None:
+        if self.ephemeral:
+            return
         raw = json.dumps(self.profiles, indent=2).encode("utf-8")
         atomic_write_bytes(self.profiles_file, raw)
 
@@ -5841,9 +6275,10 @@ class LocalWebState:
 
     def shared_urls(self) -> Dict[str, str]:
         port = self.server_port
+        scheme = "https" if self.tls_enabled else "http"
         return {
-            "guest_url": f"http://10.0.2.2:{port}/shared/" if port else "/shared/",
-            "host_url": f"http://127.0.0.1:{port}/shared/" if port else "/shared/",
+            "guest_url": f"{scheme}://10.0.2.2:{port}/shared/" if port else "/shared/",
+            "host_url": f"{scheme}://127.0.0.1:{port}/shared/" if port else "/shared/",
         }
 
 
@@ -5877,16 +6312,17 @@ def make_web_handler(state: LocalWebState):
             if not raw_host:
                 return False
             port = self._effective_port()
+            default_port = 443 if state.tls_enabled else 80
             allowed = {
                 f"127.0.0.1:{port}",
                 f"localhost:{port}",
                 f"[::1]:{port}",
             }
-            if port == 80:
+            if port == default_port:
                 allowed.update({"127.0.0.1", "localhost", "[::1]"})
             if self._is_shared_path(path):
                 allowed.add(f"10.0.2.2:{port}")
-                if port == 80:
+                if port == default_port:
                     allowed.add("10.0.2.2")
             return raw_host in allowed
 
@@ -5896,13 +6332,15 @@ def make_web_handler(state: LocalWebState):
                 return True
             origin = raw_origin.strip().lower()
             port = self._effective_port()
+            scheme = "https" if state.tls_enabled else "http"
+            default_port = 443 if state.tls_enabled else 80
             allowed = {
-                f"http://127.0.0.1:{port}",
-                f"http://localhost:{port}",
-                f"http://[::1]:{port}",
+                f"{scheme}://127.0.0.1:{port}",
+                f"{scheme}://localhost:{port}",
+                f"{scheme}://[::1]:{port}",
             }
-            if port == 80:
-                allowed.update({"http://127.0.0.1", "http://localhost", "http://[::1]"})
+            if port == default_port:
+                allowed.update({f"{scheme}://127.0.0.1", f"{scheme}://localhost", f"{scheme}://[::1]"})
             return origin in allowed
 
         def _extract_cookie_token(self) -> str:
@@ -6362,7 +6800,10 @@ Vierasosoite (QEMU NAT): <code>{html_mod.escape(urls["guest_url"])}</code></p>
                 return
 
             if path in ("/", "/index.html", "/isovm.html"):
-                cookie_val = f"isovm_token={state.api_token}; HttpOnly; SameSite=Strict; Path=/api"
+                cookie_val = (
+                    f"isovm_token={state.api_token}; HttpOnly; SameSite=Strict; Path=/api"
+                    + ("; Secure" if state.tls_enabled else "")
+                )
                 self._send_bytes(
                     200,
                     "text/html; charset=utf-8",
@@ -6421,6 +6862,9 @@ Vierasosoite (QEMU NAT): <code>{html_mod.escape(urls["guest_url"])}</code></p>
                     {
                         "ok": True,
                         "mode": "python-local",
+                        "ephemeral": state.ephemeral,
+                        "tls": state.tls_enabled,
+                        "encrypt": state.encrypt,
                         "disk_exists": disk_exists,
                         "disk_bytes": disk_size,
                         "disk_path": str(state.disk_path),
@@ -6768,6 +7212,9 @@ Vierasosoite (QEMU NAT): <code>{html_mod.escape(urls["guest_url"])}</code></p>
                 if kind not in ("iso", "drivers_iso", "disk"):
                     self._send_json(400, {"ok": False, "error": "invalid media kind"})
                     return
+                if kind == "disk" and state.ephemeral:
+                    self._send_json(403, {"ok": False, "error": "ephemeral mode: disk writes to host are disabled"})
+                    return
 
                 if kind == "disk" and pid in state.profiles:
                     with state.lock:
@@ -6941,6 +7388,9 @@ Vierasosoite (QEMU NAT): <code>{html_mod.escape(urls["guest_url"])}</code></p>
                 return
 
             if path == "/api/x86/snapshot/save":
+                if state.ephemeral:
+                    self._send_json(403, {"ok": False, "error": "ephemeral mode: snapshot writes to host are disabled"})
+                    return
                 try:
                     self._read_json_body()
                 except _HttpError as exc:
@@ -6965,6 +7415,9 @@ Vierasosoite (QEMU NAT): <code>{html_mod.escape(urls["guest_url"])}</code></p>
                 return
 
             if path == "/api/x86/disk/reset":
+                if state.ephemeral:
+                    self._send_json(403, {"ok": False, "error": "ephemeral mode: disk modifications on host are disabled"})
+                    return
                 try:
                     body = self._read_json_body()
                 except _HttpError as exc:
@@ -7001,6 +7454,9 @@ Vierasosoite (QEMU NAT): <code>{html_mod.escape(urls["guest_url"])}</code></p>
                 return
 
             if path == "/api/disk/reset":
+                if state.ephemeral:
+                    self._send_json(403, {"ok": False, "error": "ephemeral mode: disk modifications on host are disabled"})
+                    return
                 try:
                     self._read_json_body()
                 except _HttpError as exc:
@@ -7167,6 +7623,9 @@ Vierasosoite (QEMU NAT): <code>{html_mod.escape(urls["guest_url"])}</code></p>
                 return
 
             if path == "/api/emu/save-state":
+                if state.ephemeral:
+                    self._send_json(403, {"ok": False, "error": "ephemeral mode: save-state writes to host are disabled"})
+                    return
                 cid = (qs.get("console", [""])[0] or "").strip().lower()
                 rom_stem = qs.get("rom", [""])[0]
                 try:
@@ -7313,6 +7772,9 @@ Vierasosoite (QEMU NAT): <code>{html_mod.escape(urls["guest_url"])}</code></p>
                 return
 
             if path == "/api/disk":
+                if state.ephemeral:
+                    self._send_json(403, {"ok": False, "error": "ephemeral mode: disk writes to host are disabled"})
+                    return
                 try:
                     with state.lock:
                         disk_target = state.disk_path
@@ -7340,6 +7802,9 @@ Vierasosoite (QEMU NAT): <code>{html_mod.escape(urls["guest_url"])}</code></p>
                 return
 
             if path.startswith("/api/snapshots/"):
+                if state.ephemeral:
+                    self._send_json(403, {"ok": False, "error": "ephemeral mode: snapshot writes to host are disabled"})
+                    return
                 raw_name = path[len("/api/snapshots/") :]
                 safe_name = sanitize_snapshot_name(raw_name)
                 if not safe_name:
@@ -7385,6 +7850,39 @@ def run_web_mode(args: argparse.Namespace, bundle: PayloadBundle) -> int:
         Path(args.disk).expanduser().resolve() if args.disk else (data_dir / "disk.isodisk")
     )
     ram_mb = parse_ram_mb(args.ram, wasm=True)
+    ephemeral = bool(getattr(args, "ephemeral", False))
+    encrypt = bool(getattr(args, "encrypt", False))
+    tls_cert_arg = getattr(args, "tls_cert", None)
+    tls_key_arg = getattr(args, "tls_key", None)
+    tls_enabled = bool(getattr(args, "tls", False) or tls_cert_arg or tls_key_arg)
+
+    passphrase: Optional[str] = None
+    if encrypt or getattr(args, "passphrase_env", None) or getattr(args, "passphrase_file", None):
+        try:
+            passphrase = resolve_passphrase(
+                args,
+                prompt="IsoVM encryption passphrase: ",
+                confirm=encrypt and not (getattr(args, "passphrase_env", None) or getattr(args, "passphrase_file", None)),
+                required=encrypt,
+            )
+        except Exception as exc:
+            sys.stderr.write(f"Error: {exc}\n")
+            return 1
+
+    tls_ctx: Optional[ssl.SSLContext] = None
+    tls_cert_used: Optional[Path] = None
+    if tls_enabled:
+        try:
+            cp, kp = ensure_local_tls_cert(
+                data_dir,
+                cert_path=Path(tls_cert_arg) if tls_cert_arg else None,
+                key_path=Path(tls_key_arg) if tls_key_arg else None,
+            )
+            tls_ctx = create_tls_context(cp, kp)
+            tls_cert_used = cp
+        except Exception as exc:
+            sys.stderr.write(f"Error initializing TLS: {exc}\n")
+            return 1
 
     state = LocalWebState(
         html_bytes=html_bytes,
@@ -7397,14 +7895,24 @@ def run_web_mode(args: argparse.Namespace, bundle: PayloadBundle) -> int:
             "width": args.width,
             "height": args.height,
             "fullscreen": bool(getattr(args, "fullscreen", False)),
+            "ephemeral": ephemeral,
+            "encrypt": encrypt,
+            "tls": tls_enabled,
         },
         explicit_disk=bool(args.disk),
+        ephemeral=ephemeral,
+        tls_enabled=tls_enabled,
+        encrypt=encrypt,
+        passphrase=passphrase,
     )
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", args.port), make_web_handler(state))
+    if tls_ctx is not None:
+        server.socket = tls_ctx.wrap_socket(server.socket, server_side=True)
     actual_port = server.server_address[1]
     state.server_port = actual_port
-    url = f"http://127.0.0.1:{actual_port}/"
+    scheme = "https" if tls_enabled else "http"
+    url = f"{scheme}://127.0.0.1:{actual_port}/"
 
     # Register SIGTERM handler so systemd/kill/container stop shuts down cleanly and reaps QEMU/emulators
     prev_sigterm = None
@@ -7421,6 +7929,12 @@ def run_web_mode(args: argparse.Namespace, bundle: PayloadBundle) -> int:
     print("  IsoVM (Hypermachine) — Multi-OS Web Runner (0 .exe)")
     print("============================================================")
     print(f"  URL (Selain / Browser) : {url}")
+    if tls_enabled:
+        print(f"  Transport Security     : HTTPS + WSS (TLS 1.2+, cert: {tls_cert_used})")
+    if ephemeral:
+        print("  Ephemeral mode         : ON (RAM-only, host disk/snapshot writes disabled, QEMU -snapshot)")
+    if encrypt:
+        print("  Encryption             : ON (AES-256-GCM / QEMU LUKS QCOW2)")
     print(f"  Payload source         : {bundle.source_desc}")
     print(f"  OS-profiilit           : Alpine (RV64 Wasm), Ubuntu (x86_64), Windows (x86_64)")
     if x86_caps["available"]:
@@ -7539,6 +8053,22 @@ class WasmIsoVM:
         self._fn_import_disk = exports["isovm_import_disk"]
         self._fn_disk_alloc_blocks = exports["isovm_disk_allocated_blocks"]
 
+        # Optional Phase 4 security/encryption exports (gracefully degrade on older wasm builds)
+        self._fn_feed_entropy = exports.get("isovm_feed_entropy")
+        self._fn_is_encrypted = exports.get("isovm_is_encrypted")
+        self._fn_set_ephemeral = exports.get("isovm_set_ephemeral")
+        self._fn_stage_disk_encrypted = exports.get("isovm_stage_disk_encrypted")
+        self._fn_stage_disk_ephemeral = exports.get("isovm_stage_disk_ephemeral")
+        self._fn_export_disk_encrypted = exports.get("isovm_export_disk_encrypted")
+        self._fn_save_snapshot_encrypted = exports.get("isovm_save_snapshot_encrypted")
+        self._fn_load_snapshot_encrypted = exports.get("isovm_load_snapshot_encrypted")
+        self._fn_lock_ram = exports.get("isovm_lock_ram")
+        self._fn_unlock_ram = exports.get("isovm_unlock_ram")
+        self._fn_is_ram_locked = exports.get("isovm_is_ram_locked")
+        self._fn_zeroize = exports.get("isovm_zeroize")
+
+        self.feed_entropy(64)
+
     def _read_mem(self, ptr: int, length: int) -> bytes:
         if length <= 0:
             return b""
@@ -7559,7 +8089,7 @@ class WasmIsoVM:
         base = ctypes.addressof(self._mem.data_ptr(self._store).contents)
         ctypes.memmove(base + uptr, data, len(data))
 
-    def _with_guest_buf(self, data: bytes, fn) -> int:
+    def _with_guest_buf(self, data: bytes, fn, *, zeroize: bool = False) -> int:
         if not data:
             return fn(0, 0)
         ptr = _to_u32(self._fn_alloc(self._store, _to_i32(len(data))))
@@ -7570,7 +8100,62 @@ class WasmIsoVM:
             res = fn(_to_i32(ptr), _to_i32(len(data)))
             return 0 if res is None else int(res)
         finally:
+            if zeroize:
+                try:
+                    self._write_mem(ptr, b"\x00" * len(data))
+                except Exception:
+                    pass
             self._fn_dealloc(self._store, _to_i32(ptr), _to_i32(len(data)))
+
+    def _with_two_guest_bufs(self, a: bytes, b: bytes, fn, *, zeroize_b: bool = True) -> int:
+        ptr_a = 0
+        ptr_b = 0
+        try:
+            if a:
+                ptr_a = _to_u32(self._fn_alloc(self._store, _to_i32(len(a))))
+                if ptr_a == 0:
+                    raise MemoryError(f"isovm_alloc({len(a)}) failed")
+            if b:
+                ptr_b = _to_u32(self._fn_alloc(self._store, _to_i32(len(b))))
+                if ptr_b == 0:
+                    raise MemoryError(f"isovm_alloc({len(b)}) failed")
+            if a:
+                self._write_mem(ptr_a, a)
+            if b:
+                self._write_mem(ptr_b, b)
+            res = fn(_to_i32(ptr_a), _to_i32(len(a)), _to_i32(ptr_b), _to_i32(len(b)))
+            return 0 if res is None else int(res)
+        finally:
+            if ptr_b:
+                if zeroize_b and b:
+                    try:
+                        self._write_mem(ptr_b, b"\x00" * len(b))
+                    except Exception:
+                        pass
+                self._fn_dealloc(self._store, _to_i32(ptr_b), _to_i32(len(b)))
+            if ptr_a:
+                self._fn_dealloc(self._store, _to_i32(ptr_a), _to_i32(len(a)))
+
+    def feed_entropy(self, nbytes: int = 64) -> None:
+        if self._fn_feed_entropy is None:
+            return
+        raw = secrets.token_bytes(max(32, int(nbytes)))
+        self._with_guest_buf(raw, lambda p, n: self._fn_feed_entropy(self._store, p, n), zeroize=True)
+
+    def is_encrypted(self, data: bytes) -> int:
+        if not data:
+            return 0
+        if self._fn_is_encrypted is not None:
+            return int(self._with_guest_buf(data, lambda p, n: self._fn_is_encrypted(self._store, p, n)))
+        if is_isodisk_encrypted_bytes(data):
+            return 1
+        if is_isosnap_encrypted_bytes(data):
+            return 2
+        return 0
+
+    def set_ephemeral(self, enabled: bool) -> None:
+        if self._fn_set_ephemeral is not None:
+            self._fn_set_ephemeral(self._store, 1 if enabled else 0)
 
     def last_error(self) -> str:
         n = _to_u32(self._fn_last_error_len(self._store))
@@ -7590,13 +8175,37 @@ class WasmIsoVM:
         width: int,
         height: int,
         cpu_mode: str,
+        *,
+        ephemeral: bool = False,
+        disk_passphrase: Optional[str] = None,
     ) -> None:
+        self.feed_entropy(64)
         self._fn_clear_staged(self._store)
+        self.set_ephemeral(ephemeral)
         self._with_guest_buf(firmware, lambda p, n: self._fn_stage_firmware(self._store, p, n))
         self._with_guest_buf(kernel, lambda p, n: self._fn_stage_kernel(self._store, p, n))
         self._with_guest_buf(initrd, lambda p, n: self._fn_stage_initrd(self._store, p, n))
         if disk_bytes:
-            rc = self._with_guest_buf(disk_bytes, lambda p, n: self._fn_stage_disk(self._store, p, n))
+            disk_enc = self.is_encrypted(disk_bytes) == 1
+            pass_bytes = disk_passphrase.encode("utf-8") if disk_passphrase else b""
+            if ephemeral and self._fn_stage_disk_ephemeral is not None:
+                rc = self._with_two_guest_bufs(
+                    disk_bytes,
+                    pass_bytes if disk_enc else b"",
+                    lambda dp, dl, pp, pl: self._fn_stage_disk_ephemeral(self._store, dp, dl, pp, pl),
+                )
+            elif disk_enc:
+                if self._fn_stage_disk_encrypted is None:
+                    raise RuntimeError("This Wasm build does not support encrypted .isodisk images")
+                if not pass_bytes:
+                    raise RuntimeError("Passphrase required to open encrypted .isodisk")
+                rc = self._with_two_guest_bufs(
+                    disk_bytes,
+                    pass_bytes,
+                    lambda dp, dl, pp, pl: self._fn_stage_disk_encrypted(self._store, dp, dl, pp, pl),
+                )
+            else:
+                rc = self._with_guest_buf(disk_bytes, lambda p, n: self._fn_stage_disk(self._store, p, n))
             if rc != 0:
                 raise RuntimeError(f"Failed to stage .isodisk: {self.last_error()}")
 
@@ -7630,6 +8239,40 @@ class WasmIsoVM:
 
     def destroy(self) -> None:
         self._fn_destroy(self._store)
+
+    def zeroize(self) -> None:
+        if self._fn_zeroize is not None:
+            self._fn_zeroize(self._store)
+        else:
+            self._fn_destroy(self._store)
+
+    def lock_ram(self, passphrase: str) -> None:
+        if self._fn_lock_ram is None:
+            raise RuntimeError("This Wasm build does not support RAM locking")
+        self.feed_entropy(64)
+        rc = self._with_guest_buf(
+            passphrase.encode("utf-8"),
+            lambda p, n: self._fn_lock_ram(self._store, p, n),
+            zeroize=True,
+        )
+        if rc != 0:
+            raise RuntimeError(f"RAM lock failed: {self.last_error()}")
+
+    def unlock_ram(self, passphrase: str) -> None:
+        if self._fn_unlock_ram is None:
+            raise RuntimeError("This Wasm build does not support RAM locking")
+        rc = self._with_guest_buf(
+            passphrase.encode("utf-8"),
+            lambda p, n: self._fn_unlock_ram(self._store, p, n),
+            zeroize=True,
+        )
+        if rc != 0:
+            raise RuntimeError(f"RAM unlock failed: {self.last_error()}")
+
+    def is_ram_locked(self) -> bool:
+        if self._fn_is_ram_locked is None:
+            return False
+        return _to_u32(self._fn_is_ram_locked(self._store)) != 0
 
     def set_cpu_mode(self, cpu_mode: str) -> None:
         mode_id = 0 if cpu_mode == "interpreter" else 1
@@ -7681,28 +8324,55 @@ class WasmIsoVM:
     def push_mouse_button(self, linux_btn: int, pressed: bool) -> None:
         self._fn_push_mouse_button(self._store, _to_i32(linux_btn), 1 if pressed else 0)
 
-    def save_snapshot(self) -> bytes:
+    def save_snapshot(self, passphrase: Optional[str] = None) -> bytes:
         now = int(time.time())
-        rc = int(
-            self._fn_save_snapshot(
-                self._store,
-                _to_i32(now & 0xFFFFFFFF),
-                _to_i32((now >> 32) & 0xFFFFFFFF),
+        ts_lo = _to_i32(now & 0xFFFFFFFF)
+        ts_hi = _to_i32((now >> 32) & 0xFFFFFFFF)
+        if passphrase:
+            if self._fn_save_snapshot_encrypted is None:
+                raise RuntimeError("This Wasm build does not support encrypted snapshots")
+            self.feed_entropy(64)
+            rc = self._with_guest_buf(
+                passphrase.encode("utf-8"),
+                lambda p, n: self._fn_save_snapshot_encrypted(self._store, ts_lo, ts_hi, p, n),
+                zeroize=True,
             )
-        )
+        else:
+            rc = int(self._fn_save_snapshot(self._store, ts_lo, ts_hi))
         if rc != 0:
             raise RuntimeError(f"Snapshot save failed: {self.last_error()}")
         n = _to_u32(self._fn_snapshot_buf_len(self._store))
         ptr = _to_u32(self._fn_snapshot_buf_ptr(self._store))
         return self._read_mem(ptr, n)
 
-    def load_snapshot(self, data: bytes) -> None:
-        rc = self._with_guest_buf(data, lambda p, n: self._fn_load_snapshot(self._store, p, n))
+    def load_snapshot(self, data: bytes, passphrase: Optional[str] = None) -> None:
+        if self.is_encrypted(data) == 2 or passphrase:
+            if self._fn_load_snapshot_encrypted is None:
+                raise RuntimeError("This Wasm build does not support encrypted snapshots")
+            if not passphrase:
+                raise RuntimeError("Passphrase required to restore encrypted .isosnap")
+            rc = self._with_two_guest_bufs(
+                data,
+                passphrase.encode("utf-8"),
+                lambda dp, dl, pp, pl: self._fn_load_snapshot_encrypted(self._store, dp, dl, pp, pl),
+            )
+        else:
+            rc = self._with_guest_buf(data, lambda p, n: self._fn_load_snapshot(self._store, p, n))
         if rc != 0:
             raise RuntimeError(f"Snapshot restore failed: {self.last_error()}")
 
-    def export_disk(self) -> bytes:
-        rc = int(self._fn_export_disk(self._store))
+    def export_disk(self, passphrase: Optional[str] = None) -> bytes:
+        if passphrase:
+            if self._fn_export_disk_encrypted is None:
+                raise RuntimeError("This Wasm build does not support encrypted disk export")
+            self.feed_entropy(64)
+            rc = self._with_guest_buf(
+                passphrase.encode("utf-8"),
+                lambda p, n: self._fn_export_disk_encrypted(self._store, p, n),
+                zeroize=True,
+            )
+        else:
+            rc = int(self._fn_export_disk(self._store))
         if rc != 0:
             raise RuntimeError(f"Disk export failed: {self.last_error()}")
         n = _to_u32(self._fn_disk_buf_len(self._store))
@@ -7720,11 +8390,14 @@ class WasmIsoVM:
 
 def _boot_wasm_vm(
     args: argparse.Namespace, bundle: PayloadBundle
-) -> Tuple[WasmIsoVM, Optional[Path], Path]:
+) -> Tuple[WasmIsoVM, Optional[Path], Path, Optional[str]]:
     bins = bundle.load_binaries()
+    ephemeral = bool(getattr(args, "ephemeral", False))
+    encrypt = bool(getattr(args, "encrypt", False))
     data_dir = Path(args.data_dir).expanduser().resolve()
-    data_dir.mkdir(parents=True, exist_ok=True)
-    (data_dir / "snapshots").mkdir(parents=True, exist_ok=True)
+    if not ephemeral:
+        data_dir.mkdir(parents=True, exist_ok=True)
+        (data_dir / "snapshots").mkdir(parents=True, exist_ok=True)
 
     disk_path = Path(args.disk).expanduser().resolve() if args.disk else None
     snap_path = (
@@ -7737,6 +8410,25 @@ def _boot_wasm_vm(
     if disk_path and disk_path.is_file():
         disk_bytes = disk_path.read_bytes()
 
+    snap_bytes: Optional[bytes] = None
+    if args.snapshot and snap_path.is_file():
+        snap_bytes = snap_path.read_bytes()
+
+    need_pass = bool(
+        encrypt
+        or (disk_bytes and is_isodisk_encrypted_bytes(disk_bytes))
+        or (snap_bytes and is_isosnap_encrypted_bytes(snap_bytes))
+    )
+    has_pass_src = bool(getattr(args, "passphrase_env", None) or getattr(args, "passphrase_file", None))
+    passphrase: Optional[str] = None
+    if need_pass or has_pass_src:
+        passphrase = resolve_passphrase(
+            args,
+            prompt="IsoVM passphrase: ",
+            confirm=encrypt and not (disk_bytes and is_isodisk_encrypted_bytes(disk_bytes)) and not has_pass_src,
+            required=need_pass,
+        )
+
     vm = WasmIsoVM(bins["wasm"])
     vm.boot(
         firmware=bins["fw"],
@@ -7748,12 +8440,14 @@ def _boot_wasm_vm(
         width=args.width,
         height=args.height,
         cpu_mode=args.cpu_mode,
+        ephemeral=ephemeral,
+        disk_passphrase=passphrase,
     )
 
-    if args.snapshot and snap_path.is_file():
-        vm.load_snapshot(snap_path.read_bytes())
+    if snap_bytes is not None:
+        vm.load_snapshot(snap_bytes, passphrase=passphrase if (passphrase and is_isosnap_encrypted_bytes(snap_bytes)) else None)
 
-    return vm, disk_path, snap_path
+    return vm, disk_path, snap_path, passphrase
 
 
 # ---------------------------------------------------------------------------
@@ -7843,16 +8537,22 @@ class CrossPlatformStdin:
 
 
 def run_headless_mode(args: argparse.Namespace, bundle: PayloadBundle) -> int:
+    ephemeral = bool(getattr(args, "ephemeral", False))
+    encrypt = bool(getattr(args, "encrypt", False))
     print(f"[IsoVM] Loading Wasm VM ({bundle.source_desc})...", flush=True)
     try:
-        vm, disk_path, snap_path = _boot_wasm_vm(args, bundle)
-    except RuntimeError as exc:
+        vm, disk_path, snap_path, session_pass = _boot_wasm_vm(args, bundle)
+    except Exception as exc:
         sys.stderr.write(f"Error: {exc}\n")
         return 1
 
+    if ephemeral:
+        print("[IsoVM] Ephemeral mode active: RAM-only overlay, zero writes to host disk.", flush=True)
+    if encrypt:
+        print("[IsoVM] Encryption active: AES-256-GCM + Argon2id.", flush=True)
     print(
         "[IsoVM] Headless UART ready. Controls: Ctrl+A then "
-        "x=quit, s=save snapshot, r=restore snapshot, d=save disk, n=toggle net, a=Ctrl+A",
+        "x=quit, s=save snapshot, r=restore snapshot, d=save disk, l=lock RAM, n=toggle net, a=Ctrl+A",
         flush=True,
     )
 
@@ -7870,11 +8570,15 @@ def run_headless_mode(args: argparse.Namespace, bundle: PayloadBundle) -> int:
             sys.stdout.flush()
 
     def _save_disk_now(silent_if_unset: bool = False) -> None:
+        if ephemeral:
+            if not silent_if_unset:
+                _write_console("\n[IsoVM] Ephemeral mode: writing disk to host is disabled.\n")
+            return
         target = disk_path or (Path(args.data_dir).expanduser().resolve() / "disk.isodisk")
         if disk_path is None and silent_if_unset:
             return
         try:
-            data = vm.export_disk()
+            data = vm.export_disk(passphrase=session_pass if encrypt else None)
             atomic_write_bytes(target, data)
             _write_console(f"\n[IsoVM] Saved disk -> {target} ({format_bytes(len(data))})\n")
         except Exception as exc:
@@ -7906,8 +8610,11 @@ def run_headless_mode(args: argparse.Namespace, bundle: PayloadBundle) -> int:
                             elif ch == "a":
                                 forward.append(0x01)
                             elif ch == "s":
+                                if ephemeral:
+                                    _write_console("\n[IsoVM] Ephemeral mode: snapshot writes to host are disabled.\n")
+                                    continue
                                 try:
-                                    snap_bytes = vm.save_snapshot()
+                                    snap_bytes = vm.save_snapshot(passphrase=session_pass if encrypt else None)
                                     atomic_write_bytes(snap_path, snap_bytes)
                                     _write_console(
                                         f"\n[IsoVM] Snapshot saved -> {snap_path} "
@@ -7920,12 +8627,40 @@ def run_headless_mode(args: argparse.Namespace, bundle: PayloadBundle) -> int:
                                     if not snap_path.is_file():
                                         _write_console(f"\n[IsoVM] Snapshot not found: {snap_path}\n")
                                     else:
-                                        vm.load_snapshot(snap_path.read_bytes())
+                                        raw_snap = snap_path.read_bytes()
+                                        use_pass = session_pass if vm.is_encrypted(raw_snap) == 2 else None
+                                        vm.load_snapshot(raw_snap, passphrase=use_pass)
                                         _write_console(f"\n[IsoVM] Snapshot restored <- {snap_path}\n")
                                 except Exception as exc:
                                     _write_console(f"\n[IsoVM] Snapshot restore error: {exc}\n")
                             elif ch == "d":
                                 _save_disk_now(silent_if_unset=False)
+                            elif ch == "l":
+                                try:
+                                    lock_pass = session_pass
+                                    kbd.__exit__(None, None, None)
+                                    try:
+                                        if not lock_pass:
+                                            lock_pass = getpass.getpass("\n[IsoVM] Enter passphrase to lock RAM: ")
+                                        if lock_pass:
+                                            vm.lock_ram(lock_pass)
+                                            session_pass = None
+                                            lock_pass = None
+                                            print("\n[IsoVM] RAM locked & zeroized (AES-256-GCM).")
+                                            while vm.is_ram_locked():
+                                                attempt = getpass.getpass("[IsoVM] Unlock passphrase (empty to quit): ")
+                                                if not attempt:
+                                                    running = False
+                                                    break
+                                                try:
+                                                    vm.unlock_ram(attempt)
+                                                    print("[IsoVM] RAM unlocked.")
+                                                except Exception as uexc:
+                                                    print(f"[IsoVM] Unlock failed: {uexc}")
+                                    finally:
+                                        kbd.__enter__()
+                                except Exception as exc:
+                                    _write_console(f"\n[IsoVM] Lock RAM error: {exc}\n")
                             elif ch == "n":
                                 new_state = not vm.is_network_enabled()
                                 vm.set_network_enabled(new_state)
@@ -7935,7 +8670,7 @@ def run_headless_mode(args: argparse.Namespace, bundle: PayloadBundle) -> int:
                             elif ch in ("h", "?"):
                                 _write_console(
                                     "\n[IsoVM] Ctrl+A: x=quit s=save-snap r=restore-snap "
-                                    "d=save-disk n=net a=send-Ctrl+A\n"
+                                    "d=save-disk l=lock-RAM n=net a=send-Ctrl+A\n"
                                 )
                         elif b == 0x01:
                             escape_armed = True
@@ -7949,8 +8684,10 @@ def run_headless_mode(args: argparse.Namespace, bundle: PayloadBundle) -> int:
     except KeyboardInterrupt:
         pass
     finally:
-        if disk_path is not None:
+        if disk_path is not None and not ephemeral:
             _save_disk_now(silent_if_unset=True)
+        session_pass = None
+        vm.zeroize()
         vm.destroy()
 
     print("\n[IsoVM] Stopped.")
@@ -8042,9 +8779,11 @@ def run_tk_mode(args: argparse.Namespace, bundle: PayloadBundle) -> int:
         )
         return 1
 
+    ephemeral = bool(getattr(args, "ephemeral", False))
+    encrypt = bool(getattr(args, "encrypt", False))
     try:
-        vm, disk_path, snap_path = _boot_wasm_vm(args, bundle)
-    except RuntimeError as exc:
+        vm, disk_path, snap_path, session_pass = _boot_wasm_vm(args, bundle)
+    except Exception as exc:
         sys.stderr.write(f"Error: {exc}\n")
         return 1
 
@@ -8080,8 +8819,11 @@ def run_tk_mode(args: argparse.Namespace, bundle: PayloadBundle) -> int:
         console.configure(state=tk.DISABLED)
 
     def do_save_snapshot(_event=None) -> None:
+        if ephemeral:
+            log_console("\n[IsoVM] Ephemeral mode: snapshot writes to host are disabled.\n")
+            return
         try:
-            data = vm.save_snapshot()
+            data = vm.save_snapshot(passphrase=session_pass if encrypt else None)
             atomic_write_bytes(snap_path, data)
             log_console(f"\n[IsoVM] Snapshot saved -> {snap_path} ({format_bytes(len(data))})\n")
         except Exception as exc:
@@ -8092,16 +8834,21 @@ def run_tk_mode(args: argparse.Namespace, bundle: PayloadBundle) -> int:
             if not snap_path.is_file():
                 log_console(f"\n[IsoVM] Snapshot not found: {snap_path}\n")
                 return
-            vm.load_snapshot(snap_path.read_bytes())
+            raw_snap = snap_path.read_bytes()
+            use_pass = session_pass if vm.is_encrypted(raw_snap) == 2 else None
+            vm.load_snapshot(raw_snap, passphrase=use_pass)
             log_console(f"\n[IsoVM] Snapshot restored <- {snap_path}\n")
             refresh_fb(force=True)
         except Exception as exc:
             log_console(f"\n[IsoVM] Snapshot restore failed: {exc}\n")
 
     def do_save_disk(_event=None) -> None:
+        if ephemeral:
+            log_console("\n[IsoVM] Ephemeral mode: writing disk to host is disabled.\n")
+            return
         target = disk_path or (Path(args.data_dir).expanduser().resolve() / "disk.isodisk")
         try:
-            data = vm.export_disk()
+            data = vm.export_disk(passphrase=session_pass if encrypt else None)
             atomic_write_bytes(target, data)
             log_console(f"\n[IsoVM] Disk saved -> {target} ({format_bytes(len(data))})\n")
         except Exception as exc:
@@ -8402,11 +9149,12 @@ def run_tk_mode(args: argparse.Namespace, bundle: PayloadBundle) -> int:
 
     def on_close() -> None:
         state["running"] = False
-        if disk_path is not None:
+        if disk_path is not None and not ephemeral:
             try:
-                atomic_write_bytes(disk_path, vm.export_disk())
+                atomic_write_bytes(disk_path, vm.export_disk(passphrase=session_pass if encrypt else None))
             except Exception as exc:
                 sys.stderr.write(f"[IsoVM] Auto-save disk failed: {exc}\n")
+        vm.zeroize()
         vm.destroy()
         root.destroy()
 
@@ -8415,7 +9163,11 @@ def run_tk_mode(args: argparse.Namespace, bundle: PayloadBundle) -> int:
         set_fullscreen(True)
     refresh_fb(force=True)
     root.after(10, tick)
-    root.mainloop()
+    try:
+        root.mainloop()
+    finally:
+        vm.zeroize()
+        vm.destroy()
     return 0
 
 
@@ -8703,6 +9455,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--width", type=int, default=800, help="VirtIO-GPU width in pixels (default: 800)")
     p_run.add_argument("--height", type=int, default=600, help="VirtIO-GPU height in pixels (default: 600)")
     p_run.add_argument("--fullscreen", action="store_true", help="Start display in fullscreen mode (Tk/Web)")
+    p_run.add_argument(
+        "--ephemeral",
+        action="store_true",
+        help="Ephemeral RAM-only mode: no writes to host disk/snapshots/IndexedDB (QEMU -snapshot, Wasm zeroize)",
+    )
+    p_run.add_argument(
+        "--encrypt",
+        action="store_true",
+        help="Opt-in encryption (AES-256-GCM for .isodisk/.isosnap, LUKS for QEMU QCOW2)",
+    )
+    p_run.add_argument(
+        "--passphrase-env",
+        default=None,
+        help="Read encryption passphrase from environment variable",
+    )
+    p_run.add_argument(
+        "--passphrase-file",
+        default=None,
+        help="Read encryption passphrase from file",
+    )
+    p_run.add_argument(
+        "--tls",
+        action="store_true",
+        help="Enable HTTPS + WSS on the local web server (auto-generates self-signed cert if --tls-cert/--tls-key omitted)",
+    )
+    p_run.add_argument("--tls-cert", default=None, help="Path to PEM TLS certificate file (implies --tls)")
+    p_run.add_argument("--tls-key", default=None, help="Path to PEM TLS private key file (implies --tls)")
     _add_common_source_args(p_run)
     p_run.set_defaults(func=cmd_run)
 

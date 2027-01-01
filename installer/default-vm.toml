@@ -16,3 +16,9 @@ height = 768
 [sandbox]
 enabled = true
 two_process = true
+
+[security]
+encrypt = false
+ephemeral = false
+lock_memory = true
+zeroize_on_exit = true

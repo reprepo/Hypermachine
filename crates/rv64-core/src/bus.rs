@@ -1,7 +1,10 @@
 //! Physical system bus routing DRAM, Boot ROM, CLINT, PLIC, and registered MMIO peripherals.
 
+use zeroize::Zeroize;
+
 use crate::clint::Clint;
 use crate::csr::{MIP_MEIP, MIP_MSIP, MIP_MTIP, MIP_SEIP};
+use crate::mem_protect::MemLockGuard;
 use crate::memmap;
 use crate::plic::Plic;
 use crate::trap::Trap;
@@ -25,6 +28,20 @@ pub struct SystemBus {
     pub plic: Plic,
     pub dram: Vec<u8>,
     pub devices: Vec<MmioSlot>,
+    dram_lock: Option<MemLockGuard>,
+}
+
+impl Drop for SystemBus {
+    fn drop(&mut self) {
+        self.dram.zeroize();
+        self.boot_rom.zeroize();
+        if let Some(mut guard) = self.dram_lock.take() {
+            if !guard.matches_slice(&self.dram) {
+                guard.disarm();
+            }
+            // `guard` unlocks automatically on drop if still valid.
+        }
+    }
 }
 
 impl SystemBus {
@@ -36,7 +53,39 @@ impl SystemBus {
             plic: Plic::new(),
             dram: vec![0u8; dram_bytes],
             devices: Vec::new(),
+            dram_lock: None,
         }
+    }
+
+    /// Best-effort lock of guest DRAM against host swapping (`mlock`/`VirtualLock`) and
+    /// core dumps (`MADV_DONTDUMP`). Returns `true` if swap-locking succeeded.
+    pub fn try_lock_dram(&mut self) -> bool {
+        self.unlock_dram();
+        let guard = MemLockGuard::lock_slice(&self.dram);
+        let locked = guard.is_locked();
+        self.dram_lock = Some(guard);
+        locked
+    }
+
+    /// Releases any active OS swap-lock on guest DRAM.
+    pub fn unlock_dram(&mut self) {
+        if let Some(mut guard) = self.dram_lock.take() {
+            if !guard.matches_slice(&self.dram) {
+                guard.disarm();
+            }
+        }
+    }
+
+    /// Returns `true` if guest DRAM is currently swap-locked in physical memory.
+    pub fn is_dram_mlocked(&self) -> bool {
+        self.dram_lock
+            .as_ref()
+            .is_some_and(|g| g.is_locked() && g.matches_slice(&self.dram))
+    }
+
+    /// Securely wipes all guest DRAM bytes with volatile zero writes.
+    pub fn zeroize_dram(&mut self) {
+        self.dram.zeroize();
     }
 
     /// Replaces the Boot ROM contents mapped at `0x0000_1000` (clamped/checked up to 64 KiB).

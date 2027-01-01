@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use rv64_core::MmioDevice;
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 // Register offsets
 const REG_RBR_THR_DLL: u64 = 0;
@@ -53,6 +54,24 @@ impl UartShared {
     /// Drain all bytes transmitted by the guest since the last drain.
     pub fn drain_tx(&mut self) -> Vec<u8> {
         self.tx_buffer.drain(..).collect()
+    }
+
+    /// Securely wipes and clears both RX and TX UART FIFOs.
+    pub fn zeroize_fifos(&mut self) {
+        for b in self.rx_fifo.iter_mut() {
+            b.zeroize();
+        }
+        self.rx_fifo.clear();
+        for b in self.tx_buffer.iter_mut() {
+            b.zeroize();
+        }
+        self.tx_buffer.clear();
+    }
+}
+
+impl Drop for UartShared {
+    fn drop(&mut self) {
+        self.zeroize_fifos();
     }
 }
 

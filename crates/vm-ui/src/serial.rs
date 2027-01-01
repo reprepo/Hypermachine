@@ -217,6 +217,7 @@ pub enum SerialEscapeOutput {
 /// - `Ctrl+A`, `s` -> [`ControlAction::SaveSnapshot`]
 /// - `Ctrl+A`, `r` -> [`ControlAction::LoadSnapshot`]
 /// - `Ctrl+A`, `n` -> [`ControlAction::ToggleNetwork`]
+/// - `Ctrl+A`, `l` -> [`ControlAction::LockRam`]
 /// - `Ctrl+A`, `a` -> literal `0x01` byte forwarded to guest
 #[derive(Debug, Default, Clone)]
 pub struct SerialEscapeDecoder {
@@ -252,6 +253,7 @@ impl SerialEscapeDecoder {
                 b's' => Some(SerialEscapeOutput::Control(ControlAction::SaveSnapshot)),
                 b'r' => Some(SerialEscapeOutput::Control(ControlAction::LoadSnapshot)),
                 b'n' => Some(SerialEscapeOutput::Control(ControlAction::ToggleNetwork)),
+                b'l' => Some(SerialEscapeOutput::Control(ControlAction::LockRam)),
                 b'a' => Some(SerialEscapeOutput::Byte(Self::ESCAPE_BYTE)),
                 _ => None,
             };
@@ -283,7 +285,7 @@ impl SerialEscapeDecoder {
 
 /// Short help string summarizing headless serial console escape keys.
 pub fn escape_help_text() -> &'static str {
-    "Serial console active (Ctrl+A x: quit, s: snapshot, r: restore, n: toggle net, a: send Ctrl+A)"
+    "Serial console active (Ctrl+A x: quit, s: snapshot, r: restore, n: toggle net, l: lock RAM, a: send Ctrl+A)"
 }
 
 #[cfg(test)]
@@ -327,6 +329,12 @@ mod tests {
         assert_eq!(
             dec.feed_byte(b'n'),
             Some(SerialEscapeOutput::Control(ControlAction::ToggleNetwork))
+        );
+
+        assert_eq!(dec.feed_byte(0x01), None);
+        assert_eq!(
+            dec.feed_byte(b'l'),
+            Some(SerialEscapeOutput::Control(ControlAction::LockRam))
         );
 
         // Ctrl+A followed by 'a' emits literal 0x01 to guest.
