@@ -12,6 +12,104 @@
 
 ---
 
+## Käynnistys Windowsissa ilman `.exe`-tiedostoa (0 Admin-oikeutta)
+
+IsoVM toimii Windows 10/11:ssä **kokonaan ilman `.exe`-tiedostoja** (ei asennusta, 0 järjestelmänvalvojaoikeutta, ei ytimen ajureita). Valitse sinulle sopivin tapa:
+
+| Tapa | Vaatimukset | Ominaisuudet |
+| --- | --- | --- |
+| **1. Yksi HTML-tiedosto (`isovm.html`)** | Vain selain (Edge / Chrome / Firefox) | 0 asennusta, 100 % offline Alpine RISC-V Linux, pysyvä `.isodisk` & `.isosnap` selaimessa |
+| **2. Python-käynnistin (`isovm-standalone.py` / `isovm.py`)** | Python 3.8+ (0 `pip`-pakettia) | Paikallinen `127.0.0.1`-palvelin, automaattinen levytallennus, **Multi-OS** (Alpine / Ubuntu / Windows) |
+| **3. Suoraan GitHub-reposta (Download ZIP / `git clone`)** | Selain tai Python 3.8+ | Valmiit `portable/isovm.html` ja `portable/isovm.py` mukana repossa ilman kääntämistä |
+
+### Tapa 1 — Nopein (ei Pythonia, ei asennusta): Yksi HTML-tiedosto selaimessa
+1. Lataa **`isovm.html`** [Releases-sivulta](https://github.com/reprepo/Hypermachine/releases/latest) (tai käytä reposta suoraan tiedostoa [`portable/isovm.html`](portable/isovm.html)).
+2. **Tuplaklikkaa `isovm.html`-tiedostoa** — se avautuu selaimessa (Edge, Chrome tai Firefox).
+3. Virtuaalikone käynnistää OpenSBI:n ja Alpine RISC-V Linuxin **100 % offline** WebAssemblyssä ilman palvelinta. Voit myös tallentaa ja palauttaa `.isodisk`-levyjä sekä `.isosnap`-live-snapshoteja suoraan selaimesta.
+
+### Tapa 2 — Suositeltu (pysyvä levy + Multi-OS): Python-käynnistin Releases-sivulta
+Toimii **pelkällä Python 3.8+ -standardikirjastolla (0 `pip`-pakettia)**.
+
+1. **Tarkista tai asenna Python 3 (0 Admin-oikeutta):** Jos koneellasi ei vielä ole Pythonia, asenna se Microsoft Storesta, osoitteesta [python.org/downloads](https://www.python.org/downloads/) (valitse *"Add python.exe to PATH"*) tai PowerShellissä:
+   ```powershell
+   winget install Python.Python.3.12
+   ```
+2. **Lataa tiedosto [Releases-sivulta](https://github.com/reprepo/Hypermachine/releases/latest):**
+   - **Yksi itsenäinen tiedosto (helpoin):** `isovm-standalone.py` (sisältää koko WebAssembly-VM:n ja Linux-kuvat itsessään), **tai**
+   - **Tiedostopari samaan kansioon:** `isovm.py` + `isovm.html`.
+3. **Käynnistä** tuplaklikkaamalla `.py`-tiedostoa tai PowerShellissä / Komentokehotteessa:
+   ```powershell
+   # Yksi itsenäinen tiedosto:
+   py -3 .\isovm-standalone.py
+   # (toimii myös: python .\isovm-standalone.py)
+
+   # Tai kevyempi käynnistin + viereinen isovm.html:
+   py -3 .\isovm.py
+
+   # Valinnaiset liput (kiinteä portti, älä avaa selainta automaattisesti):
+   py -3 .\isovm-standalone.py --port 8080 --no-browser
+   ```
+4. Skripti käynnistää paikallisen `127.0.0.1`-palvelimen, avaa selaimen automaattisesti ja tallentaa `.isodisk`-levyn sekä `.isosnap`-snapshotit paikalliselle levylle.
+   - **Käyttöjärjestelmän vaihto suoraan selaimesta (Alpine ↔ Ubuntu ↔ Windows):** Yläpalkin OS-valitsimella voit vaihtaa lennossa **Alpine Linuxin (RV64 Wasm)**, **Ubuntun (x86_64)** ja **Windows 11 / 10 / ReactOS:n (x86_64)** välillä. Jokaisella käyttöjärjestelmällä on oma levytallennuksensa (`QCOW2` / `.isodisk`), asetuksensa ja mahdollisuus liittää `.iso`-asennusmedia. Internet-yhteys on päällä oletuksena (QEMU user-mode NAT) ja kytkettävissä pois/päälle lennossa (`F7` Air-gap).
+
+### Tapa 3 — Käynnistys suoraan GitHub-reposta (`Download ZIP` / `git clone`)
+Valmiit `portable/isovm.html` ja `portable/isovm.py` sisältyvät suoraan tähän repositorioon, joten voit käynnistää IsoVM:n ilman Rustia tai kääntämistä:
+
+1. Klikkaa GitHub-sivun yläreunasta **Code → Download ZIP** ja pura paketti kansioon (tai kloonaa: `git clone https://github.com/reprepo/Hypermachine.git`).
+2. Avaa PowerShell puretussa kansiossa ja käynnistä:
+   ```powershell
+   # Selainpohjainen Multi-OS-tila + pysyvä levy (Python 3.8+, 0 pip-pakettia):
+   py -3 .\portable\isovm.py
+
+   # Tai pelkkä offline-selainversio ilman Pythonia:
+   start .\portable\isovm.html
+   ```
+3. **Valikkokäynnistys `isovm.bat`-skriptillä ilman `isovm.exe`:tä:**
+   - Jos latasit Releases-sivun **`isovm-windows-x86_64.zip`**-paketin, pura se ja halutessasi poista `bin\isovm.exe` — sen jälkeen `isovm.bat` / `Run-IsoVM.bat` (`isovm.bat --web`, `isovm.bat --html`) toimii täysin ilman `.exe`-tiedostoa.
+   - Suoraan GitHub-reposta käytettäessä `installer\isovm.bat` etsii `isovm.py`- ja `isovm.html`-tiedostot samasta kansiosta, joten kopioi `installer\isovm.bat` `portable\`-kansioon tai käynnistä suoraan `py -3 .\portable\isovm.py`.
+
+### Valinnaiset natiivit Python-tilat (`wasmtime`) ja x86_64 QEMU -tuki
+
+- **Natiivi sarjakonsoli tai 2D-ikkuna ilman selainta (`pip install wasmtime`):**
+  ```powershell
+  py -3 -m pip install wasmtime
+
+  # Natiivi sarjakonsoli (headless):
+  py -3 .\portable\isovm.py --mode headless --ram 256 --disk .\disk.isodisk
+
+  # Natiivi 2D Tkinter-ikkuna VirtIO-GPU:lla:
+  py -3 .\portable\isovm.py --mode tk --ram 512 --disk .\disk.isodisk
+
+  # Tarkista moottorit, payload-lähde ja tallennuskansio (toimii ilman wasmtimea):
+  py -3 .\portable\isovm.py info
+
+  # Pura upotettu wasm + OpenSBI + Linux-ydin + initramfs kansioon:
+  py -3 .\portable\isovm.py extract --out .\extracted
+  ```
+- **Ubuntu / Windows 10 & 11 / ReactOS (x86_64) selaimen Multi-OS-tilassa:** x86_64-vieraskoneet käyttävät taustalla QEMU:ta (0 Admin-oikeutta, automaattinen WHPX-laitteistokiihdytys ja TCG-fallback). Tarkista ja valmistele ympäristö PowerShellissä:
+  ```powershell
+  # Tarkista QEMU ja WHPX-tuki (ohjeistaa scoop / %LOCALAPPDATA%\IsoVM\qemu -asennuksen):
+  irm https://raw.githubusercontent.com/reprepo/Hypermachine/main/scripts/setup-x86.ps1 | iex
+
+  # Tai paikallisesta reposta (valinnaisesti -FetchReactOS / -FetchVirtIO):
+  powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup-x86.ps1
+  ```
+
+### Yleisimpien Windows-ongelmien ratkaisu
+
+- **SmartScreen / internetistä ladatun tiedoston esto (`Unblock-File`):** Jos Windows estää ladatun `.html`-, `.py`-, `.bat`- tai `.zip`-tiedoston avaamisen, klikkaa tiedostoa hiiren oikealla → **Ominaisuudet** → rasti **Kumoa esto (Unblock)** → **OK**, tai aja PowerShellissä:
+  ```powershell
+  Unblock-File .\isovm.html, .\isovm-standalone.py, .\isovm.py, .\isovm-windows-x86_64.zip -ErrorAction SilentlyContinue
+  ```
+- **`python`-komento avaa Microsoft Storen tai ei toimi:** Windowsissa `python` on oletuksena Microsoft Storen pikakuvake (*App Execution Alias*). Käytä komentoja **`py -3`** -muodossa, tai kytke alias pois kohdasta *Asetukset → Sovellukset → Sovellusten suoritusaliakset* (`python.exe` ja `python3.exe` → Pois).
+- **Windows Defender -palomuuri:** `isovm.py` kuuntelee ainoastaan paikallista osoitetta `127.0.0.1` eikä avaa portteja lähiverkkoon tai internetiin. Jos palomuuri silti kysyy lupaa Pythonille tai QEMU:lle, voit klikata **Peruuta** (tai sallia vain *Yksityiset verkot*).
+- **PowerShellin `ExecutionPolicy`-virhe skriptejä ajettaessa:** Jos paikallisen `.ps1`-skriptin ajo estyy, käynnistä se kertaluontoisesti lipulla `-ExecutionPolicy Bypass`:
+  ```powershell
+  powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup-x86.ps1
+  ```
+
+---
+
 ## Helppo asennus Windowsille ja Linuxille (0 Admin-oikeutta, ei Rustia)
 
 ### Windows 10/11 — Inno Setup -asennusohjelma (`IsoVM-Setup-x86_64.exe`) + `isovm.bat`
@@ -47,42 +145,24 @@ Skripti asentaa yhtenäisen `isovm.sh`-käynnistimen, `isovm.html`- ja `isovm.py
 
 ---
 
-## Ajaminen ilman `.exe`-tiedostoja (100 % ilmainen, Windows 11 & Linux)
+## Ajaminen ilman `.exe`-tiedostoja Linuxissa & pakettien kääntäminen lähdekoodista
 
-Jos haluat ajaa IsoVM:n **kokonaan ilman `.exe`-tiedostoja** (ei SmartScreen-varoituksia, ei asennusta, 0 järjestelmänvalvojaoikeutta), käytettävissä on kaksi valmista vaihtoehtoa suoraan [Releases-sivulta](https://github.com/reprepo/Hypermachine/releases/latest) tai lähdekoodista käännettynä:
+> **Windows 10/11:** Katso yksityiskohtaiset vaiheittaiset Windows-ohjeet (mukaan lukien `isovm.html`, `isovm-standalone.py`, GitHub-reposta käynnistys ja vianmääritys) yltä osiosta [Käynnistys Windowsissa ilman `.exe`-tiedostoa](#käynnistys-windowsissa-ilman-exe-tiedostoa-0-admin-oikeutta).
 
-### Vaihtoehto 1 — Yksi HTML-tiedosto selaimessa (`portable/isovm.html`)
-- Lataa `isovm.html` ja **tuplaklikkaa** sitä Windows 11:ssä tai Linuxissa (Chrome, Edge, Firefox).
-- Sisältää koko WebAssembly-virtuaalikoneen, OpenSBI-firmwaren, Alpine RISC-V Linux -ytimen ja `initramfs`:n yhdessä tiedostossa — toimii **100 % offline** ilman palvelinta.
-- Tukee pysyvää `.isodisk`-levytallennusta ja `.isosnap`-live-snapshoteja suoraan selaimessa.
-
-### Vaihtoehto 2 — Python-käynnistin + Moni-OS-selain (Alpine / Ubuntu / Windows + Internet)
-- Toimii **Windows 11:ssä ja Linuxissa pelkällä Python 3.8+ -standardikirjastolla (0 `pip`-pakettia!)**.
-- **`dist/isovm-standalone.py`** sisältää kaikki tiedostot valmiiksi sisällään, kun taas **`portable/isovm.py`** lukee automaattisesti viereisen `isovm.html`-tiedoston (tai irralliset `--wasm` / `--images-dir` -tiedostot).
-- **Käyttöjärjestelmän vaihto suoraan selaimesta (Alpine ↔ Ubuntu ↔ Windows):**
-  - Yläpalkin OS-valitsimella voit vaihtaa lennossa **Alpine Linuxin (RV64 Wasm)**, **Ubuntun (x86_64)** ja **Windows 11 / 10 / ReactOS:n (x86_64)** välillä.
-  - Jokaisella käyttöjärjestelmällä on oma erillinen virtuaalilevynsä (`QCOW2` / `.isodisk`), omat laitteistoasetuksensa (RAM, vCPU, UEFI/BIOS, TPM 2.0) ja mahdollisuus valita oma `.iso`-asennusmedia suoraan koneelta tai lataamalla.
-  - **Internet-yhteys päällä oletuksena (0 Admin-oikeutta):** Ubuntu ja Windows käyttävät QEMU user-mode NAT -verkkoa suoraan selaimen 2D-näyttöön (sisäänrakennettu WebSocket-VNC-silta), ja internetin voi kytkeä päälle/pois lennossa (`F7` Air-gap).
+Sama selain- ja Python-käynnistin toimii sellaisenaan myös Linuxissa pelkällä Python 3.8+ -standardikirjastolla (0 `pip`-pakettia):
 
 ```bash
-# Oletustila (0 pip-pakettia): käynnistää 127.0.0.1-palvelimen, avaa selaimen
-# ja tallentaa .isodisk-levyn sekä .isosnap-snapshotit automaattisesti paikalliselle levylle.
-# (Windows 11:ssä riittää myös isovm.py:n tuplaklikkaus!)
-python portable/isovm.py
-# tai täysin itsenäinen yksi Python-tiedosto:
-python dist/isovm-standalone.py
+# Oletustila (0 pip-pakettia): 127.0.0.1-palvelin + selain + pysyvä .isodisk & Multi-OS
+python3 portable/isovm.py
+# tai täysin itsenäinen yksi Python-tiedosto (Releases-sivulta / käännettynä):
+python3 dist/isovm-standalone.py
 
 # Tarkista käytettävissä olevat moottorit, payload-lähde ja tallennuskansio
-python portable/isovm.py info
+python3 portable/isovm.py info
 
-# Pura upotettu wasm + OpenSBI + Linux-ydin + initramfs kansioon
-python portable/isovm.py extract --out ./extracted
-
-# Valinnainen: natiivi sarjakonsoli ilman selainta (vaatii ilmaisen: pip install wasmtime)
-python portable/isovm.py --mode headless --ram 256 --disk ./disk.isodisk
-
-# Valinnainen: natiivi 2D Tkinter-ikkuna VirtIO-GPU:lla (vaatii: pip install wasmtime)
-python portable/isovm.py --mode tk --ram 512 --disk ./disk.isodisk
+# Valinnainen: natiivi sarjakonsoli tai 2D Tkinter-ikkuna (vaatii: pip install wasmtime)
+python3 portable/isovm.py --mode headless --ram 256 --disk ./disk.isodisk
+python3 portable/isovm.py --mode tk --ram 512 --disk ./disk.isodisk
 ```
 
 ### Non-`.exe`-pakettien kääntäminen lähdekoodista
