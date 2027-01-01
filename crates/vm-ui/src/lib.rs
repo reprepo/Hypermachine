@@ -296,6 +296,9 @@ pub struct WindowConfig {
     pub scale_mode: ScaleMode,
     #[serde(default)]
     pub show_hud: bool,
+    /// Exclude the native Win32 window from screen-capture APIs (`WDA_EXCLUDEFROMCAPTURE`).
+    #[serde(default)]
+    pub protect_screen: bool,
 }
 
 impl Default for WindowConfig {
@@ -307,6 +310,7 @@ impl Default for WindowConfig {
             fullscreen: false,
             scale_mode: ScaleMode::Fit,
             show_hud: false,
+            protect_screen: false,
         }
     }
 }

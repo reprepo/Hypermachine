@@ -341,6 +341,9 @@ pub struct SecuritySection {
     pub lock_memory: bool,
     #[serde(default = "default_true")]
     pub zeroize_on_exit: bool,
+    /// Exclude native Win32 GUI window from screen-capture APIs (`WDA_EXCLUDEFROMCAPTURE`).
+    #[serde(default)]
+    pub protect_screen: bool,
 }
 
 impl Default for SecuritySection {
@@ -350,6 +353,7 @@ impl Default for SecuritySection {
             ephemeral: false,
             lock_memory: true,
             zeroize_on_exit: true,
+            protect_screen: false,
         }
     }
 }

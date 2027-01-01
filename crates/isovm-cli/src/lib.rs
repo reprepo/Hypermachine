@@ -391,6 +391,12 @@ struct RunArgs {
     /// Disable guest DRAM swap-locking (mlock/VirtualLock)
     #[arg(long)]
     no_lock_memory: bool,
+    /// Protect native Win32 GUI window from screen-capture APIs (auto-enabled with --encrypt)
+    #[arg(long)]
+    protect_screen: bool,
+    /// Disable Win32 screen-capture protection even when --encrypt is active
+    #[arg(long)]
+    no_protect_screen: bool,
     #[command(flatten)]
     passphrase: PassphraseArgs,
 }
@@ -486,6 +492,7 @@ struct ResolvedRun {
     lock_memory: bool,
     #[allow(dead_code)]
     zeroize_on_exit: bool,
+    protect_screen: bool,
     passphrase_args: PassphraseArgs,
 }
 
@@ -747,6 +754,9 @@ fn resolve_run(
     if args.lock_memory && args.no_lock_memory {
         return Err("cannot specify both --lock-memory and --no-lock-memory".to_string());
     }
+    if args.protect_screen && args.no_protect_screen {
+        return Err("cannot specify both --protect-screen and --no-protect-screen".to_string());
+    }
     if args.passphrase.passphrase_env.is_some() && args.passphrase.passphrase_file.is_some() {
         return Err("cannot specify both --passphrase-env and --passphrase-file".to_string());
     }
@@ -760,6 +770,13 @@ fn resolve_run(
         cfg.security.lock_memory
     };
     let zeroize_on_exit = cfg.security.zeroize_on_exit;
+    let protect_screen = if args.no_protect_screen {
+        false
+    } else if args.protect_screen {
+        true
+    } else {
+        cfg.security.protect_screen || encrypt
+    };
 
     Ok(ResolvedRun {
         name: cfg.vm.name.clone(),
@@ -807,6 +824,7 @@ fn resolve_run(
         ephemeral,
         lock_memory,
         zeroize_on_exit,
+        protect_screen,
         passphrase_args: args.passphrase.clone(),
     })
 }
@@ -1755,6 +1773,7 @@ fn run_gui(
     fullscreen: bool,
     scale_mode: ScaleMode,
     show_hud: bool,
+    protect_screen: bool,
     snapshot_dir: PathBuf,
     mut security: SecurityRuntime,
 ) -> Result<(), String> {
@@ -2375,6 +2394,7 @@ fn run_gui(
         fullscreen,
         scale_mode,
         show_hud,
+        protect_screen,
     };
     let ui_result = vm_ui::run_window(win_cfg, ui_host);
 
@@ -2720,6 +2740,7 @@ fn run_emulator_gui(
         fullscreen,
         scale_mode,
         show_hud,
+        protect_screen: false,
     };
     let ui_result = vm_ui::run_window(win_cfg, ui_host);
 
@@ -3661,6 +3682,7 @@ fn run_vm(run: ResolvedRun) -> Result<i32, String> {
             run.fullscreen,
             run.scale_mode,
             run.show_hud,
+            run.protect_screen,
             run.snapshot_dir,
             security,
         )?;
@@ -3729,6 +3751,7 @@ fn run_worker(args: WorkerArgs) -> Result<(), String> {
         ephemeral: args.ephemeral,
         lock_memory: args.lock_memory,
         zeroize_on_exit: true,
+        protect_screen: false,
         passphrase_args: PassphraseArgs::default(),
     };
 
@@ -3849,11 +3872,12 @@ fn run_parsed_cli(cli: Cli) -> Result<i32, String> {
                 );
             }
             println!(
-                "  Security:         encrypt={}, ephemeral={}, lock_memory={}, zeroize_on_exit={}",
+                "  Security:         encrypt={}, ephemeral={}, lock_memory={}, zeroize_on_exit={}, protect_screen={}",
                 cfg.security.encrypt,
                 cfg.security.ephemeral,
                 cfg.security.lock_memory,
-                cfg.security.zeroize_on_exit
+                cfg.security.zeroize_on_exit,
+                cfg.security.protect_screen || cfg.security.encrypt
             );
             let net_isolation = if !cfg.network.enabled {
                 if is_qemu {

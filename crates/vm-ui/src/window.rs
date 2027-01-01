@@ -3270,6 +3270,40 @@ impl VmWindowApp {
     }
 }
 
+#[cfg(windows)]
+fn apply_win32_screen_capture_protection(window: &Window) -> Option<&'static str> {
+    const WDA_MONITOR: u32 = 0x0000_0001;
+    const WDA_EXCLUDEFROMCAPTURE: u32 = 0x0000_0011;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetWindowDisplayAffinity(hwnd: isize, dw_affinity: u32) -> i32;
+    }
+
+    let handle = window.window_handle().ok()?;
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return None;
+    };
+    let hwnd = win32.hwnd.get();
+    // Prefer WDA_EXCLUDEFROMCAPTURE (Windows 10 2004+ / Windows 11): window disappears from
+    // screen-capture APIs (Windows Recall, BitBlt, DXGI Desktop Duplication, screen recorders).
+    // Fall back to WDA_MONITOR (solid black in captures) on older Windows 10 builds.
+    unsafe {
+        if SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) != 0 {
+            return Some("WDA_EXCLUDEFROMCAPTURE");
+        }
+        if SetWindowDisplayAffinity(hwnd, WDA_MONITOR) != 0 {
+            return Some("WDA_MONITOR");
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+fn apply_win32_screen_capture_protection(_window: &Window) -> Option<&'static str> {
+    None
+}
+
 impl ApplicationHandler for VmWindowApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.state.is_some() {
@@ -3297,6 +3331,15 @@ impl ApplicationHandler for VmWindowApp {
                 return;
             }
         };
+
+        if self.config.protect_screen {
+            if let Some(mode) = apply_win32_screen_capture_protection(&window) {
+                eprintln!("[security] Win32 screen-capture protection active ({mode})");
+                self.set_toast(format!("Screen capture protection ON ({mode})"));
+            } else if cfg!(windows) {
+                eprintln!("[security] warning: failed to apply Win32 SetWindowDisplayAffinity");
+            }
+        }
 
         let context = match Context::new(Arc::clone(&window)) {
             Ok(ctx) => ctx,
