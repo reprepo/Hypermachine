@@ -23,7 +23,7 @@
 [CmdletBinding()]
 param(
     [Parameter(ValueFromRemainingArguments = $true)]
-    [string[]]$IsoVmArgs
+    [string[]]$IsoVmArgs = @()
 )
 
 Set-StrictMode -Version Latest
@@ -48,12 +48,41 @@ function Resolve-IsoVmDll {
 
     foreach ($cand in $candidates) {
         if ($cand -and (Test-Path -LiteralPath $cand -PathType Leaf)) {
-            return (Resolve-Path -LiteralPath $cand).Path
+            return @(Resolve-Path -LiteralPath $cand)[0].Path
         }
     }
 
     throw ("Could not find isovm.dll. Checked:`n  - " + ($candidates -join "`n  - ") +
         "`nSet `$env:ISOVM_DLL or build with: ./scripts/build-dll-windows.sh")
+}
+
+function Extract-ScriptPayloadById {
+    param(
+        [Parameter(Mandatory = $true)][string]$Html,
+        [Parameter(Mandatory = $true)][string]$ScriptId
+    )
+
+    $marker = 'id="' + $ScriptId + '"'
+    $idx = $Html.IndexOf($marker, [System.StringComparison]::OrdinalIgnoreCase)
+    if ($idx -lt 0) {
+        $marker = "id='" + $ScriptId + "'"
+        $idx = $Html.IndexOf($marker, [System.StringComparison]::OrdinalIgnoreCase)
+    }
+    if ($idx -lt 0) {
+        throw "Embedded payload '$ScriptId' not found in HTML bundle"
+    }
+
+    $gt = $Html.IndexOf('>', $idx + $marker.Length)
+    if ($gt -lt 0) {
+        throw "Malformed script tag for payload '$ScriptId'"
+    }
+    $contentStart = $gt + 1
+    $contentEnd = $Html.IndexOf('</script>', $contentStart, [System.StringComparison]::OrdinalIgnoreCase)
+    if ($contentEnd -lt 0) {
+        throw "Closing </script> tag not found for payload '$ScriptId'"
+    }
+
+    return $Html.Substring($contentStart, $contentEnd - $contentStart)
 }
 
 function Extract-ImagesFromHtml {
@@ -77,17 +106,8 @@ function Extract-ImagesFromHtml {
         if (Test-Path -LiteralPath $dest -PathType Leaf) {
             continue
         }
-        $pattern = '<script\b[^>]*\bid=["'']' + [regex]::Escape($spec.Id) + '["''][^>]*>(.*?)</script>'
-        $match = [regex]::Match(
-            $html,
-            $pattern,
-            [System.Text.RegularExpressions.RegexOptions]::IgnoreCase -bor
-            [System.Text.RegularExpressions.RegexOptions]::Singleline
-        )
-        if (-not $match.Success) {
-            throw "Embedded payload '$($spec.Id)' not found in $HtmlPath"
-        }
-        $b64 = [regex]::Replace($match.Groups[1].Value, '\s+', '')
+        $rawText = Extract-ScriptPayloadById -Html $html -ScriptId $spec.Id
+        $b64 = [regex]::Replace($rawText, '\s+', '')
         $rawBytes = [System.Convert]::FromBase64String($b64)
 
         if ($spec.Gzip) {
@@ -134,7 +154,7 @@ function Resolve-GuestImagesDir {
         if ((Test-Path -LiteralPath (Join-Path $dir 'fw_jump.bin') -PathType Leaf) -and
             (Test-Path -LiteralPath (Join-Path $dir 'linux-rv64-Image') -PathType Leaf) -and
             (Test-Path -LiteralPath (Join-Path $dir 'initramfs.cpio.gz') -PathType Leaf)) {
-            return (Resolve-Path -LiteralPath $dir).Path
+            return @(Resolve-Path -LiteralPath $dir)[0].Path
         }
     }
 
@@ -145,8 +165,8 @@ function Resolve-GuestImagesDir {
     )
     foreach ($html in $htmlCandidates) {
         if (Test-Path -LiteralPath $html -PathType Leaf) {
-            Extract-ImagesFromHtml -HtmlPath (Resolve-Path -LiteralPath $html).Path -OutDir $cacheImagesDir
-            return (Resolve-Path -LiteralPath $cacheImagesDir).Path
+            Extract-ImagesFromHtml -HtmlPath @(Resolve-Path -LiteralPath $html)[0].Path -OutDir $cacheImagesDir
+            return @(Resolve-Path -LiteralPath $cacheImagesDir)[0].Path
         }
     }
 
@@ -178,7 +198,7 @@ public static class IsoVmDllHost {
 
     private static RunArgvDelegate EnsureLoaded(string dllPath) {
         lock (SyncRoot) {
-            if (CachedFn != null) {
+            if (CachedModule != IntPtr.Zero && CachedFn != null) {
                 return CachedFn;
             }
             IntPtr module = LoadLibraryW(dllPath);
@@ -236,9 +256,12 @@ public static class IsoVmDllHost {
 "@
 }
 
-$forwardArgs = if ($null -eq $IsoVmArgs) { @() } else { @($IsoVmArgs) }
+[string[]]$forwardArgs = @()
+if ($null -ne $IsoVmArgs) {
+    [string[]]$forwardArgs = @($IsoVmArgs)
+}
 
-if ($forwardArgs.Count -eq 0) {
+if ($forwardArgs.Length -eq 0) {
     # Default zero-arg launch: open the native 2D Win32 GUI window directly.
     $imagesDir = Resolve-GuestImagesDir
     $dataDir = if ($env:LOCALAPPDATA) {
@@ -249,13 +272,13 @@ if ($forwardArgs.Count -eq 0) {
     New-Item -ItemType Directory -Path $dataDir -Force | Out-Null
     $diskPath = Join-Path $dataDir 'disk.isodisk'
     if (-not (Test-Path -LiteralPath $diskPath -PathType Leaf)) {
-        $mkCode = [IsoVmDllHost]::Run($dllPath, @('disk', 'create', $diskPath, '--size-gb', '16'))
+        $mkCode = [IsoVmDllHost]::Run($dllPath, [string[]]@('disk', 'create', $diskPath, '--size-gb', '16'))
         if ($mkCode -ne 0) {
             exit $mkCode
         }
     }
 
-    $forwardArgs = @(
+    [string[]]$forwardArgs = @(
         'run',
         '--ram', '512M',
         '--cpu-mode', 'jit',
