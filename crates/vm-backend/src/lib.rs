@@ -3,6 +3,8 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub mod qemu_backend;
 pub mod rv64_backend;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod vnc_client;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -129,6 +131,7 @@ pub trait VmBackend: Send {
     fn push_key_event(&mut self, linux_code: u16, pressed: bool);
     fn push_mouse_abs(&mut self, x: u32, y: u32, max_x: u32, max_y: u32);
     fn push_mouse_button(&mut self, linux_btn_code: u16, pressed: bool);
+    fn push_mouse_wheel(&mut self, _delta: i32) {}
     fn total_instructions(&self) -> u64;
     fn cpu_mode(&self) -> CpuMode;
     fn set_cpu_mode(&mut self, mode: CpuMode);

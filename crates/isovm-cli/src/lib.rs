@@ -397,6 +397,9 @@ struct RunArgs {
     /// Disable Win32 screen-capture protection even when --encrypt is active
     #[arg(long)]
     no_protect_screen: bool,
+    /// Open QEMU's own external SDL/GTK window instead of embedding inside Hypermachine's native vm-ui window
+    #[arg(long)]
+    qemu_window: bool,
     #[command(flatten)]
     passphrase: PassphraseArgs,
 }
@@ -493,6 +496,7 @@ struct ResolvedRun {
     #[allow(dead_code)]
     zeroize_on_exit: bool,
     protect_screen: bool,
+    qemu_window: bool,
     passphrase_args: PassphraseArgs,
 }
 
@@ -825,6 +829,7 @@ fn resolve_run(
         lock_memory,
         zeroize_on_exit,
         protect_screen,
+        qemu_window: args.qemu_window,
         passphrase_args: args.passphrase.clone(),
     })
 }
@@ -886,6 +891,7 @@ fn build_qemu_config_with_passphrase(
         ephemeral: run.ephemeral,
         disk_encrypted,
         disk_passphrase,
+        embedded_ui: !run.headless && run.vnc.is_none() && !run.qemu_window,
     }
 }
 
@@ -1036,6 +1042,17 @@ impl ActiveBackend {
         }
     }
 
+    fn status_mode_label(&self) -> String {
+        match self {
+            Self::Rv64(b) => cpu_mode_label(b.cpu_mode()).to_string(),
+            Self::Qemu(b) => {
+                let cfg = b.config();
+                let accel = resolve_accel(cfg.accel, &cfg.arch).as_str().to_uppercase();
+                format!("QEMU {} ({accel})", cfg.arch)
+            }
+        }
+    }
+
     fn is_ram_locked(&self) -> bool {
         match self {
             Self::Rv64(b) => b.is_ram_locked(),
@@ -1067,21 +1084,29 @@ impl ActiveBackend {
         encrypt: bool,
         passphrase: Option<&[u8]>,
     ) -> Result<(), BackendError> {
-        if encrypt {
-            let pass = passphrase.ok_or_else(|| {
-                BackendError::Snapshot(
-                    "encryption is enabled but no session passphrase is available".to_string(),
-                )
-            })?;
-            match self {
-                Self::Rv64(b) => b.save_snapshot_encrypted(path, pass),
-                Self::Qemu(_) => Err(BackendError::Snapshot(
-                    "encrypted .isosnap snapshots are supported on the native RV64 backend"
-                        .to_string(),
-                )),
+        match self {
+            Self::Qemu(b) => {
+                if encrypt && !b.config().disk_encrypted {
+                    return Err(BackendError::Snapshot(
+                        "encrypted snapshots on QEMU require a LUKS-encrypted QCOW2 disk"
+                            .to_string(),
+                    ));
+                }
+                b.save_snapshot(path)
             }
-        } else {
-            self.as_vm_mut().save_snapshot(path)
+            Self::Rv64(b) => {
+                if encrypt {
+                    let pass = passphrase.ok_or_else(|| {
+                        BackendError::Snapshot(
+                            "encryption is enabled but no session passphrase is available"
+                                .to_string(),
+                        )
+                    })?;
+                    b.save_snapshot_encrypted(path, pass)
+                } else {
+                    b.save_snapshot(path)
+                }
+            }
         }
     }
 
@@ -1090,27 +1115,27 @@ impl ActiveBackend {
         path: &Path,
         passphrase: Option<&[u8]>,
     ) -> Result<bool, BackendError> {
-        let is_enc = vm_storage::is_encrypted_snapshot_file(path).unwrap_or(false);
-        if is_enc {
-            let pass = passphrase.ok_or_else(|| {
-                BackendError::Snapshot(
-                    "snapshot is encrypted — launch with --encrypt or unlock with passphrase"
-                        .to_string(),
-                )
-            })?;
-            match self {
-                Self::Rv64(b) => {
+        match self {
+            Self::Qemu(b) => {
+                b.load_snapshot(path)?;
+                Ok(b.config().disk_encrypted)
+            }
+            Self::Rv64(b) => {
+                let is_enc = vm_storage::is_encrypted_snapshot_file(path).unwrap_or(false);
+                if is_enc {
+                    let pass = passphrase.ok_or_else(|| {
+                        BackendError::Snapshot(
+                            "snapshot is encrypted — launch with --encrypt or unlock with passphrase"
+                                .to_string(),
+                        )
+                    })?;
                     b.load_snapshot_encrypted(path, pass)?;
                     Ok(true)
+                } else {
+                    b.load_snapshot(path)?;
+                    Ok(false)
                 }
-                Self::Qemu(_) => Err(BackendError::Snapshot(
-                    "encrypted .isosnap snapshots are supported on the native RV64 backend"
-                        .to_string(),
-                )),
             }
-        } else {
-            self.as_vm_mut().load_snapshot(path)?;
-            Ok(false)
         }
     }
 }
@@ -1236,6 +1261,20 @@ fn build_backend(
                 disk_encrypted,
                 session_passphrase.cloned(),
             );
+            if qemu_cfg.embedded_ui {
+                let machine = qemu_machine_log_label(&qemu_cfg);
+                let resolved_accel = resolve_accel(qemu_cfg.accel, &qemu_cfg.arch);
+                eprintln!(
+                    "[isovm] Starting QEMU VM '{}' in native Hypermachine window — machine: {}, OS: {}, RAM: {} MiB, CPUs: {}, accel: {} ({})",
+                    run.name,
+                    machine,
+                    qemu_cfg.guest_os.as_str(),
+                    run.ram_mb,
+                    qemu_cfg.cpus,
+                    qemu_cfg.accel.as_str(),
+                    resolved_accel.as_str(),
+                );
+            }
             let be = QemuTcgBackend::spawn(qemu_cfg).map_err(|e| e.to_string())?;
             ActiveBackend::Qemu(Box::new(be))
         }
@@ -1784,7 +1823,7 @@ fn run_gui(
     ui_vm.update_status(UiStatus {
         vm_name: vm_name.clone(),
         ram_mb: backend.as_vm().ram_bytes() / (1024 * 1024),
-        cpu_mode: cpu_mode_label(backend.as_vm().cpu_mode()).to_string(),
+        cpu_mode: backend.status_mode_label(),
         net_enabled: backend.as_vm().is_network_enabled(),
         mips: 0.0,
         last_message: "Running".to_string(),
@@ -2325,7 +2364,9 @@ fn run_gui(
                             };
                             backend.as_vm_mut().push_mouse_button(code, pressed);
                         }
-                        InputEvent::MouseWheel { .. } => {}
+                        InputEvent::MouseWheel { delta } => {
+                            backend.as_vm_mut().push_mouse_wheel(delta);
+                        }
                     }
                 }
 
@@ -2361,7 +2402,7 @@ fn run_gui(
                             last_mips_instant = Instant::now();
                             let ram_mb = backend.as_vm().ram_bytes() / (1024 * 1024);
                             let net_enabled = backend.as_vm().is_network_enabled();
-                            let cpu_mode = cpu_mode_label(backend.as_vm().cpu_mode()).to_string();
+                            let cpu_mode = backend.status_mode_label();
                             ui_vm.modify_status(|s| {
                                 s.mips = mips;
                                 s.ram_mb = ram_mb;
@@ -3543,9 +3584,9 @@ fn run_vm(run: ResolvedRun) -> Result<i32, String> {
     // Resolve any required encryption passphrase BEFORE applying self-sandbox or spawning QEMU.
     let (disk_encrypted, session_passphrase) = prepare_session_passphrase(&run)?;
 
-    // When running QEMU in native display or VNC mode, spawn QEMU directly without opening
-    // IsoVM's winit window on top of QEMU's own display.
-    if is_qemu_backend(&run.backend) && (!run.headless || run.vnc.is_some()) {
+    // When running QEMU in explicit external-VNC or raw `--qemu-window` mode, spawn QEMU
+    // directly without embedding inside Hypermachine's native `vm-ui` window.
+    if is_qemu_backend(&run.backend) && (run.vnc.is_some() || (!run.headless && run.qemu_window)) {
         apply_sandbox_if_enabled(&run)?;
         let qemu_cfg = build_qemu_config_with_passphrase(&run, disk_encrypted, session_passphrase);
         let machine = qemu_machine_log_label(&qemu_cfg);
@@ -3752,6 +3793,7 @@ fn run_worker(args: WorkerArgs) -> Result<(), String> {
         lock_memory: args.lock_memory,
         zeroize_on_exit: true,
         protect_screen: false,
+        qemu_window: false,
         passphrase_args: PassphraseArgs::default(),
     };
 
@@ -4825,5 +4867,33 @@ headless = false
         tx.send(vec![b'x', 0x03]).unwrap();
         let cancelled = read_headless_passphrase_from_rx(&rx, "", "\n").unwrap();
         assert!(cancelled.is_none());
+    }
+
+    #[test]
+    fn test_qemu_embedded_ui_selection_respects_flags() {
+        let mut cfg = VmConfigFile::default();
+        cfg.vm.backend = "qemu-tcg".to_string();
+        cfg.vm.qemu_arch = Some("x86_64".to_string());
+        cfg.vm.os = "linux".to_string();
+        cfg.display.headless = false;
+
+        let parse_run = |extra: &[&str]| -> QemuConfig {
+            let mut argv = vec!["isovm", "run"];
+            argv.extend_from_slice(extra);
+            let cli = Cli::try_parse_from(argv).expect("parse run args");
+            let Commands::Run(args) = cli.command else {
+                panic!("expected run command");
+            };
+            let run = resolve_run(&cfg, None, &args).expect("resolve run");
+            build_qemu_config(&run)
+        };
+
+        // Default graphical QEMU run embeds inside Hypermachine's native vm-ui window.
+        assert!(parse_run(&[]).embedded_ui);
+        // Opting into raw QEMU SDL/GTK window disables embedded_ui.
+        assert!(!parse_run(&["--qemu-window"]).embedded_ui);
+        // Headless and external VNC modes disable embedded_ui.
+        assert!(!parse_run(&["--headless"]).embedded_ui);
+        assert!(!parse_run(&["--vnc", "127.0.0.1:0"]).embedded_ui);
     }
 }

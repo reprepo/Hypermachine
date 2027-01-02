@@ -4,16 +4,18 @@
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rv64_core::CpuMode;
 use zeroize::Zeroizing;
 
+use crate::vnc_client::VncClient;
 use crate::{BackendError, VmBackend};
 
 /// Guest operating system family used to select QEMU machine/CPU/device defaults.
@@ -1135,6 +1137,9 @@ pub struct QemuConfig {
     pub disk_encrypted: bool,
     /// Optional passphrase for unlocking a LUKS-encrypted QCOW2 disk (redacted in `Debug`).
     pub disk_passphrase: Option<Zeroizing<Vec<u8>>>,
+    /// Embed QEMU's display inside Hypermachine's native `vm-ui` window via local loopback VNC
+    /// + TCP HMP monitor (enables toolbar, F5/F6 snapshots, air-gap, and screen-capture protection).
+    pub embedded_ui: bool,
 }
 
 impl fmt::Debug for QemuConfig {
@@ -1193,6 +1198,7 @@ impl Default for QemuConfig {
             ephemeral: false,
             disk_encrypted: false,
             disk_passphrase: None,
+            embedded_ui: false,
         }
     }
 }
@@ -1314,6 +1320,24 @@ fn build_qemu_args_with_display(
     qmp_sock: Option<&Path>,
     disk_secret_file: Option<&Path>,
     prefer_sdl_display: bool,
+) -> Vec<String> {
+    build_qemu_args_internal(
+        config,
+        tpm_sock,
+        qmp_sock,
+        disk_secret_file,
+        prefer_sdl_display,
+        None,
+    )
+}
+
+fn build_qemu_args_internal(
+    config: &QemuConfig,
+    tpm_sock: Option<&Path>,
+    qmp_sock: Option<&Path>,
+    disk_secret_file: Option<&Path>,
+    prefer_sdl_display: bool,
+    hmp_port: Option<u16>,
 ) -> Vec<String> {
     let mut args = Vec::new();
     let arch = if config.arch.is_empty() {
@@ -1641,7 +1665,7 @@ fn build_qemu_args_with_display(
     // 8. Display, serial console, & USB tablet pointer input (explicit under `-nodefaults`).
     if let Some(vnc_addr) = &config.vnc {
         args.push("-vnc".to_string());
-        if config.audio && is_x86_64 {
+        if config.audio && is_x86_64 && !config.embedded_ui {
             args.push(format!("{vnc_addr},audiodev=snd0"));
         } else {
             args.push(vnc_addr.clone());
@@ -1695,7 +1719,7 @@ fn build_qemu_args_with_display(
 
     // 8b. Optional virtual Intel HD Audio (HDA) device for graphical/VNC x86_64 guests.
     if config.audio && (!config.headless || config.vnc.is_some()) && is_x86_64 {
-        let driver = if config.vnc.is_some() {
+        let driver = if config.vnc.is_some() && !config.embedded_ui {
             "none"
         } else {
             default_host_audio_driver()
@@ -1728,6 +1752,12 @@ fn build_qemu_args_with_display(
             "unix:{},server=on,wait=off",
             escape_qemu_value(&qmp.to_string_lossy())
         ));
+    }
+
+    // 11. Optional cross-platform loopback HMP monitor (used for embedded vm-ui snapshots & control).
+    if let Some(port) = hmp_port {
+        args.push("-monitor".to_string());
+        args.push(format!("tcp:127.0.0.1:{port},server=on,wait=off"));
     }
 
     args.extend(config.extra_args.iter().cloned());
@@ -1843,6 +1873,241 @@ pub fn qmp_execute(sock_path: &Path, command_json: &str) -> Result<String, Backe
     Ok(reply)
 }
 
+/// Allocates an ephemeral loopback TCP port on `127.0.0.1`.
+fn allocate_loopback_port() -> Result<u16, BackendError> {
+    let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| {
+        BackendError::Execution(format!("failed to allocate loopback TCP port: {e}"))
+    })?;
+    Ok(listener.local_addr()?.port())
+}
+
+/// Allocates a free local VNC display number (`10..=200` -> TCP port `5910..=6100`).
+fn allocate_vnc_display_port() -> Result<(u16, u16), BackendError> {
+    for disp in 10u16..=200u16 {
+        let port = 5900 + disp;
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return Ok((disp, port));
+        }
+    }
+    Err(BackendError::Execution(
+        "no free loopback VNC port found in 5910..=6100".to_string(),
+    ))
+}
+
+/// Strips ANSI CSI escape sequences and carriage returns from QEMU HMP console output.
+fn strip_hmp_control_chars(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                let _ = chars.next();
+                for esc_c in chars.by_ref() {
+                    if ('@'..='~').contains(&esc_c) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if c == '\r' || c == '\x08' {
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Executes a single QEMU HMP monitor command over loopback TCP (`-monitor tcp:127.0.0.1:<port>,server=on,wait=off`).
+pub fn hmp_execute(port: u16, command: &str, timeout: Duration) -> Result<String, BackendError> {
+    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+    let connect_deadline = Instant::now() + Duration::from_secs(2);
+    let mut stream = loop {
+        match TcpStream::connect_timeout(&addr, Duration::from_millis(200)) {
+            Ok(s) => break s,
+            Err(e) => {
+                if Instant::now() >= connect_deadline {
+                    return Err(BackendError::Execution(format!(
+                        "failed to connect to QEMU HMP monitor on 127.0.0.1:{port}: {e}"
+                    )));
+                }
+                thread::sleep(Duration::from_millis(40));
+            }
+        }
+    };
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(120)));
+
+    // 1. Drain initial greeting until `(qemu)` prompt appears.
+    let mut buf = [0u8; 4096];
+    let mut greeting = String::new();
+    let greet_deadline = Instant::now() + Duration::from_millis(800);
+    while Instant::now() < greet_deadline {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                greeting.push_str(&String::from_utf8_lossy(&buf[..n]));
+                if greeting.contains("(qemu)") {
+                    break;
+                }
+            }
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                if !greeting.is_empty() {
+                    break;
+                }
+            }
+            Err(e) => {
+                return Err(BackendError::Execution(format!(
+                    "failed reading QEMU HMP greeting: {e}"
+                )));
+            }
+        }
+    }
+
+    // 2. Send HMP command.
+    stream
+        .write_all(command.as_bytes())
+        .and_then(|_| stream.write_all(b"\r\n"))
+        .and_then(|_| stream.flush())
+        .map_err(|e| BackendError::Execution(format!("failed to write HMP command: {e}")))?;
+
+    // 3. Read output until the next `(qemu)` prompt arrives.
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let mut raw_reply = String::new();
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw_reply.push_str(&String::from_utf8_lossy(&buf[..n]));
+                let clean = strip_hmp_control_chars(&raw_reply);
+                if clean.trim_end().ends_with("(qemu)") {
+                    break;
+                }
+            }
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                continue;
+            }
+            Err(e) => {
+                return Err(BackendError::Execution(format!(
+                    "failed reading QEMU HMP reply for '{command}': {e}"
+                )));
+            }
+        }
+    }
+
+    let cleaned = strip_hmp_control_chars(&raw_reply);
+    let mut lines: Vec<&str> = cleaned.lines().map(str::trim).collect();
+    if let Some(first) = lines.first() {
+        let stripped_first = first.trim_start_matches("(qemu)").trim();
+        if stripped_first == command.trim() {
+            lines.remove(0);
+        }
+    }
+    while let Some(last) = lines.last() {
+        if last.is_empty() || *last == "(qemu)" {
+            lines.pop();
+        } else {
+            break;
+        }
+    }
+    Ok(lines.join("\n"))
+}
+
+fn snapshot_tag_from_path(path: &Path) -> String {
+    let raw = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("live");
+    let sanitized: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .take(40)
+        .collect();
+    if sanitized.is_empty() {
+        "isovm_live".to_string()
+    } else if sanitized.starts_with("isovm_") {
+        sanitized
+    } else {
+        format!("isovm_{sanitized}")
+    }
+}
+
+fn is_hmp_error(output: &str) -> bool {
+    let low = output.to_ascii_lowercase();
+    low.contains("error:")
+        || low.contains("could not")
+        || low.contains("failed")
+        || low.contains("unknown command")
+        || low.contains("cannot ")
+        || low.contains("does not support")
+        || low.contains("device not found")
+        || low.contains("no block")
+}
+
+fn is_hmp_state_blocked_error(output: &str) -> bool {
+    let low = output.to_ascii_lowercase();
+    low.contains("migration blocker")
+        || low.contains("non-migratable")
+        || low.contains("not migratable")
+        || low.contains("whpx")
+        || low.contains("dirty")
+        || low.contains("does not support")
+        || low.contains("vmstate")
+        || low.contains("cannot save")
+}
+
+fn parse_hmp_block_device_id(info_block: &str) -> Option<String> {
+    let mut fallback: Option<String> = None;
+    let mut preferred_name: Option<String> = None;
+
+    for line in info_block.lines() {
+        if line.starts_with(' ') || line.starts_with('\t') {
+            continue;
+        }
+        let Some((lhs, rhs)) = line.split_once(':') else {
+            continue;
+        };
+        let dev_id = lhs.split_whitespace().next().unwrap_or("").trim();
+        if dev_id.is_empty() {
+            continue;
+        }
+        let id_low = dev_id.to_ascii_lowercase();
+        let rhs_low = rhs.to_ascii_lowercase();
+        if id_low.starts_with("cd")
+            || id_low.contains("cdrom")
+            || id_low.contains("-cd")
+            || id_low.starts_with("floppy")
+            || id_low.starts_with("pflash")
+            || rhs_low.contains("removable")
+        {
+            continue;
+        }
+        if rhs_low.contains(".qcow2") || rhs_low.contains("qcow2") {
+            return Some(dev_id.to_string());
+        }
+        if matches!(id_low.as_str(), "disk0" | "virtio0" | "ide0-hd0") && preferred_name.is_none() {
+            preferred_name = Some(dev_id.to_string());
+        }
+        if fallback.is_none() {
+            fallback = Some(dev_id.to_string());
+        }
+    }
+
+    preferred_name.or(fallback)
+}
+
+fn hmp_snapshot_exists(info_snapshots: &str, tag: &str) -> bool {
+    info_snapshots
+        .lines()
+        .any(|line| line.split_whitespace().any(|tok| tok == tag))
+}
+
 /// Plan B [`VmBackend`] implementation delegating execution to a portable `qemu-system-*` process.
 pub struct QemuTcgBackend {
     config: QemuConfig,
@@ -1860,6 +2125,8 @@ pub struct QemuTcgBackend {
     sandbox_jobs: Vec<vm_sandbox::SandboxJobGuard>,
     ephemeral_ovmf_vars: Option<PathBuf>,
     disk_secret_file: Option<SecureTempSecretFile>,
+    vnc_client: Option<VncClient>,
+    hmp_port: Option<u16>,
 }
 
 impl QemuTcgBackend {
@@ -1881,6 +2148,8 @@ impl QemuTcgBackend {
             sandbox_jobs: Vec::new(),
             ephemeral_ovmf_vars: None,
             disk_secret_file: None,
+            vnc_client: None,
+            hmp_port: None,
         };
         backend.spawn_process()?;
         Ok(backend)
@@ -1902,9 +2171,21 @@ impl QemuTcgBackend {
     }
 
     /// Returns `true` when QEMU manages its own graphical window (or display) instead of
-    /// headless serial mode.
+    /// headless serial mode or Hypermachine's embedded `vm-ui` window.
     pub fn uses_native_display(&self) -> bool {
-        !self.config.headless
+        !self.config.headless && !self.config.embedded_ui
+    }
+
+    /// Returns the loopback TCP port of the active HMP monitor, if any.
+    pub fn hmp_port(&self) -> Option<u16> {
+        self.hmp_port
+    }
+
+    fn stop_embedded_ui(&mut self) {
+        if let Some(mut vnc) = self.vnc_client.take() {
+            vnc.stop();
+        }
+        self.hmp_port = None;
     }
 
     /// Returns `true` if the QEMU subprocess is still running.
@@ -1916,6 +2197,7 @@ impl QemuTcgBackend {
             Ok(Some(_)) => {
                 self.child = None;
                 self.child_stdin = None;
+                self.stop_embedded_ui();
                 self.terminate_swtpm();
                 self.cleanup_qmp_socket();
                 self.stop_net_bridge();
@@ -1927,14 +2209,18 @@ impl QemuTcgBackend {
         }
     }
 
-    /// Requests a graceful ACPI powerdown over QMP (on Unix) and waits up to `timeout`
-    /// for the QEMU subprocess to exit cleanly.
+    /// Requests a graceful ACPI powerdown over QMP (on Unix) or HMP monitor and waits up to
+    /// `timeout` for the QEMU subprocess to exit cleanly.
     ///
     /// Returns `Ok(true)` if QEMU exited within `timeout` (or was not running), or `Ok(false)`
     /// if the guest is still running after `timeout`.
     pub fn graceful_powerdown(&mut self, timeout: Duration) -> Result<bool, BackendError> {
         if self.child.is_none() {
             return Ok(true);
+        }
+
+        if let Some(port) = self.hmp_port {
+            let _ = hmp_execute(port, "system_powerdown", Duration::from_millis(500));
         }
 
         #[cfg(unix)]
@@ -1948,6 +2234,7 @@ impl QemuTcgBackend {
                 if let Ok(Some(_)) = child.try_wait() {
                     self.child = None;
                     self.child_stdin = None;
+                    self.stop_embedded_ui();
                     if let Some(handle) = self.reader_thread.take() {
                         let _ = handle.join();
                     }
@@ -1983,6 +2270,7 @@ impl QemuTcgBackend {
             Some(status) => {
                 self.child = None;
                 self.child_stdin = None;
+                self.stop_embedded_ui();
                 if let Some(handle) = self.reader_thread.take() {
                     let _ = handle.join();
                 }
@@ -2006,6 +2294,7 @@ impl QemuTcgBackend {
             ));
         };
         let status = child.wait()?;
+        self.stop_embedded_ui();
         if let Some(handle) = self.reader_thread.take() {
             let _ = handle.join();
         }
@@ -2318,14 +2607,26 @@ impl QemuTcgBackend {
             }
         };
 
-        let prefer_sdl =
-            cfg!(target_os = "windows") && prefer_sdl_display_for_qemu_exe(Some(&exe));
-        let args = build_qemu_args_with_display(
+        let embedded_ports = if effective_config.embedded_ui {
+            let (vnc_disp, vnc_port) = allocate_vnc_display_port()?;
+            let hmp_port = allocate_loopback_port()?;
+            effective_config.vnc = Some(format!("127.0.0.1:{vnc_disp}"));
+            effective_config.headless = false;
+            Some((vnc_port, hmp_port))
+        } else {
+            None
+        };
+
+        let prefer_sdl = !effective_config.embedded_ui
+            && cfg!(target_os = "windows")
+            && prefer_sdl_display_for_qemu_exe(Some(&exe));
+        let args = build_qemu_args_internal(
             &effective_config,
             tpm_sock.as_deref(),
             qmp_sock.as_deref(),
             self.disk_secret_file.as_ref().map(|s| s.path()),
             prefer_sdl,
+            embedded_ports.map(|(_, hmp)| hmp),
         );
 
         let mut cmd = Command::new(&exe);
@@ -2415,6 +2716,11 @@ impl QemuTcgBackend {
         self.child_stdin = stdin;
         self.child = Some(child);
 
+        if let Some((vnc_port, hmp_port)) = embedded_ports {
+            self.hmp_port = Some(hmp_port);
+            self.vnc_client = Some(VncClient::connect_loopback(vnc_port));
+        }
+
         // Once QEMU has started and read `-object secret,id=sec0,file=...`, immediately zeroize
         // and unlink the temporary LUKS key file so no secret remains on disk during execution.
         if self.disk_secret_file.is_some() {
@@ -2461,30 +2767,43 @@ impl QemuTcgBackend {
         }
     }
 
-    /// Terminates the QEMU subprocess (attempting a graceful QMP `quit` on Unix before `kill`)
-    /// and cleans up `swtpm`, QMP sockets, network bridge, sandbox jobs, and reader thread.
+    /// Terminates the QEMU subprocess (attempting a graceful QMP/HMP `quit` before `kill`)
+    /// and cleans up `swtpm`, QMP sockets, VNC/HMP handles, network bridge, sandbox jobs, and reader thread.
     pub fn terminate_process(&mut self) {
         self.child_stdin = None;
+        let hmp_port = self.hmp_port.take();
+        if let Some(mut vnc) = self.vnc_client.take() {
+            vnc.stop();
+        }
         if let Some(mut child) = self.child.take() {
-            #[cfg(unix)]
-            let exited_gracefully = if let Some(sock) = self.qmp_sock_path.as_deref() {
-                let mut exited = false;
-                if qmp_execute(sock, r#"{"execute":"quit"}"#).is_ok() {
-                    let deadline = std::time::Instant::now() + Duration::from_millis(300);
+            let mut exited_gracefully = false;
+            if let Some(port) = hmp_port {
+                if hmp_execute(port, "quit", Duration::from_millis(300)).is_ok() {
+                    let deadline = std::time::Instant::now() + Duration::from_millis(350);
                     while std::time::Instant::now() < deadline {
                         if let Ok(Some(_)) = child.try_wait() {
-                            exited = true;
+                            exited_gracefully = true;
                             break;
                         }
                         thread::sleep(Duration::from_millis(15));
                     }
                 }
-                exited
-            } else {
-                false
-            };
-            #[cfg(not(unix))]
-            let exited_gracefully = false;
+            }
+            #[cfg(unix)]
+            if !exited_gracefully {
+                if let Some(sock) = self.qmp_sock_path.as_deref() {
+                    if qmp_execute(sock, r#"{"execute":"quit"}"#).is_ok() {
+                        let deadline = std::time::Instant::now() + Duration::from_millis(300);
+                        while std::time::Instant::now() < deadline {
+                            if let Ok(Some(_)) = child.try_wait() {
+                                exited_gracefully = true;
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(15));
+                        }
+                    }
+                }
+            }
 
             if !exited_gracefully {
                 let _ = child.kill();
@@ -2499,6 +2818,76 @@ impl QemuTcgBackend {
         self.stop_net_bridge();
         self.cleanup_ephemeral_and_secrets();
         self.sandbox_jobs.clear();
+    }
+
+    fn restore_disk_snapshot_offline(&mut self, tag: &str) -> Result<(), BackendError> {
+        let Some(disk_path) = self.config.disk_path.clone() else {
+            return Err(BackendError::Snapshot(
+                "cannot restore QCOW2 disk snapshot: no virtual disk configured".to_string(),
+            ));
+        };
+        if detect_disk_format(&disk_path) != "qcow2" {
+            return Err(BackendError::Snapshot(
+                "offline disk snapshot restore requires a QCOW2 virtual disk".to_string(),
+            ));
+        }
+        if let Some(port) = self.hmp_port {
+            if let Ok(info_out) = hmp_execute(port, "info snapshots", Duration::from_secs(5)) {
+                if !hmp_snapshot_exists(&info_out, tag) {
+                    return Err(BackendError::Snapshot(format!(
+                        "snapshot '{tag}' not found in QCOW2 disk (press F5 to save first)"
+                    )));
+                }
+            }
+        }
+
+        let qemu_img = find_executable("qemu-img").ok_or_else(|| {
+            BackendError::Snapshot(
+                "qemu-img binary not found; cannot apply QCOW2 disk snapshot".to_string(),
+            )
+        })?;
+
+        self.terminate_process();
+
+        let mut last_err = String::new();
+        let mut applied = false;
+        for attempt in 0..2 {
+            match Command::new(&qemu_img)
+                .arg("snapshot")
+                .arg("-a")
+                .arg(tag)
+                .arg(&disk_path)
+                .output()
+            {
+                Ok(out) if out.status.success() => {
+                    applied = true;
+                    break;
+                }
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    last_err = if !stderr.is_empty() { stderr } else { stdout };
+                }
+                Err(e) => {
+                    last_err = e.to_string();
+                }
+            }
+            if attempt == 0 {
+                thread::sleep(Duration::from_millis(300));
+            }
+        }
+
+        let spawn_res = self.spawn_process();
+        if !applied {
+            return Err(BackendError::Snapshot(format!(
+                "QCOW2 disk snapshot restore failed: {last_err}"
+            )));
+        }
+        spawn_res?;
+        eprintln!(
+            "[isovm] QCOW2 disk snapshot '{tag}' restored via qemu-img and VM restarted."
+        );
+        Ok(())
     }
 }
 
@@ -2525,6 +2914,7 @@ impl VmBackend for QemuTcgBackend {
             Some(status) => {
                 self.child = None;
                 self.child_stdin = None;
+                self.stop_embedded_ui();
                 self.terminate_swtpm();
                 self.cleanup_qmp_socket();
                 self.stop_net_bridge();
@@ -2542,6 +2932,11 @@ impl VmBackend for QemuTcgBackend {
     }
 
     fn reset(&mut self) -> Result<(), BackendError> {
+        if let Some(port) = self.hmp_port {
+            if hmp_execute(port, "system_reset", Duration::from_secs(3)).is_ok() {
+                return Ok(());
+            }
+        }
         self.serial_out
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -2549,24 +2944,110 @@ impl VmBackend for QemuTcgBackend {
         self.spawn_process()
     }
 
-    fn save_snapshot(&mut self, _path: &Path) -> Result<(), BackendError> {
-        Err(BackendError::Snapshot(
-            "live .isosnap snapshots are not supported by qemu-tcg backend; use rv64 backend"
-                .to_string(),
-        ))
+    fn save_snapshot(&mut self, path: &Path) -> Result<(), BackendError> {
+        let Some(port) = self.hmp_port else {
+            return Err(BackendError::Snapshot(
+                "QEMU HMP monitor is not active; launch in native vm-ui mode for QCOW2/live snapshots"
+                    .to_string(),
+            ));
+        };
+        if self.config.ephemeral {
+            return Err(BackendError::Snapshot(
+                "snapshots are disabled in --ephemeral mode".to_string(),
+            ));
+        }
+        let tag = snapshot_tag_from_path(path);
+        let out = hmp_execute(port, &format!("savevm {tag}"), Duration::from_secs(45))?;
+        if !is_hmp_error(&out) {
+            eprintln!("[isovm] Live QEMU snapshot '{tag}' saved (RAM + QCOW2).");
+            return Ok(());
+        }
+
+        if is_hmp_state_blocked_error(&out) {
+            let is_qcow2 = self
+                .config
+                .disk_path
+                .as_deref()
+                .is_some_and(|p| detect_disk_format(p) == "qcow2");
+            if !is_qcow2 {
+                return Err(BackendError::Snapshot(format!(
+                    "live savevm blocked by accelerator and disk is not QCOW2: {out}"
+                )));
+            }
+            let block_info = hmp_execute(port, "info block", Duration::from_secs(5))?;
+            let dev_id = parse_hmp_block_device_id(&block_info)
+                .unwrap_or_else(|| "virtio0".to_string());
+            let _ = hmp_execute(
+                port,
+                &format!("snapshot_delete_blkdev_internal {dev_id} {tag}"),
+                Duration::from_secs(10),
+            );
+            let disk_out = hmp_execute(
+                port,
+                &format!("snapshot_blkdev_internal {dev_id} {tag}"),
+                Duration::from_secs(30),
+            )?;
+            if !is_hmp_error(&disk_out) {
+                eprintln!(
+                    "[isovm] QCOW2 disk-only snapshot '{tag}' saved on '{dev_id}' (WHPX does not support live RAM savevm)."
+                );
+                return Ok(());
+            }
+            return Err(BackendError::Snapshot(format!(
+                "QCOW2 disk snapshot on '{dev_id}' failed: {disk_out}"
+            )));
+        }
+
+        Err(BackendError::Snapshot(format!(
+            "QEMU savevm '{tag}' failed: {out}"
+        )))
     }
 
-    fn load_snapshot(&mut self, _path: &Path) -> Result<(), BackendError> {
-        Err(BackendError::Snapshot(
-            "live .isosnap snapshots are not supported by qemu-tcg backend; use rv64 backend"
-                .to_string(),
-        ))
+    fn load_snapshot(&mut self, path: &Path) -> Result<(), BackendError> {
+        let Some(port) = self.hmp_port else {
+            return Err(BackendError::Snapshot(
+                "QEMU HMP monitor is not active; launch in native vm-ui mode for QCOW2/live snapshots"
+                    .to_string(),
+            ));
+        };
+        let tag = snapshot_tag_from_path(path);
+        let effective_accel = resolve_accel(self.config.accel, &self.config.arch);
+        if effective_accel == QemuAccel::Whpx {
+            return self.restore_disk_snapshot_offline(&tag);
+        }
+
+        let out = hmp_execute(port, &format!("loadvm {tag}"), Duration::from_secs(45))?;
+        if !is_hmp_error(&out) {
+            eprintln!("[isovm] Live QEMU snapshot '{tag}' restored (RAM + QCOW2).");
+            return Ok(());
+        }
+
+        let low = out.to_ascii_lowercase();
+        if low.contains("disk-only snapshot")
+            || low.contains("does not exist in one or more devices")
+            || low.contains("no vm state")
+            || is_hmp_state_blocked_error(&out)
+        {
+            return self.restore_disk_snapshot_offline(&tag);
+        }
+
+        Err(BackendError::Snapshot(format!(
+            "QEMU loadvm '{tag}' failed: {out}"
+        )))
     }
 
     fn set_network_enabled(&mut self, enabled: bool) {
         self.config.net_enabled = enabled;
         if let Some(bridge) = &self.net_bridge {
             bridge.set_enabled(enabled);
+        }
+        if let Some(port) = self.hmp_port {
+            let state = if enabled { "on" } else { "off" };
+            let _ = hmp_execute(
+                port,
+                &format!("set_link net0 {state}"),
+                Duration::from_millis(500),
+            );
         }
         #[cfg(unix)]
         if self.child.is_some() {
@@ -2597,14 +3078,34 @@ impl VmBackend for QemuTcgBackend {
     }
 
     fn latest_framebuffer(&mut self) -> Option<(u32, u32, Vec<u32>)> {
-        None
+        self.vnc_client
+            .as_ref()
+            .and_then(VncClient::take_latest_framebuffer)
     }
 
-    fn push_key_event(&mut self, _linux_code: u16, _pressed: bool) {}
+    fn push_key_event(&mut self, linux_code: u16, pressed: bool) {
+        if let Some(vnc) = self.vnc_client.as_ref() {
+            vnc.send_key(linux_code, pressed);
+        }
+    }
 
-    fn push_mouse_abs(&mut self, _x: u32, _y: u32, _max_x: u32, _max_y: u32) {}
+    fn push_mouse_abs(&mut self, x: u32, y: u32, max_x: u32, max_y: u32) {
+        if let Some(vnc) = self.vnc_client.as_ref() {
+            vnc.send_mouse_abs(x, y, max_x, max_y);
+        }
+    }
 
-    fn push_mouse_button(&mut self, _linux_btn_code: u16, _pressed: bool) {}
+    fn push_mouse_button(&mut self, linux_btn_code: u16, pressed: bool) {
+        if let Some(vnc) = self.vnc_client.as_ref() {
+            vnc.send_mouse_button(linux_btn_code, pressed);
+        }
+    }
+
+    fn push_mouse_wheel(&mut self, delta: i32) {
+        if let Some(vnc) = self.vnc_client.as_ref() {
+            vnc.send_mouse_wheel(delta);
+        }
+    }
 
     fn total_instructions(&self) -> u64 {
         0
@@ -3517,6 +4018,8 @@ mod tests {
             sandbox_jobs: Vec::new(),
             ephemeral_ovmf_vars: None,
             disk_secret_file: None,
+            vnc_client: None,
+            hmp_port: None,
         };
 
         let sock = be
@@ -3692,5 +4195,60 @@ mod tests {
         std::fs::write(dir.join("SDL2.dll"), b"").unwrap();
         assert!(prefer_sdl_display_for_qemu_exe(Some(&fake_qemu)));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn embedded_ui_args_enable_host_audio_loopback_vnc_and_hmp_monitor() {
+        let mut cfg = QemuConfig::for_windows_profile(WindowsProfile::Legacy);
+        cfg.guest_os = GuestOs::Linux;
+        cfg.firmware_mode = FirmwareMode::Uefi;
+        cfg.disk_bus = DiskBus::Virtio;
+        cfg.nic_model = NicModel::Virtio;
+        cfg.audio = true;
+        cfg.embedded_ui = true;
+        cfg.vnc = Some("127.0.0.1:10".to_string());
+
+        let args = build_qemu_args_internal(&cfg, None, None, None, true, Some(44444));
+        assert!(args.windows(2).any(|w| w == ["-vnc", "127.0.0.1:10"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-monitor", "tcp:127.0.0.1:44444,server=on,wait=off"]));
+        assert!(args.windows(2).any(|w| w == ["-device", "virtio-vga"]));
+        assert!(!args.windows(2).any(|w| w == ["-display", "sdl"]));
+        let expected_audio = format!("{},id=snd0", default_host_audio_driver());
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-audiodev", expected_audio.as_str()]));
+    }
+
+    #[test]
+    fn hmp_helpers_parse_block_device_and_snapshot_tags() {
+        assert_eq!(
+            snapshot_tag_from_path(Path::new("snapshots/live.isosnap")),
+            "isovm_live"
+        );
+        assert_eq!(
+            snapshot_tag_from_path(Path::new("isovm_custom.isosnap")),
+            "isovm_custom"
+        );
+
+        let info_block = "\
+pflash0: edk2-x86_64-code.fd (raw, read-only)\n\
+    Attached to: /machine/system.flash0\n\
+virtio0 (#block112): C:\\vms\\ubuntu\\disk.qcow2 (qcow2)\n\
+    Attached to: /machine/peripheral-anon/device[1]/virtio-backend\n\
+cd0: [not inserted]\n\
+    Removable device: not locked, tray closed\n";
+        assert_eq!(
+            parse_hmp_block_device_id(info_block).as_deref(),
+            Some("virtio0")
+        );
+
+        let info_snaps = "\
+List of snapshots present on all disks:\n\
+ID        TAG               VM SIZE                DATE     VM CLOCK     ICOUNT\n\
+--        isovm_live            0 B 2027-01-02 12:30:00 00:00:00.000          0\n";
+        assert!(hmp_snapshot_exists(info_snaps, "isovm_live"));
+        assert!(!hmp_snapshot_exists(info_snaps, "isovm_other"));
     }
 }
